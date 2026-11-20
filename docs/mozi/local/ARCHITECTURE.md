@@ -22,9 +22,9 @@
 
 ## 稳定事实
 
-- **协议单一数据源：** `proto/messages.proto` 承载路由语义（`@kind rpc_req|rpc_resp|notify|push|internal`、`@resp`），`proto/msg_ids.json` 承载消息名→MsgId 编号。两者 + Handler 上的 `[MessageHandler(MsgIds.X)]` 由生成器交叉校验，不一致直接编译失败（LGF000–LGF012），不存在运行期才发现配错的可能。
+- **协议单一数据源：** `proto/messages.proto` 承载路由语义（`@kind rpc_req|rpc_resp|notify|push|internal`、`@resp`），`proto/msg_ids.json` 承载消息名→MsgId 编号。两者 + Handler 上的 `[MessageHandler(MsgIds.X)]` 由生成器交叉校验，不一致直接编译失败（NXT000–NXT012），不存在运行期才发现配错的可能。
 - **命名空间约定：** 所有库项目前缀 `NexTs.`，程序集名与目录名一致（`src/NexTs.<Area>`）；示例宿主是 `samples/Server.Host`，其代码命名空间为 `NexTs.Demo`，生成代码落在 `NexTs.Demo.Generated`。改名前缀时必须连带改 `proto/msg_ids.json` 的 `csharp_namespace` / `constants_namespace`，否则生成器与 protoc 产物的命名空间会分叉。
 - **依赖方向：** `Core` 零 NuGet 依赖，是唯一被所有其它项目引用的基底；`Protobuf`、`Persistence.Mongo`、`Transport.Tcp` 各自单向依赖 `Core`，彼此之间不互相引用。生成器以 `OutputItemType="Analyzer" ReferenceOutputAssembly="false"` 接入宿主，不把 Roslyn 依赖带进运行时。
 - **生成器产物不入库：** `EmitCompilerGeneratedFiles=true` 让产物落在 `obj/generated/` 仅供查看；`.gitignore` 忽略 `generated/`、`bin/`、`obj/`。
 - **零反射约束：** 启动期不使用 `Assembly.GetTypes()` / `Activator`；Handler 与热更模块都由生成器产出显式 `new`，这是 Native AOT 安全的前提，不要为了少写注册代码而恢复反射扫描。
-- **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 LGF006（MsgId 不在契约里）。
+- **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。

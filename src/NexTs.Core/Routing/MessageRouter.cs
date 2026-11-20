@@ -45,7 +45,7 @@ public abstract class MessageHandlerBase<T> : IMessageHandler<T>
 
 /// <summary>
 /// 强类型版本：返回类型就是响应类型，配错在编译期就失败。
-/// 生成器会校验 TReq/TResp 与 .proto 的 @kind / @resp 是否一致（LGF008）。
+/// 生成器会校验 TReq/TResp 与 .proto 的 @kind / @resp 是否一致（NXT008）。
 /// </summary>
 public interface IMessageHandler<in TReq, TResp> : IMessageHandler
 {

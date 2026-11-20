@@ -38,7 +38,7 @@ src/NexTs.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator
   NexTsGenerator.cs              符号采集 + 诊断编排
   ContractSpec.cs                proto 注释 / json 交叉校验
   CodeEmitter.cs                 6 个 g.cs 的文本产出
-  Diagnostics.cs                 LGF000~LGF012
+  Diagnostics.cs                 NXT000~NXT012
 src/NexTs.Core/                  零 NuGet 依赖
   Protocol/  Transport/  Routing/  Rpc/  Sessions/
   Server/  HotReload/  Actors/  Persistence/
@@ -69,16 +69,16 @@ message ChatPush  { string text = 1; }
 
 | 诊断 | 含义 |
 |---|---|
-| LGF000 | csproj 没配 `<AdditionalFiles>`，契约文件没喂给生成器 |
-| LGF001/002/003 | proto 缺 `@kind` / 缺编号 / json 里的名字在 proto 不存在 |
-| LGF004 | MsgId 重复 |
-| LGF005 | `rpc_req` 缺 `@resp` 或响应不是 `rpc_resp` |
-| LGF006/010 | handler 的 MsgId 未登记 / 同一 MsgId 被两个 handler 标注 |
-| LGF007 | handler 没继承 `MessageHandlerBase<...>` |
-| **LGF008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
-| **LGF009** | **手写 `ResponseMsgId` 与 `@resp` 不一致** ← 逼你删掉手写值 |
-| LGF011 | handler 未 `sealed`（warning） |
-| LGF012 | 热更模块缺无参构造 |
+| NXT000 | csproj 没配 `<AdditionalFiles>`，契约文件没喂给生成器 |
+| NXT001/002/003 | proto 缺 `@kind` / 缺编号 / json 里的名字在 proto 不存在 |
+| NXT004 | MsgId 重复 |
+| NXT005 | `rpc_req` 缺 `@resp` 或响应不是 `rpc_resp` |
+| NXT006/010 | handler 的 MsgId 未登记 / 同一 MsgId 被两个 handler 标注 |
+| NXT007 | handler 没继承 `MessageHandlerBase<...>` |
+| **NXT008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
+| **NXT009** | **手写 `ResponseMsgId` 与 `@resp` 不一致** ← 逼你删掉手写值 |
+| NXT011 | handler 未 `sealed`（warning） |
+| NXT012 | 热更模块缺无参构造 |
 
 没有 .NET SDK 的环境先跑：
 

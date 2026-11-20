@@ -19,7 +19,7 @@ internal static class ActorsOf
 
 // v3：attribute 只写 MsgId。ResponseMsgId 由生成器从 proto 注释 @resp 推导（MsgMeta.ResponseOf），
 //     返回类型 LoginResp 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
-//     写错 MsgId / 泛型 / 响应配对，生成器直接报 LGF006~LGF009，编译不过。
+//     写错 MsgId / 泛型 / 响应配对，生成器直接报 NXT006~NXT009，编译不过。
 [MessageHandler(MsgIds.LoginReq)]
 public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginResp>
 {
