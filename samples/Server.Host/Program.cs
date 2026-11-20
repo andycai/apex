@@ -13,6 +13,7 @@ using NexTs.Persistence;
 using NexTs.Persistence.Mongo;
 using NexTs.Protocol;
 using NexTs.Routing;
+using NexTs.Security;
 using NexTs.Rpc;
 using NexTs.Server;
 using NexTs.Sessions;
@@ -23,6 +24,17 @@ namespace NexTs.Demo;
 internal static class Program
 {
     private static int _failures;
+
+    /// <summary>演示用的签名令牌。真实部署里密钥来自 KMS/环境变量，重启即换。</summary>
+    private static readonly SignedToken Tokens = SignedToken.CreateRandom();
+
+    /// <summary>替某个账号签一张票——只有能调它的人（登录服）才能发身份。</summary>
+    private static LoginReq Cred(string account, TimeSpan? ttl = null)
+        => new()
+        {
+            Account = account,
+            Token = Tokens.Issue(DemoUids.Of(account), DateTimeOffset.UtcNow.Add(ttl ?? TimeSpan.FromMinutes(10))),
+        };
 
     /// <summary>
     /// 自测的判据在这里：每条检查独立打印 PASS/FAIL，末位有失败就返回非 0。
@@ -65,8 +77,11 @@ internal static class Program
             RpcTimeout = TimeSpan.FromSeconds(2),
             ActorFactory = id => new PlayerActor(id, repository, TimeSpan.FromMilliseconds(200)),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
+            AnonymousMsgIds = new[] { MsgIds.LoginReq },
         };
         var server = new ServerHost(transport, options);
+        // 凭据校验器由宿主注入：handler 只认「令牌里的 uid」，不认客户端自报的账号
+        LoginHandler.VerifyCredential = Tokens.Verify;
 
         server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
         if (server.Actors is not null)
@@ -89,7 +104,7 @@ internal static class Program
         {
             // ── 粘包：LoginReq + Heartbeat 一次写入 ──
             var login = MakeProto(MsgIds.LoginReq, 1,
-                new LoginReq { Account = account, Token = "t" });
+                Cred(account));
             var hb = FrameCodec.ToArray(
                 new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty));
             await c1.SendAsync(Concat(login, hb)).ConfigureAwait(false);
@@ -106,7 +121,7 @@ internal static class Program
 
             // ── 半包：第二条请求拆成两段发 ──
             var login2 = MakeProto(MsgIds.LoginReq, 2,
-                new LoginReq { Account = account, Token = "t" });
+                Cred(account));
             await c1.SendAsync(login2.AsMemory(0, 5).ToArray()).ConfigureAwait(false);
             await Task.Delay(30).ConfigureAwait(false);
             await c1.SendAsync(login2.AsMemory(5).ToArray()).ConfigureAwait(false);
@@ -132,7 +147,7 @@ internal static class Program
             {
                 var client = new FrameClient(transport.BoundPort);
                 await client.SendAsync(MakeProto(MsgIds.LoginReq, 300 + k,
-                    new LoginReq { Account = account, Token = "t" })).ConfigureAwait(false);
+                    Cred(account))).ConfigureAwait(false);
                 await client.WaitForAsync(
                     f => f.MsgId == MsgIds.LoginResp && f.RequestId == 300 + k, "burst login")
                     .ConfigureAwait(false);
@@ -165,7 +180,7 @@ internal static class Program
         using (var c2 = new FrameClient(transport.BoundPort))
         {
             await c2.SendAsync(MakeProto(MsgIds.LoginReq, 3,
-                new LoginReq { Account = account, Token = "t" })).ConfigureAwait(false);
+                Cred(account))).ConfigureAwait(false);
             await c2.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 3, "重连 LoginResp")
                 .ConfigureAwait(false);
             var after = await QueryCoinsAsync(c2, uid, 201).ConfigureAwait(false);
@@ -264,6 +279,7 @@ internal static class Program
             var drainServer = new ServerHost(drainTransport, new ServerOptions
             {
                 RpcTimeout = TimeSpan.FromSeconds(5),
+                AnonymousMsgIds = new[] { MsgIds.LoginReq },
                 ActorFactory = id => new PlayerActor(id, drainRepo, TimeSpan.FromMilliseconds(100)),
             });
             drainServer.Serializers.RegisterAll();
@@ -276,7 +292,7 @@ internal static class Program
             using (var drainClient = new FrameClient(drainTransport.BoundPort))
             {
                 long duid = DemoUids.Of("drain");
-                await drainClient.SendAsync(MakeProto(MsgIds.LoginReq, 901, new LoginReq { Account = "drain" }))
+                await drainClient.SendAsync(MakeProto(MsgIds.LoginReq, 901, Cred("drain")))
                     .ConfigureAwait(false);
                 await drainClient.WaitForAsync(
                     f => f.MsgId == MsgIds.LoginResp && f.RequestId == 901, "LoginResp").ConfigureAwait(false);
@@ -305,6 +321,7 @@ internal static class Program
                 MaxConnections = 1,
                 InboundQueueCapacity = 1,
                 RpcTimeout = TimeSpan.FromSeconds(2),
+                AnonymousMsgIds = new[] { MsgIds.LoginReq },
                 ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
             });
             slowServer.Error += ex => { lock (slowErrors) slowErrors.Add(ex.Message); };
@@ -318,7 +335,7 @@ internal static class Program
             try
             {
                 flooder = new FrameClient(slowTransport.BoundPort);
-                await flooder.SendAsync(MakeProto(MsgIds.LoginReq, 21, new LoginReq { Account = "flood" }))
+                await flooder.SendAsync(MakeProto(MsgIds.LoginReq, 21, Cred("flood")))
                     .ConfigureAwait(false);
                 await flooder.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 21, "flood login")
                     .ConfigureAwait(false);
@@ -371,7 +388,7 @@ internal static class Program
                 bool rejoined = true;
                 try
                 {
-                    await next.SendAsync(MakeProto(MsgIds.LoginReq, 22, new LoginReq { Account = "next" }))
+                    await next.SendAsync(MakeProto(MsgIds.LoginReq, 22, Cred("next")))
                         .ConfigureAwait(false);
                     await next.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 22, "next login")
                         .ConfigureAwait(false);
@@ -414,6 +431,7 @@ internal static class Program
             {
                 MaxConnections = 1,
                 RpcTimeout = TimeSpan.FromSeconds(2),
+                AnonymousMsgIds = new[] { MsgIds.LoginReq },
                 ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
             });
             capServer.Error += ex => { lock (capErrors) capErrors.Add(ex.Message); };
@@ -423,7 +441,7 @@ internal static class Program
 
             using (var first = new FrameClient(capTransport.BoundPort))
             {
-                await first.SendAsync(MakeProto(MsgIds.LoginReq, 11, new LoginReq { Account = "cap1" }))
+                await first.SendAsync(MakeProto(MsgIds.LoginReq, 11, Cred("cap1")))
                     .ConfigureAwait(false);
                 await first.WaitForAsync(
                     f => f.MsgId == MsgIds.LoginResp && f.RequestId == 11, "cap login").ConfigureAwait(false);
@@ -433,7 +451,7 @@ internal static class Program
                     bool rejected = false;
                     try
                     {
-                        await second.SendAsync(MakeProto(MsgIds.LoginReq, 12, new LoginReq { Account = "cap2" }))
+                        await second.SendAsync(MakeProto(MsgIds.LoginReq, 12, Cred("cap2")))
                             .ConfigureAwait(false);
                         await second.WaitForAsync(
                             f => f.MsgId == MsgIds.LoginResp && f.RequestId == 12, "cap2 login")
@@ -447,7 +465,7 @@ internal static class Program
 
                 // 拒连不能影响已有的连接
                 await first.SendAsync(MakeProto(MsgIds.LoginReq, 13,
-                    new LoginReq { Account = "cap1" })).ConfigureAwait(false);
+                    Cred("cap1"))).ConfigureAwait(false);
                 await first.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 13, "cap still alive")
                     .ConfigureAwait(false);
                 Check("[14] 拒连不影响已连上的连接", true);
@@ -455,13 +473,63 @@ internal static class Program
             await capServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // ── [17] 身份来自服务端签发的令牌，不来自客户端自报的账号 ──
+        {
+            long authUid;
+            // ① 未认证就发业务消息：必须被闸门拦下，handler 一次都不执行
+            var before = ServerHostProbe.CoinsOf(server, DemoUids.Of(account));
+            using (var anon = new FrameClient(transport.BoundPort))
+            {
+                await anon.SendAsync(MakeProto(MsgIds.AddCoinsReq, 41, new AddCoinsReq { Delta = 99 }))
+                    .ConfigureAwait(false);
+                var denied = await TryWaitForAsync(anon,
+                    f => f.RequestId == 41 && (f.Flags & FrameFlags.Error) != 0).ConfigureAwait(false);
+                CheckEq("[17] 未认证的业务请求回 401",
+                    denied is null ? -1 : ErrorPayload.Decode(denied.Value.Payload.Span).Code, (int)ErrorCodes.Unauthorized);
+
+                // ② 伪造令牌：签名不对，登录本身被拒
+                await anon.SendAsync(MakeProto(MsgIds.LoginReq, 42,
+                    new LoginReq { Account = account, Token = "22473.9999999999.AAAA" })).ConfigureAwait(false);
+                var forged = await TryWaitForAsync(anon,
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 42).ConfigureAwait(false);
+                CheckEq("[17] 伪造令牌登录被拒",
+                    forged is null ? -1 : LoginResp.Parser.ParseFrom(forged.Value.Payload.ToArray()).Code,
+                    (int)ErrorCodes.Unauthorized);
+
+                // ③ 冒名：拿自己的合法令牌，但把 account 改成别人。
+                //    身份只认令牌里的 uid，账号字段不参与鉴权。
+                var mine = Tokens.Issue(9001, DateTimeOffset.UtcNow.AddMinutes(5));
+                await anon.SendAsync(MakeProto(MsgIds.LoginReq, 43,
+                    new LoginReq { Account = account, Token = mine })).ConfigureAwait(false);
+                var spoof = await TryWaitForAsync(anon,
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 43).ConfigureAwait(false);
+                authUid = spoof is null ? 0 : LoginResp.Parser.ParseFrom(spoof.Value.Payload.ToArray()).Uid;
+                CheckEq("[17] 登录身份取自令牌而非 account 字段", authUid, 9001L);
+
+                // ④ 已认证的连接不能换成另一个 uid
+                await anon.SendAsync(MakeProto(MsgIds.LoginReq, 44,
+                    new LoginReq { Account = account, Token = Cred(account).Token })).ConfigureAwait(false);
+                var swap = await TryWaitForAsync(anon,
+                    f => f.RequestId == 44 && (f.Flags & FrameFlags.Error) != 0).ConfigureAwait(false);
+                Check("[17] 已认证连接不能换 uid", swap is not null,
+                    swap is null ? "(换 uid 后还能继续当新身份用)" : "(错误回包被拒收)");
+            }
+
+            // 未认证那 99 币绝不能落库：闸门必须在 handler 之前
+            var after = ServerHostProbe.CoinsOf(server, DemoUids.Of(account));
+            Check("[17] 未认证请求未产生副作用", before == after, $"({before} -> {after})");
+        }
+
         // ── [16] 内部异常只进服务端日志，不回灌客户端 ──
         {
             var leakTransport = new TcpServerTransport(IPAddress.Loopback, 0);
             var serverSide = new List<string>();
+            // 这个 server 只注册了一个故意炸的 handler，没有登录通道：
+            // 认证闸门在这里关掉，否则测到的是 401 而不是异常回灌
             var leakServer = new ServerHost(leakTransport, new ServerOptions
             {
                 RpcTimeout = TimeSpan.FromSeconds(2),
+                RequireAuthentication = false,
             });
             leakServer.Error += ex => { lock (serverSide) serverSide.Add(ex.ToString()); };
             leakServer.Serializers.RegisterAll();
@@ -517,6 +585,38 @@ internal static class Program
     }
 
     /// <summary>只拖慢指定 MsgId，用来构造「停服时 handler 在途」的场景。</summary>
+    /// <summary>
+    /// 等一帧但超时不算崩溃：负向断言（「应该收到错误」）超时时必须是 FAIL 一行，
+    /// 不能变成未捕获异常把整个自测的其余检查一起吞掉。
+    /// </summary>
+    private static async Task<Frame?> TryWaitForAsync(FrameClient client, Func<Frame, bool> predicate,
+        TimeSpan? timeout = null)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(3));
+            return await client.WaitForAsync(predicate, "try", cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>从服务端侧读某个玩家的金币：用来断言「副作用发生了没有」。</summary>
+    private static class ServerHostProbe
+    {
+        public static long CoinsOf(ServerHost server, long uid)
+        {
+            if (server.Actors is null) return -1;
+            try
+            {
+                return server.Actors
+                    .AskAsync<ProfileDto>(ActorId.Player(uid), new GetProfile(), TimeSpan.FromSeconds(2),
+                        CancellationToken.None).GetAwaiter().GetResult()
+                    .Coins;
+            }
+            catch (Exception) { return -1; }
+        }
+    }
+
     /// <summary>抛异常时把连接串和口令写进异常文本：用来验证这些字不会漏给对端。</summary>
     private sealed class ExplodingHandler : MessageHandlerBase<AddCoinsReq>
     {

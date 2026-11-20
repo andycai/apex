@@ -38,6 +38,11 @@ public sealed class Session
     public IConnection Connection => _connection;
     public ConcurrentDictionary<string, object> State => _state;
     public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
+
+    /// <summary>认证后的玩家 uid；0 = 未认证。由框架持有，handler 只读。</summary>
+    public long UserId { get; private set; }
+
+    public bool IsAuthenticated => UserId != 0;
     public Task Consumption { get; }
 
     public event Action<Session, Exception>? HandlerError;
@@ -107,6 +112,22 @@ public sealed class Session
     }
 
     internal void Complete() => _inbound.Writer.TryComplete();
+
+    /// <summary>
+    /// 认证成功。同一个 uid 重复认证是幂等的（重发登录包/刷新令牌都合法），
+    /// 但换成另一个 uid 必须拒绝：先登录 A 再「补登录」成 B，会让已经按 A
+    /// 授权的在途请求落到 B 的身份上。
+    /// </summary>
+    internal void MarkAuthenticated(long uid)
+    {
+        if (uid == 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 不能为 0");
+        if (UserId == uid) return;
+        if (UserId != 0)
+            throw new InvalidOperationException($"连接 {Id} 已认证为 uid={UserId}，不能再改成 {uid}");
+        UserId = uid;
+        State["uid"] = uid;
+        LastActiveUtc = DateTime.UtcNow;
+    }
 
     public async ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)
     {

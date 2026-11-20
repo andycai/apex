@@ -33,6 +33,16 @@ public sealed class ServerOptions
 
     /// <summary>同时在线连接上限；超过直接拒连。</summary>
     public int MaxConnections { get; init; } = 1024;
+
+    /// <summary>
+    /// 未认证连接只允许发这些消息（通常只有登录）。
+    /// 默认开启：没有它，任何连上来的客户端都能直接发业务消息，
+    /// 身份只能靠 handler 自觉检查——只要漏一处就是越权。
+    /// </summary>
+    public bool RequireAuthentication { get; init; } = true;
+
+    /// <summary>未认证时可以发的 MsgId。忘配置的表现是登录请求自己也被拦，立刻可见。</summary>
+    public IReadOnlyCollection<int> AnonymousMsgIds { get; init; } = Array.Empty<int>();
 }
 
 /// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
@@ -45,6 +55,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private int _stopped;
     private int _disposed;
     private MiddlewarePipeline _pipeline = null!;
+    private readonly HashSet<int> _anonymousMsgIds;
 
     public SerializerRegistry Serializers { get; } = new();
     public MessageRouter Router { get; }
@@ -70,6 +81,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "MaxConnections 必须为正数");
         if (_options.ShutdownDrainTimeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout 必须为正数");
+        _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
         Router = new MessageRouter(handlerFactory);
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
@@ -171,12 +183,22 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         if (_sessions.TryRemove(connection.Id, out var session)) Detach(session);
     }
 
+    /// <summary>
+    /// 登录成功后由 handler 调用：把连接绑定到 uid 并登记进注册表。
+    /// 走框架而不是让 handler 自己写 State，是为了让「已认证」只有一处真相。
+    /// </summary>
+    public void CompleteLogin(Session session, long uid)
+    {
+        session.MarkAuthenticated(uid);
+        Players.Bind(uid, session);
+    }
+
     /// <summary>连接离开的唯一出口：解绑 uid、归还连接计数、封住入站队列。</summary>
     private void Detach(Session session)
     {
         Interlocked.Decrement(ref _connectionCount);
-        if (session.State.TryGetValue("uid", out var value) && value is long uid)
-            Players.Unbind(uid, session); // 比对引用，旧断连不会踢掉重连的新连接
+        if (session.UserId != 0)
+            Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接
         session.Complete();
     }
 
@@ -223,6 +245,16 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 if (_options.AutoPong)
                     await session.SendFrameAsync(
                         new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+                return;
+            }
+
+            // 认证闸门放在最前面：未认证的连接连消息体都不该被路由/执行。
+            if (_options.RequireAuthentication && !session.IsAuthenticated && !_anonymousMsgIds.Contains(inbound.MsgId))
+            {
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.Unauthorized,
+                        "未认证：请先完成登录").ConfigureAwait(false);
                 return;
             }
 

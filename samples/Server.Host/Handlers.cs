@@ -2,8 +2,10 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using NexTs.Actors;
+using NexTs.Protocol;
 using NexTs.Demo.Proto;
 using NexTs.Routing;
+using NexTs.Security;
 using NexTs.Sessions;
 
 namespace NexTs.Demo;
@@ -13,8 +15,7 @@ internal static class ActorsOf
     public static ActorSystem Get(Session session) => session.Server.Actors
         ?? throw new InvalidOperationException("未配置 ActorFactory，无法处理状态类消息");
 
-    public static long UidOf(Session session)
-        => session.State.TryGetValue("uid", out var value) && value is long uid ? uid : 0;
+    public static long UidOf(Session session) => session.UserId;
 }
 
 // v3：attribute 只写 MsgId。ResponseMsgId 由生成器从 proto 注释 @resp 推导（MsgMeta.ResponseOf），
@@ -23,16 +24,27 @@ internal static class ActorsOf
 [MessageHandler(MsgIds.LoginReq)]
 public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginResp>
 {
+    /// <summary>
+    /// 凭据由宿主注入（示例用 SignedToken）。这里绝不拿 req.Account 直接当 uid：
+    /// 那样任何人发一个 account 就冒充了它。
+    /// </summary>
+    public static Func<string, long>? VerifyCredential { get; set; }
+
     public override async ValueTask<LoginResp> HandleAsync(Session session, LoginReq req, CancellationToken ct)
     {
-        long uid = DemoUids.Of(req.Account);
+        var verify = VerifyCredential
+            ?? throw new InvalidOperationException("宿主未配置凭据校验器（LoginHandler.VerifyCredential）");
+
+        long uid = verify(req.Token);
+        if (uid == 0) return new LoginResp { Code = ErrorCodes.Unauthorized };
+
         // 登录也走 Actor：串行累加 LoginCount，避免同一账号并发登录计数错乱
         await ActorsOf.Get(session)
             .AskAsync<ProfileDto>(ActorId.Player(uid), new RegisterLogin(req.Account), ct: ct)
             .ConfigureAwait(false);
 
         // 重连时覆盖旧绑定；旧连接断开事件会比引用，不会误踢这个新连接
-        session.Server.Players.Bind(uid, session);
+        session.Server.CompleteLogin(session, uid);
         Console.WriteLine($"[handler] login account={req.Account} uid={uid}");
         return new LoginResp { Code = 0, Uid = uid };
     }
