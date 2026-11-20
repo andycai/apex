@@ -307,7 +307,7 @@ internal static class Program
 
                 var persisted = await drainRepo.LoadAsync($"player:{duid}", CancellationToken.None)
                     .ConfigureAwait(false);
-                CheckEq("[12] 停服排空：在途写入已落库", persisted?.Coins, 5L);
+                CheckEq("[12] 停服排空：在途写入已落库", persisted?.State.Coins, 5L);
             }
             await drainServer.DisposeAsync().ConfigureAwait(false);
         }
@@ -473,6 +473,60 @@ internal static class Program
             await capServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // ── [18] 落库必须带版本：别人先写过就不能覆盖 ──
+        {
+            var conflictRepo = new ConflictRepository();
+            var conflictActor = new PlayerActor(ActorId.Player(7001), conflictRepo,
+                persistInterval: TimeSpan.FromMilliseconds(80));
+            var persistErrors = new List<Exception>();
+            conflictActor.PersistError += (_, ex) => { lock (persistErrors) persistErrors.Add(ex); };
+
+            var key = ActorId.Player(7001);
+            await conflictActor.TellAsync(new AddCoins(3), CancellationToken.None).ConfigureAwait(false);
+
+            // 等第一次落库成功（版本 0 -> 1）
+            var firstDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < firstDeadline && conflictActor.Version == 0)
+                await Task.Delay(20).ConfigureAwait(false);
+            Check("[18] 首次落库拿到版本 1", conflictActor.Version == 1, $"(version={conflictActor.Version})");
+
+            // 另一个进程抢先写了同一条状态：版本被推到 2
+            conflictRepo.InterfereWith(key.ToString(), 1, new PlayerState { Uid = 7001, Coins = 999 });
+
+            // 本 Actor 再改一次，下一次落库必须撞冲突而不是把 999 覆盖成 3
+            await conflictActor.TellAsync(new AddCoins(4), CancellationToken.None).ConfigureAwait(false);
+            var conflictDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < conflictDeadline)
+            {
+                lock (persistErrors) if (persistErrors.Any(e => e is StateConflictException)) break;
+                await Task.Delay(20).ConfigureAwait(false);
+            }
+            bool sawConflict;
+            lock (persistErrors) sawConflict = persistErrors.Any(e => e is StateConflictException);
+            Check("[18] 版本冲突被报出而不是静默覆盖", sawConflict,
+                $"({string.Join(" | ", persistErrors.Select(e => e.GetType().Name))})");
+
+            // 库里必须还是别人写的那份，没被覆盖
+            var afterConflict = await conflictRepo.LoadAsync(key.ToString(), CancellationToken.None)
+                .ConfigureAwait(false);
+            CheckEq("[18] 冲突时没有覆盖别人的数据", afterConflict?.State.Coins, 999L);
+            await conflictActor.StopAsync().ConfigureAwait(false);
+
+            // 版本号自身也要能挡住并发写：直接对仓储做两次同版本写入
+            var rawRepo = new InMemoryStateRepository<PlayerState>();
+            await rawRepo.SaveAsync("k", new PlayerState { Coins = 1 }, 0, CancellationToken.None)
+                .ConfigureAwait(false);
+            Exception? directConflict = null;
+            try
+            {
+                await rawRepo.SaveAsync("k", new PlayerState { Coins = 2 }, 0, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) { directConflict = ex; }
+            Check("[18] 同版本重复写被拒", directConflict is StateConflictException,
+                $"({directConflict?.GetType().Name ?? "无异常"})");
+        }
+
         // ── [17] 身份来自服务端签发的令牌，不来自客户端自报的账号 ──
         {
             long authUid;
@@ -571,8 +625,9 @@ internal static class Program
         if (mongo is null)
         {
             var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
-            CheckEq("[9] 仓储快照 coins", saved?.Coins, 10L);
-            Check("[9] 仓储快照 loginCount > 0", saved?.LoginCount > 0, $"(实际 {saved?.LoginCount})");
+            CheckEq("[9] 仓储快照 coins", saved?.State.Coins, 10L);
+            Check("[9] 仓储快照 loginCount > 0", saved?.State.LoginCount > 0, $"(实际 {saved?.State.LoginCount})");
+            Check("[9] 落库版本号 > 0", saved?.Version > 0, $"(version={saved?.Version})");
         }
         else
         {
@@ -675,12 +730,37 @@ internal static class Program
 
     private sealed class BrokenRepository : IStateRepository<PlayerState>
     {
-        public Task<PlayerState?> LoadAsync(string id, CancellationToken ct)
+        public Task<StateEnvelope<PlayerState>?> LoadAsync(string id, CancellationToken ct)
             => throw new InvalidOperationException("仓储不可用（自测注入）");
 
-        public Task SaveAsync(string id, PlayerState state, CancellationToken ct) => Task.CompletedTask;
+        public Task<long> SaveAsync(string id, PlayerState state, long expectedVersion, CancellationToken ct)
+            => Task.FromResult(expectedVersion + 1);
 
         public Task DeleteAsync(string id, CancellationToken ct) => Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 模拟「另一个进程抢先写了同一条状态」：第一次写入正常，之后借别人的手把版本推高，
+    /// 让本 Actor 的下一次落库撞上版本冲突。
+    /// </summary>
+    private sealed class ConflictRepository : IStateRepository<PlayerState>
+    {
+        private readonly InMemoryStateRepository<PlayerState> _inner = new();
+        public int Interferences { get; private set; }
+
+        public void InterfereWith(string id, long expectedVersion, PlayerState state)
+        {
+            _inner.SaveAsync(id, state, expectedVersion, CancellationToken.None).GetAwaiter().GetResult();
+            Interferences++;
+        }
+
+        public Task<StateEnvelope<PlayerState>?> LoadAsync(string id, CancellationToken ct)
+            => _inner.LoadAsync(id, ct);
+
+        public Task<long> SaveAsync(string id, PlayerState state, long expectedVersion, CancellationToken ct)
+            => _inner.SaveAsync(id, state, expectedVersion, ct);
+
+        public Task DeleteAsync(string id, CancellationToken ct) => _inner.DeleteAsync(id, ct);
     }
 
     private static async Task<long> CollectMaxCoinsAsync(FrameClient client, int count)

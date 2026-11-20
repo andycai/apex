@@ -46,6 +46,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private readonly TimeSpan _askTimeout;
     private bool _dirty;
     private Exception? _lastPersistError;
+    private long _version;
     private Exception? _activationError;
 
     public ActorId Id { get; }
@@ -87,8 +88,12 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     protected virtual async ValueTask OnActivateAsync(CancellationToken ct)
     {
         var loaded = await _repository.LoadAsync(Id.ToString(), ct).ConfigureAwait(false);
-        State = loaded ?? OnCreateDefault();
+        State = loaded?.State ?? OnCreateDefault();
+        _version = loaded?.Version ?? 0;
     }
+
+    /// <summary>当前落库版本号；0 = 还没写进去过。</summary>
+    public long Version => _version;
 
     protected virtual TState OnCreateDefault() => new();
 
@@ -186,15 +191,24 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         _ => throw new InvalidOperationException("未知的工作项"),
     };
 
-    /// <summary>落库失败不丢状态：保留 _dirty，下一轮重试。</summary>
+    /// <summary>
+    /// 落库失败不丢状态：保留 _dirty，下一轮重试。
+    /// 版本冲突是例外——重试只会无限撞同一堵墙，交给 PersistError 让宿主机主决定
+    /// （通常是停掉这个 Actor 从库里重载，而不是继续用一份已经过期的内存状态）。
+    /// </summary>
     private async ValueTask FlushAsync(CancellationToken ct)
     {
         if (!_dirty) return;
         try
         {
-            await _repository.SaveAsync(Id.ToString(), State, ct).ConfigureAwait(false);
+            _version = await _repository.SaveAsync(Id.ToString(), State, _version, ct).ConfigureAwait(false);
             _dirty = false;
             _lastPersistError = null;
+        }
+        catch (StateConflictException ex)
+        {
+            _lastPersistError = ex;
+            PersistError?.Invoke(Id, ex);
         }
         catch (Exception ex)
         {

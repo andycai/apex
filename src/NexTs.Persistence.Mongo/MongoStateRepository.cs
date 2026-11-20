@@ -12,10 +12,13 @@ public sealed class MongoOptions
     public string ConnectionString { get; init; } = "mongodb://localhost:27017";
     public string Database { get; init; } = "nexts";
     public string CollectionPrefix { get; init; } = "actor_state";
+
+    /// <summary>单次操作超时。没有它，驱动等集群选主时会一直挂着，Actor 的落库永远不返回。</summary>
+    public TimeSpan OperationTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>
-/// 包装一层文档壳，_id / updatedAt 与领域状态分开。
+/// 包装一层文档壳，_id / version / updatedAt 与领域状态分开。
 /// 别把 Actor 状态直接当文档顶层：以后加版本号、分片键、软删标记都要改结构。
 /// </summary>
 public sealed class StateDocument<TState> where TState : class, new()
@@ -26,6 +29,10 @@ public sealed class StateDocument<TState> where TState : class, new()
     [BsonElement("state")]
     public TState State { get; set; } = new();
 
+    /// <summary>乐观锁版本号，每次成功写入 +1。0/缺失 = 该文档还没被本框架写过。</summary>
+    [BsonElement("version")]
+    public long Version { get; set; }
+
     [BsonElement("updatedAt")]
     public DateTime UpdatedAtUtc { get; set; }
 }
@@ -34,21 +41,30 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
     where TState : class, new()
 {
     private readonly IMongoCollection<StateDocument<TState>> _collection;
+    private readonly TimeSpan _operationTimeout;
 
     public IMongoCollection<StateDocument<TState>> Collection => _collection;
 
-    public MongoStateRepository(IMongoDatabase database, string? collectionName = null)
+    public MongoStateRepository(IMongoDatabase database, string? collectionName = null,
+        TimeSpan? operationTimeout = null)
     {
         var name = collectionName ?? $"actor_state_{typeof(TState).Name.ToLowerInvariant()}";
         _collection = database.GetCollection<StateDocument<TState>>(name);
+        _operationTimeout = operationTimeout ?? TimeSpan.FromSeconds(5);
     }
 
     public static MongoStateRepository<TState> Create(MongoOptions options)
     {
-        var client = new MongoClient(options.ConnectionString);
+        var settings = MongoClientSettings.FromConnectionString(options.ConnectionString);
+        // 三处都要设：只设一个的话，最慢的那段（连不上/选不到主）仍然没有上限
+        settings.ConnectTimeout = options.OperationTimeout;
+        settings.ServerSelectionTimeout = options.OperationTimeout;
+        settings.SocketTimeout = options.OperationTimeout;
+
+        var client = new MongoClient(settings);
         var database = client.GetDatabase(options.Database);
         var name = $"{options.CollectionPrefix}_{typeof(TState).Name.ToLowerInvariant()}";
-        return new MongoStateRepository<TState>(database, name);
+        return new MongoStateRepository<TState>(database, name, options.OperationTimeout);
     }
 
     /// <summary>可选：给运维查询/冷数据归档加个时间索引（不做 TTL，避免误删活跃玩家）。</summary>
@@ -58,27 +74,68 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
                 Builders<StateDocument<TState>>.IndexKeys.Ascending(d => d.UpdatedAtUtc)),
             cancellationToken: ct);
 
-    public async Task<TState?> LoadAsync(string id, CancellationToken ct)
+    public async Task<StateEnvelope<TState>?> LoadAsync(string id, CancellationToken ct)
     {
+        using var timeout = LinkedTimeout(ct);
         using var cursor = await _collection
-            .FindAsync(d => d.Id == id, cancellationToken: ct)
+            .FindAsync(d => d.Id == id, cancellationToken: timeout.Token)
             .ConfigureAwait(false);
-        var doc = await cursor.FirstOrDefaultAsync(ct).ConfigureAwait(false);
-        return doc?.State;
+        var doc = await cursor.FirstOrDefaultAsync(timeout.Token).ConfigureAwait(false);
+        return doc is null ? null : new StateEnvelope<TState>(doc.State, doc.Version);
     }
 
-    public Task SaveAsync(string id, TState state, CancellationToken ct)
-        => _collection.ReplaceOneAsync(
-            d => d.Id == id,
-            new StateDocument<TState>
+    public async Task<long> SaveAsync(string id, TState state, long expectedVersion, CancellationToken ct)
+    {
+        using var timeout = LinkedTimeout(ct);
+        var next = expectedVersion + 1;
+        var doc = new StateDocument<TState>
+        {
+            Id = id,
+            State = state,
+            Version = next,
+            UpdatedAtUtc = DateTime.UtcNow,
+        };
+
+        if (expectedVersion == 0)
+        {
+            // 首次写入：upsert 遇到「文档已经存在」会撞 _id 唯一索引，正好就是冲突该有的结果
+            try
             {
-                Id = id,
-                State = state,
-                UpdatedAtUtc = DateTime.UtcNow,
-            },
-            new ReplaceOptions { IsUpsert = true },
-            ct);
+                await _collection.InsertOneAsync(doc, cancellationToken: timeout.Token).ConfigureAwait(false);
+                return next;
+            }
+            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+            {
+                throw new StateConflictException(id, expectedVersion, -1);
+            }
+        }
+
+        // 条件写：filter 带上版本，别人先写了就匹配不到，绝不覆盖
+        var result = await _collection.ReplaceOneAsync(
+            Builders<StateDocument<TState>>.Filter.And(
+                Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, id),
+                Builders<StateDocument<TState>>.Filter.Eq(d => d.Version, expectedVersion)),
+            doc,
+            new ReplaceOptions { IsUpsert = false },
+            timeout.Token).ConfigureAwait(false);
+
+        if (result.MatchedCount == 0)
+            throw new StateConflictException(id, expectedVersion, -1);
+
+        return next;
+    }
 
     public Task DeleteAsync(string id, CancellationToken ct)
-        => _collection.DeleteOneAsync(d => d.Id == id, ct);
+    {
+        using var timeout = LinkedTimeout(ct);
+        return _collection.DeleteOneAsync(d => d.Id == id, timeout.Token);
+    }
+
+    /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>
+    private CancellationTokenSource LinkedTimeout(CancellationToken ct)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(_operationTimeout);
+        return cts;
+    }
 }
