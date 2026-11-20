@@ -43,6 +43,15 @@ public sealed class ServerOptions
 
     /// <summary>未认证时可以发的 MsgId。忘配置的表现是登录请求自己也被拦，立刻可见。</summary>
     public IReadOnlyCollection<int> AnonymousMsgIds { get; init; } = Array.Empty<int>();
+
+    /// <summary>
+    /// 每条连接每秒允许的消息数（令牌桶）；0 = 不限。
+    /// 默认值给的是「正常客户端不会碰到，刷子一眼被拦」的量级。
+    /// </summary>
+    public double MessagesPerSecondPerConnection { get; init; } = 100;
+
+    /// <summary>允许的突发帧数；默认允许 1 秒的额度一次性用掉。</summary>
+    public int MessageBurst { get; init; }
 }
 
 /// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
@@ -166,7 +175,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
         var session = new Session(
             this, connection, Serializers, Rpc, ProcessAsync,
-            _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity);
+            _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
+            _options.MessagesPerSecondPerConnection, _options.MessageBurst);
         session.HandlerError += (_, ex) => Error?.Invoke(ex);
         session.Overflow += s =>
         {
@@ -245,6 +255,15 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 if (_options.AutoPong)
                     await session.SendFrameAsync(
                         new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+                return;
+            }
+
+            // 限速在认证之前：连登录都刷的连接不该走到鉴权逻辑里去比对 HMAC
+            if (!session.TryConsumeMessage())
+            {
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.RateLimited, "请求过于频繁").ConfigureAwait(false);
                 return;
             }
 

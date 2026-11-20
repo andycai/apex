@@ -473,6 +473,57 @@ internal static class Program
             await capServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // ── [19] 单连接刷消息必须被限速，而不是把 Actor/数据库打满 ──
+        {
+            var rateTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var rateServer = new ServerHost(rateTransport, new ServerOptions
+            {
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                MessagesPerSecondPerConnection = 2,
+                MessageBurst = 2,
+                ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
+            });
+            rateServer.Serializers.RegisterAll();
+            rateServer.Router.RegisterGenerated();
+            await rateServer.StartAsync().ConfigureAwait(false);
+
+            using (var spam = new FrameClient(rateTransport.BoundPort))
+            {
+                // 登录本身也吃一个令牌（桶容量 2）
+                await spam.SendAsync(MakeProto(MsgIds.LoginReq, 50, Cred("spam"))).ConfigureAwait(false);
+                await spam.WaitForAsync(
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 50, "rate login").ConfigureAwait(false);
+
+                int throttled = 0, answered = 0;
+                for (int i = 0; i < 8; i++)
+                {
+                    int reqId = 51 + i;
+                    await spam.SendAsync(MakeProto(MsgIds.GetProfileReq, reqId, new GetProfileReq()))
+                        .ConfigureAwait(false);
+                    var resp = await TryWaitForAsync(spam, f => f.RequestId == reqId).ConfigureAwait(false);
+                    if (resp is null) continue;
+                    answered++;
+                    if ((resp.Value.Flags & FrameFlags.Error) != 0 &&
+                        ErrorPayload.Decode(resp.Value.Payload.Span).Code == ErrorCodes.RateLimited)
+                        throttled++;
+                }
+
+                Check("[19] 突发消息被限速（回 429）", throttled > 0, $"(throttled={throttled}, answered={answered})");
+                Check("[19] 每个请求都有回应，不是直接吞掉", answered == 8, $"(answered={answered}/8)");
+
+                // 限速是令牌桶不是封号：等额度恢复后必须能正常用，否则就是把正常玩家也打死
+                await Task.Delay(1200).ConfigureAwait(false);
+                await spam.SendAsync(MakeProto(MsgIds.GetProfileReq, 60, new GetProfileReq()))
+                    .ConfigureAwait(false);
+                var recovered = await TryWaitForAsync(spam, f => f.RequestId == 60).ConfigureAwait(false);
+                Check("[19] 额度恢复后连接可正常使用",
+                    recovered is not null && (recovered.Value.Flags & FrameFlags.Error) == 0,
+                    recovered is null ? "(没回应)" : $"(flags={recovered.Value.Flags})");
+            }
+            await rateServer.DisposeAsync().ConfigureAwait(false);
+        }
+
         // ── [18] 落库必须带版本：别人先写过就不能覆盖 ──
         {
             var conflictRepo = new ConflictRepository();

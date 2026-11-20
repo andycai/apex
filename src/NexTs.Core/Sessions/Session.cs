@@ -28,6 +28,11 @@ public sealed class Session
     private readonly FrameAssembler _assembler;
     private readonly SemaphoreSlim _sendGate = new(1, 1);
     private readonly ConcurrentDictionary<string, object> _state = new();
+    private readonly double _ratePerSecond;
+    private readonly double _burst;
+    private double _tokens;
+    private long _lastRefillTicks = Environment.TickCount64;
+    private long _throttledCount;
 
     /// <summary>handler 通过它拿 ActorSystem / PlayerSessionRegistry，不引入 DI 容器。</summary>
     public ServerHost Server { get; }
@@ -43,6 +48,9 @@ public sealed class Session
     public long UserId { get; private set; }
 
     public bool IsAuthenticated => UserId != 0;
+
+    /// <summary>被限速丢弃的消息数；运维看这个值判断是不是有人在刷。</summary>
+    public long ThrottledCount => _throttledCount;
     public Task Consumption { get; }
 
     public event Action<Session, Exception>? HandlerError;
@@ -58,7 +66,9 @@ public sealed class Session
         Func<Session, InboundFrame, ValueTask> onFrame,
         int maxFrameSize,
         TimeSpan defaultRpcTimeout,
-        int inboundCapacity)
+        int inboundCapacity,
+        double messagesPerSecond = 0,
+        int messageBurst = 0)
     {
         Server = server;
         _connection = connection;
@@ -67,6 +77,9 @@ public sealed class Session
         _onFrame = onFrame;
         _defaultRpcTimeout = defaultRpcTimeout;
         _assembler = new FrameAssembler(maxFrameSize);
+        _ratePerSecond = messagesPerSecond;
+        _burst = messageBurst > 0 ? messageBurst : Math.Max(1, (int)messagesPerSecond);
+        _tokens = _burst;
         if (inboundCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(inboundCapacity), "入站队列容量必须为正数");
         _inboundCapacity = inboundCapacity;
@@ -112,6 +125,29 @@ public sealed class Session
     }
 
     internal void Complete() => _inbound.Writer.TryComplete();
+
+    /// <summary>
+    /// 令牌桶限速（0 = 不限）。只在这个连接的消费循环里调用，所以不需要锁。
+    /// 没有它，一条连接就能用最便宜的请求把 Actor 邮箱和数据库打满。
+    /// </summary>
+    internal bool TryConsumeMessage()
+    {
+        if (_ratePerSecond <= 0) return true;
+        var now = Environment.TickCount64;
+        var elapsedSeconds = (now - _lastRefillTicks) / 1000.0;
+        if (elapsedSeconds > 0)
+        {
+            _tokens = Math.Min(_burst, _tokens + elapsedSeconds * _ratePerSecond);
+            _lastRefillTicks = now;
+        }
+        if (_tokens >= 1)
+        {
+            _tokens -= 1;
+            return true;
+        }
+        _throttledCount++;
+        return false;
+    }
 
     /// <summary>
     /// 认证成功。同一个 uid 重复认证是幂等的（重发登录包/刷新令牌都合法），
