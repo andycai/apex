@@ -49,7 +49,7 @@ internal static class CodeEmitter
         AddSource(ctx, "ProtoRegistry.g.cs", EmitProtoRegistry(spec));
         AddSource(ctx, "SessionMessageExtensions.g.cs", EmitSessionExtensions(spec));
         AddSource(ctx, "HandlerRegistration.g.cs", EmitHandlerRegistration(spec, handlers, byId, diags));
-        AddSource(ctx, "HotReloadModules.g.cs", EmitHotReloadModules(modules, diags));
+        AddSource(ctx, "HotReloadModules.g.cs", EmitHotReloadModules(spec, modules, diags));
     }
 
     private static void AddSource(SourceProductionContext ctx, string hint, string content)
@@ -297,13 +297,17 @@ internal static class CodeEmitter
             : 0;
     }
 
-    private static string EmitHotReloadModules(ImmutableArray<ModuleInfo> modules, List<DiagItem> diags)
+    private static string EmitHotReloadModules(
+        ContractSpec spec, ImmutableArray<ModuleInfo> modules, List<DiagItem> diags)
     {
         var b = new StringBuilder();
         b.Append(Header);
         b.AppendLine("using System.Collections.Generic;");
         b.AppendLine("using NexTs.HotReload;\n");
-        b.AppendLine("namespace NexTs.Demo.Generated;\n");
+        // 命名空间必须跟其它产物一致：原来这里写死 NexTs.Demo.Generated，
+        // 换个 constants_namespace 就只有这一个文件跑偏，而它恰好是必须和
+        // HandlerRegistration 同处一个命名空间的那个（示例里靠它俩拼起来启动）。
+        b.Append("namespace ").Append(spec.ConstantsNamespace).AppendLine(".Generated;\n");
         b.AppendLine("/// <summary>编译期发现的热更模块入口，替代 Assembly.GetTypes() 反射。</summary>");
         b.AppendLine("public static class HotReloadModules");
         b.AppendLine("{");
