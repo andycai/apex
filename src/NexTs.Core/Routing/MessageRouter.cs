@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using NexTs.Protocol;
@@ -11,14 +10,15 @@ namespace NexTs.Routing;
 
 /// <summary>
 /// 把「消息 ID」绑到处理器上。MsgId 用 int/常量，不用字符串：省带宽、查表 O(1)。
-/// ResponseMsgId != 0 时，handler 的返回值会被框架自动封成 RpcResponse。
+///
+/// 只有 MsgId 一个参数：响应 MsgId 完全由 proto 的 @resp 推导（MsgMeta.ResponseOf）。
+/// 以前还能手写 ResponseMsgId / Rpc，两个属性除了让生成器报「你写错了」没有任何作用，
+/// 于是被删掉了——手写它现在根本编译不过，比编译期诊断更早拦住。
 /// </summary>
 [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
 public sealed class MessageHandlerAttribute : Attribute
 {
     public int MsgId { get; }
-    public int ResponseMsgId { get; set; } // 0 = 不自动回包（自行 session.NotifyAsync / ReplyAsync）
-    public bool Rpc { get; set; }          // 仅作文档/生成期校验用，框架按帧 Flags 判断
 
     public MessageHandlerAttribute(int msgId) => MsgId = msgId;
 }
@@ -34,7 +34,10 @@ public interface IMessageHandler<in T> : IMessageHandler
     ValueTask<object?> HandleAsync(Session session, T message, CancellationToken ct);
 }
 
-/// <summary>写业务 handler 时继承它，泛型强转由基类完成（旧版，返回 object?）。</summary>
+/// <summary>
+/// 不自动回包的 handler 用这个（返回 object? 由业务自己决定）；
+/// 需要框架自动封 RpcResponse 的用下面的 <see cref="MessageHandlerBase{TReq,TResp}"/>。
+/// </summary>
 public abstract class MessageHandlerBase<T> : IMessageHandler<T>
 {
     public abstract ValueTask<object?> HandleAsync(Session session, T message, CancellationToken ct);
@@ -74,11 +77,6 @@ public sealed class MessageRouter
 
     private readonly Dictionary<int, HandlerEntry> _handlers = new();
     private readonly object _gate = new();
-    private readonly Func<Type, object> _factory;
-
-    /// <param name="factory">不引入 DI 包，默认无参构造；接了容器后传 t => sp.GetRequiredService(t)。</param>
-    public MessageRouter(Func<Type, object>? factory = null)
-        => _factory = factory ?? (t => Activator.CreateInstance(t)!);
 
     public void Register(int msgId, IMessageHandler handler, int responseMsgId = 0, string moduleId = "aot")
     {
@@ -90,23 +88,6 @@ public sealed class MessageRouter
                 ResponseMsgId = responseMsgId,
                 ModuleId = moduleId,
             };
-        }
-    }
-
-    /// <summary>
-    /// 兼容接口：仍可用，但 v3 推荐 Router.RegisterGenerated()（编译期显式表）。
-    /// 反射只在「确实需要动态装载第三方程序集」时用；AOT / HybridCLR 主路径请走生成表。
-    /// </summary>
-    [Obsolete("改用生成器产出的 RegisterGenerated()；反射扫描在 Native AOT / 裁剪环境不可靠。")]
-    public void RegisterFromAssembly(Assembly assembly, string moduleId = "aot")
-    {
-        foreach (var type in assembly.GetTypes())
-        {
-            var attr = type.GetCustomAttribute<MessageHandlerAttribute>();
-            if (attr is null) continue;
-            if (type.IsAbstract || !typeof(IMessageHandler).IsAssignableFrom(type))
-                throw new InvalidOperationException($"{type.FullName} 标注了 MessageHandler 但未实现 IMessageHandler");
-            Register(attr.MsgId, (IMessageHandler)_factory(type), attr.ResponseMsgId, moduleId);
         }
     }
 

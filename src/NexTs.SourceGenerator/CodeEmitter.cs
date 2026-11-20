@@ -13,7 +13,6 @@ internal sealed class HandlerInfo
     public string FullName = "";
     public int MsgId;
     public string? MsgNameHint; // 生成期读不到 MsgIds 常量值时，退回用常量名解析
-    public int? WrittenRespId;
     public string? ReqType;
     public string? RespType;
     public bool HasBase;
@@ -244,10 +243,6 @@ internal static class CodeEmitter
                     diags.Add(new DiagItem(Diag.HandlerTypeMismatch, h.Location,
                         h.FullName, "TResp", expectedResp, h.RespType ?? "<无>"));
             }
-            if (h.WrittenRespId.HasValue && h.WrittenRespId.Value != respId)
-                diags.Add(new DiagItem(Diag.HandlerRespMismatch, h.Location,
-                    h.FullName, Hex(h.WrittenRespId.Value), respId == 0 ? "0（不回包）" : Hex(respId)));
-
             if (seen.TryGetValue(msgId, out var other))
                 diags.Add(new DiagItem(Diag.DuplicateHandler, h.Location,
                     Hex(msgId), other, h.FullName));
@@ -269,10 +264,8 @@ internal static class CodeEmitter
         b.AppendLine("public static class HandlerRegistration");
         b.AppendLine("{");
         b.AppendLine("    /// <summary>用法：server.Router.RegisterGenerated();</summary>");
-        b.AppendLine("    public static void RegisterGenerated(");
-        b.AppendLine("        this MessageRouter router, Func<Type, object>? factory = null)");
+        b.AppendLine("    public static void RegisterGenerated(this MessageRouter router)");
         b.AppendLine("    {");
-        b.AppendLine("        var _ = factory; // 预留 DI 接入点；当前全部显式 new，无 Activator");
         foreach (var (h, entry, _) in valid)
         {
             // ResponseMsgId 完全由 proto @resp 推导（MsgMeta.ResponseOf），不再靠人手写的 attribute 值

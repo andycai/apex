@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Reflection;
 using NexTs.Protocol;
 using NexTs.Routing;
 using NexTs.Server;
@@ -66,19 +64,6 @@ public sealed class HotReloadHost
             _modules[id] = module;
         }
         _server.RebuildPipeline();
-    }
-
-    /// <summary>兼容入口：动态装载第三方 DLL 时才用；AOT 主路径请走 LoadModules。</summary>
-    [Obsolete("改用 LoadModules(HotReloadModules.CreateAll())；反射扫描在 Native AOT / 裁剪环境不可靠。")]
-    public void LoadFrom(Assembly assembly, string? moduleIdOverride = null)
-    {
-        var modules = assembly.GetTypes()
-            .Where(t => typeof(IHotReloadModule).IsAssignableFrom(t)
-                        && !t.IsAbstract
-                        && t.GetConstructor(Type.EmptyTypes) != null)
-            .Select(t => (IHotReloadModule)Activator.CreateInstance(t)!)
-            .ToList();
-        LoadModules(modules, moduleIdOverride);
     }
 
     public void Unload(string moduleId)

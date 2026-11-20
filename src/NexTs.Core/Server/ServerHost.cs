@@ -80,7 +80,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     public event Action<Exception>? Error;
 
-    public ServerHost(ITransport transport, ServerOptions? options = null, Func<Type, object>? handlerFactory = null)
+    public ServerHost(ITransport transport, ServerOptions? options = null)
     {
         _transport = transport;
         _options = options ?? new ServerOptions();
@@ -91,7 +91,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         if (_options.ShutdownDrainTimeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout 必须为正数");
         _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
-        Router = new MessageRouter(handlerFactory);
+        Router = new MessageRouter();
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
             ? null

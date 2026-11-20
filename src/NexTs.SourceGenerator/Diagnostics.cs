@@ -51,11 +51,6 @@ internal static class Diag
         "handler {0} 的 {1} 期望 {2}，实际 {3}（契约由 proto @kind / @resp 推导，不能手改）",
         "NexTs.Handlers", DiagnosticSeverity.Error, true);
 
-    internal static readonly DiagnosticDescriptor HandlerRespMismatch = new(
-        "NXT009", "ResponseMsgId 与契约不符",
-        "handler {0} 手写 ResponseMsgId={1}，但契约要求 {2}；删掉手写值让生成器自动填",
-        "NexTs.Handlers", DiagnosticSeverity.Error, true);
-
     internal static readonly DiagnosticDescriptor DuplicateHandler = new(
         "NXT010", "同一 MsgId 重复注册",
         "MsgId {0} 被 {1} 与 {2} 同时标注，启动期注册表会产生歧义",

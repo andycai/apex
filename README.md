@@ -18,8 +18,8 @@ C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反
 
 | # | v2 | v3 |
 |---|---|---|
-| ① 零反射 | `Router.RegisterFromAssembly(asm)`、`HotReload.LoadFrom(asm)` 扫 `GetTypes()` + `Activator` | 生成器产出显式 `new XxxHandler()` / `new XxxModule()`；启动期零反射，Native AOT 安全 |
-| ② Req/Resp 绑死 | `[MessageHandler(MsgId, ResponseMsgId=...)]` 手写 int，配错运行时才炸 | `MessageHandlerBase<TReq,TResp>` 返回强类型；`ResponseMsgId` 由 proto `@resp` 自动推导（`MsgMeta.ResponseOf`），配错编译不过 |
+| ① 零反射 | `GetTypes()` + `Activator` 扫程序集找 handler / 模块 | 生成器产出显式 `new XxxHandler()` / `new XxxModule()`；启动期零反射，Native AOT 安全。**反射入口已删除**，不是 `[Obsolete]` 保留 |
+| ② Req/Resp 绑死 | attribute 上手写 `ResponseMsgId`（int），配错运行时才炸 | `MessageHandlerBase<TReq,TResp>` 返回强类型；响应 MsgId 只由 proto `@resp` 推导（`MsgMeta.ResponseOf`），attribute 只剩一个 `MsgId` 参数，想手写都没有位置 |
 | ③ 契约即路由 | `msg_ids.json` 只有 ID↔名字，FrameFlags 到处手写 | `.proto` 注释 `@kind rpc_req\|rpc_resp\|notify\|push\|internal` + `@resp` 驱动生成 `MsgMeta.DefaultFlags`、`CallXxxAsync` / `SendXxxAsync` / `PushXxxAsync` |
 
 **④ ArrayPool 消分配这次没动**：`Session.OnData` 的 `Payload.ToArray()` 要改成池化数组，就得在 Channel 消费后精确归还，生命周期横跨拆包器 / 中间件 / handler，在没有编译和压测验证的环境里引入它弊大于利。它属于性能优化，不属于「消反射」这条主线。
@@ -78,7 +78,6 @@ message ChatPush  { string text = 1; }
 | NXT006 | handler 的 MsgId 未登记在契约里 |
 | NXT007 | handler 没继承 `MessageHandlerBase<...>` |
 | **NXT008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
-| **NXT009** | **手写 `ResponseMsgId` 与 `@resp` 不一致** ← 逼你删掉手写值 |
 | NXT010 | 同一 MsgId 被两个 handler 标注 |
 | NXT011 | handler 未 `sealed`（warning） |
 | NXT012 | 热更模块缺无参构造 |
@@ -160,7 +159,7 @@ Core 不引用 `Google.Protobuf`，不引用 `MongoDB.Driver`，也**不引用�
 1. **Core / 协议接口 / 生成器产物只在 AOT 主工程打一份**，热更 DLL 只引用不重复打包，否则 `IMessageHandler`、`Session` 是两个 Type。
 2. **解析器注册、handler 注册、模块实例化全部是 AOT 侧显式代码**，`MessageParser<T>` 泛型实例化、handler 类型都在编译期可见，不会被裁剪。
 3. **不能真卸载程序集**：热更语义仍是「反注册旧 handler / 序列化器 + 注册新版本」；新旧共存期 proto 契约必须双向兼容（字段编号只增不改，废弃字段 `reserved`）。
-4. **动态装载第三方 DLL** 才用 `LoadFrom(Assembly)` / `RegisterFromAssembly(Assembly)`，这两个已标 `[Obsolete]` 并保留兼容；AOT 主路径一律走生成表。
+4. **没有反射装载入口**：`RegisterFromAssembly` / `LoadFrom` 已删除，只剩生成表一条路。第三方 DLL 若要参与路由，得在编译期让生成器看到它的 handler。
 5. **Actor 状态与 `TState` 类型不要放进热更 DLL**，否则反序列化会拿到旧类型。
 
 ## 从 Fantasy 借了什么、没借什么

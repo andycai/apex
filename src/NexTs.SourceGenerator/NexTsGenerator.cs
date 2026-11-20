@@ -74,12 +74,6 @@ public sealed class NexTsGenerator : IIncrementalGenerator
             info.MsgNameHint = LastName(args.Arguments[0].Expression);
         }
 
-        foreach (var named in attr.NamedArguments)
-        {
-            if (named.Key == "ResponseMsgId" && named.Value.Value is int respId)
-                info.WrittenRespId = respId;
-        }
-
         // 沿基类链找 MessageHandlerBase<TReq> / MessageHandlerBase<TReq,TResp>
         for (INamedTypeSymbol? b = sym.BaseType; b is not null; b = b.BaseType)
         {
