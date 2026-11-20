@@ -97,6 +97,7 @@ public sealed class TcpServerTransport : ITransport
         private readonly CancellationTokenSource _cts = new();
         private readonly SemaphoreSlim _writeGate = new(1, 1);
         private readonly byte[] _readBuffer = new byte[8192];
+        private bool _closed;
 
         public long Id { get; }
 
@@ -137,13 +138,24 @@ public sealed class TcpServerTransport : ITransport
 
         public async ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
         {
-            await _writeGate.WaitAsync(ct).ConfigureAwait(false);
-            try { await _stream.WriteAsync(data, ct).ConfigureAwait(false); }
-            finally { _writeGate.Release(); }
+            // 连接已经关了：对端收不到，写进去只会抛 ObjectDisposedException。
+            // 这种写入是「断开之后才排到的回包」（慢消费者被踢时最常见），
+            // 属于预期内的事件——不该进错误通道把生产告警刷爆。
+            if (Volatile.Read(ref _closed)) return;
+            try
+            {
+                await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+                try { await _stream.WriteAsync(data, ct).ConfigureAwait(false); }
+                finally { _writeGate.Release(); }
+            }
+            catch (ObjectDisposedException) { }
+            catch (IOException) { }
+            catch (SocketException) { }
         }
 
         public void Close()
         {
+            Volatile.Write(ref _closed, true);
             try { _cts.Cancel(); } catch (ObjectDisposedException) { }
             try { _client.Close(); } catch (Exception) { }
         }

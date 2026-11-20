@@ -577,6 +577,175 @@ internal static class Program
             CheckEq("[20] 关掉去重后重发会执行两次", await ReplayCoins(TimeSpan.Zero, true).ConfigureAwait(false), 2L);
         }
 
+        // ── [22] 慢消费者被踢不能凭空多出连接名额（上限是唯一的内存闸门） ──
+        {
+            var cap2Transport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var cap2Errors = new List<Exception>();
+            var cap2Server = new ServerHost(cap2Transport, new ServerOptions
+            {
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                RequireAuthentication = false,   // 这里只测连接计数，不掺认证
+                MaxConnections = 1,
+                InboundQueueCapacity = 2,
+                MessagesPerSecondPerConnection = 0, // 也别让限速抢先把它断掉
+                ActorFactory = id5 => new PlayerActor(id5, new InMemoryStateRepository<PlayerState>()),
+            });
+            cap2Server.Error += ex => { lock (cap2Errors) cap2Errors.Add(ex); };
+            // 每个请求都慢：入站队列只有 2 格，客户端刷 8 帧必然写满
+            cap2Server.Middlewares.Add(new SlowMiddleware(MsgIds.GetProfileReq, TimeSpan.FromMilliseconds(200)));
+            cap2Server.RebuildPipeline();
+            cap2Server.Serializers.RegisterAll();
+            cap2Server.Router.RegisterGenerated();
+            await cap2Server.StartAsync().ConfigureAwait(false);
+
+            // 真能连上并拿到回应，才算「这条连接被接受」。调用方负责持有 FrameClient，
+            // 名额只有在这一条还开着的时候才有意义。
+            async Task<bool> SurvivesAsync(FrameClient probe, int reqId)
+            {
+                try
+                {
+                    await probe.SendAsync(MakeProto(MsgIds.GetProfileReq, reqId, new GetProfileReq()))
+                        .ConfigureAwait(false);
+                    var r = await TryWaitForAsync(probe, f => f.RequestId == reqId, TimeSpan.FromMilliseconds(600))
+                        .ConfigureAwait(false);
+                    return r is not null;
+                }
+                catch (Exception) { return false; }
+            }
+
+            // 踢自己 3 次：每次都是「连上 -> 刷满队列 -> 被判定慢消费者断开」
+            for (int round = 0; round < 3; round++)
+            {
+                try
+                {
+                    using var flood = new FrameClient(cap2Transport.BoundPort);
+                    for (int i = 0; i < 8; i++)
+                        await flood.SendAsync(MakeProto(MsgIds.GetProfileReq, 910 + i, new GetProfileReq()))
+                            .ConfigureAwait(false);
+                    await Task.Delay(400).ConfigureAwait(false);
+                }
+                catch (Exception) { /* 被踢是预期结果 */ }
+                await Task.Delay(150).ConfigureAwait(false);
+            }
+
+            // 名额必须回到 0：一条连接能进（说明踢掉的那 3 条都归还了名额），
+            // 而它开着的时候第二条必须被拒（说明上限仍然是 1，没被踢成负数）
+            using var hold = new FrameClient(cap2Transport.BoundPort);
+            bool firstOk = await SurvivesAsync(hold, 900).ConfigureAwait(false);
+            bool secondOk;
+            try
+            {
+                using var other = new FrameClient(cap2Transport.BoundPort);
+                secondOk = await SurvivesAsync(other, 901).ConfigureAwait(false);
+            }
+            catch (Exception) { secondOk = false; } // 连上就被关 = 被拒
+            Check("[22] 踢掉慢消费者后名额已归还", firstOk);
+            Check("[22] 连续踢 3 次后连接上限仍然有效", firstOk && !secondOk,
+                $"(第一条={firstOk}, 第二条={secondOk})");
+
+            // 断开之后仍在排队的回包不该把错误通道刷爆
+            bool disposedStorm;
+            lock (cap2Errors)
+                disposedStorm = cap2Errors.Any(e => e is ObjectDisposedException ||
+                    e.ToString().Contains("ObjectDisposedException", StringComparison.Ordinal) ||
+                    e.Message.Contains("disposed object", StringComparison.Ordinal));
+            Check("[22] 断开后回包失败不进错误通道", !disposedStorm,
+                $"({cap2Errors.Count} 条错误)");
+
+            await cap2Server.DisposeAsync().ConfigureAwait(false);
+        }
+
+        // ── [23] handler 抛异常之后，同一条请求还能重发（不能永久静默） ──
+        {
+            var exTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var exServer = new ServerHost(exTransport, new ServerOptions
+            {
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                ActorFactory = id7 => new PlayerActor(id7, new InMemoryStateRepository<PlayerState>()),
+            });
+            exServer.Error += _ => { };
+            exServer.Serializers.RegisterAll();
+            exServer.Router.RegisterGenerated();
+            // 在生成注册之后覆盖：AddCoinsReq 必定炸
+            exServer.Router.Register(MsgIds.AddCoinsReq, new ExplodingHandler(), MsgIds.AddCoinsResp);
+            await exServer.StartAsync().ConfigureAwait(false);
+
+            using (var exClient = new FrameClient(exTransport.BoundPort))
+            {
+                await exClient.SendAsync(MakeProto(MsgIds.LoginReq, 80, Cred("explode"))).ConfigureAwait(false);
+                await exClient.WaitForAsync(
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 80, "ex login").ConfigureAwait(false);
+
+                await exClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 81, new AddCoinsReq { Delta = 1 }))
+                    .ConfigureAwait(false);
+                var first = await TryWaitForAsync(exClient, f => f.RequestId == 81).ConfigureAwait(false);
+
+                // 原样重发：如果异常路径没把去重表里的条目放掉，这里一个字节都不会回来
+                await exClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 81, new AddCoinsReq { Delta = 1 }))
+                    .ConfigureAwait(false);
+                var second = await TryWaitForAsync(exClient, f => f.RequestId == 81).ConfigureAwait(false);
+
+                Check("[23] 异常后重发仍然拿到响应", first is not null && second is not null,
+                    $"(first={(first is null ? "无" : "有")}, second={(second is null ? "无" : "有")})");
+                CheckEq("[23] 重发拿到的仍是同一个错误码",
+                    second is null ? -1 : ErrorPayload.Decode(second.Value.Payload.Span).Code,
+                    (int)ErrorCodes.Internal);
+            }
+            await exServer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        // ── [24] 心跳不能绕开限速；组合帧不能吞掉请求 ──
+        {
+            var hbTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var hbServer = new ServerHost(hbTransport, new ServerOptions
+            {
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                RequireAuthentication = false,
+                MessagesPerSecondPerConnection = 2,
+                MessageBurst = 2,
+                ActorFactory = id6 => new PlayerActor(id6, new InMemoryStateRepository<PlayerState>()),
+            });
+            hbServer.Serializers.RegisterAll();
+            hbServer.Router.RegisterGenerated();
+            await hbServer.StartAsync().ConfigureAwait(false);
+
+            using (var hb = new FrameClient(hbTransport.BoundPort))
+            {
+                // 先把 2 个额度用掉
+                for (int i = 0; i < 2; i++)
+                    await hb.SendAsync(MakeProto(MsgIds.GetProfileReq, 950 + i, new GetProfileReq()))
+                        .ConfigureAwait(false);
+                await Task.Delay(250).ConfigureAwait(false);
+
+                // 额度已耗尽：连发 10 条心跳，能出去的 pong 只能来自这段时间里补回的额度
+                // （2/s × 0.3s ≈ 0.6 个），不可能 10 条全回。全回就说明心跳在限速之外。
+                for (int i = 0; i < 10; i++)
+                    await hb.SendAsync(FrameCodec.ToArray(
+                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty))).ConfigureAwait(false);
+                await Task.Delay(300).ConfigureAwait(false);
+
+                int pongs = 0;
+                while (await TryWaitForAsync(hb, f => (f.Flags & FrameFlags.Heartbeat) != 0,
+                           TimeSpan.FromMilliseconds(150)).ConfigureAwait(false) is not null)
+                {
+                    if (++pongs > 10) break;
+                }
+                Check("[24] 额度耗尽后心跳也被限速", pongs <= 2, $"(pong={pongs}/10)");
+
+                // 组合帧：既回 pong，也必须真的处理那个请求
+                await Task.Delay(1200).ConfigureAwait(false);
+                var combo = new Frame(FrameFlags.Heartbeat | FrameFlags.RpcRequest,
+                    MsgIds.GetProfileReq, 960,
+                    new GetProfileReq { }.ToByteArray());
+                await hb.SendAsync(FrameCodec.ToArray(combo)).ConfigureAwait(false);
+                var comboReply = await TryWaitForAsync(hb, f => f.RequestId == 960).ConfigureAwait(false);
+                Check("[24] Heartbeat|RpcRequest 组合帧的请求不被吞掉", comboReply is not null,
+                    comboReply is null ? "(请求消失了)" : "(有回包)");
+            }
+            await hbServer.DisposeAsync().ConfigureAwait(false);
+        }
+
         // ── [21] 重连后 RequestId 从 1 重新编号，不能命中上一条连接的缓存 ──
         {
             // RequestId 是客户端按连接分配的。玩家断线重连后从 1 重新数，

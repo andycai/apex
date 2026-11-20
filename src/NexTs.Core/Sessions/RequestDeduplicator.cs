@@ -70,11 +70,15 @@ public sealed class RequestDeduplicator
 
             _entries[key] = new Entry { ExpiresAtTicks = Environment.TickCount64 + (long)_window.TotalMilliseconds };
             _order.Enqueue(key);
-            while (_entries.Count > _capacity && _order.Count > 0)
+            // 超限时淘汰最旧的一条。执行中的条目跳过而不是停下——停一次，
+            // 后面每条新请求都会再停一次，容量限制等于不存在。
+            var attempts = _order.Count;
+            while (_entries.Count > _capacity && attempts-- > 0 && _order.Count > 0)
             {
                 var oldest = _order.Dequeue();
-                if (_entries.TryGetValue(oldest, out var e) && e.Frame is not null) _entries.Remove(oldest);
-                else if (_entries.ContainsKey(oldest)) { _order.Enqueue(oldest); break; } // 仍在执行，别淘汰
+                if (!_entries.TryGetValue(oldest, out var e)) continue;
+                if (e.Frame is null) { _order.Enqueue(oldest); continue; } // 执行中，留到 Complete 之后
+                _entries.Remove(oldest);
             }
             cachedFrame = null;
             return true;
@@ -117,7 +121,8 @@ public sealed class RequestDeduplicator
             var oldest = _order.Peek();
             if (!_entries.TryGetValue(oldest, out var entry)) { _order.Dequeue(); continue; }
             if (entry.ExpiresAtTicks > now) return;
-            if (entry.Frame is null) return; // 执行中的条目由 Complete/Forget 负责
+            // 执行中但已过期：说明那次执行烂掉了（连接断了、handler 永久挂住），
+            // 留着它只会让 Sweep 永久停在这一条上，后面的过期条目再也清不掉。
             _order.Dequeue();
             _entries.Remove(oldest);
         }

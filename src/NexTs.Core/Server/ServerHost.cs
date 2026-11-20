@@ -200,7 +200,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     void ITransportSink.OnDisconnected(IConnection connection)
     {
         _dedupe?.ForgetConnection(connection.Id);
-        if (_sessions.TryRemove(connection.Id, out var session)) Detach(session);
+        if (_sessions.TryGetValue(connection.Id, out var session)) Detach(session);
     }
 
     /// <summary>
@@ -213,9 +213,15 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         Players.Bind(uid, session);
     }
 
-    /// <summary>连接离开的唯一出口：解绑 uid、归还连接计数、封住入站队列。</summary>
+    /// <summary>
+    /// 连接离开的唯一出口：摘出字典、解绑 uid、归还名额、封住入站队列。
+    /// 「先摘字典」是幂等的关键：慢消费者断开走一次 Detach，传输层随后又报一次
+    /// OnDisconnected 走第二次。无条件递减会让一次断开扣两个名额，别人反复踢自己
+    /// 就能把 MaxConnections 变成没有上限——上限是唯一的内存闸门，不能这么漏。
+    /// </summary>
     private void Detach(Session session)
     {
+        if (!_sessions.TryRemove(session.Id, out _)) return;
         Interlocked.Decrement(ref _connectionCount);
         if (session.UserId != 0)
             Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接
@@ -258,23 +264,28 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private async ValueTask ProcessAsync(Session session, InboundFrame inbound)
     {
         var flags = inbound.Flags;
+        // 在 try 之外声明：catch 里也要能放手，否则异常会把这条请求永远钉成「执行中」。
+        RequestDeduplicator.Key? dedupeKey = null;
         try
         {
-            if ((flags & FrameFlags.Heartbeat) != 0)
-            {
-                if (_options.AutoPong)
-                    await session.SendFrameAsync(
-                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
-                return;
-            }
-
-            // 限速在认证之前：连登录都刷的连接不该走到鉴权逻辑里去比对 HMAC
+            // 限速在认证之前：连登录都刷的连接不该走到鉴权逻辑里去比对 HMAC。
+            // 心跳也要占额度——否则它在限速之外，一条连接光刷心跳就能把带宽和 CPU 打满。
             if (!session.TryConsumeMessage())
             {
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.RateLimited, "请求过于频繁").ConfigureAwait(false);
                 return;
+            }
+
+            if ((flags & FrameFlags.Heartbeat) != 0)
+            {
+                if (_options.AutoPong)
+                    await session.SendFrameAsync(
+                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+                // 只带心跳就到此为止；但 Heartbeat|RpcRequest 的组合帧不能在这里 return，
+                // 否则 pong 回了、请求被静默丢掉，客户端只能等到超时。
+                if ((flags & FrameFlags.RpcRequest) == 0) return;
             }
 
             // 认证闸门放在最前面：未认证的连接连消息体都不该被路由/执行。
@@ -301,7 +312,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
             // 重放保护：只有在已认证、且客户端给了 RequestId 的情况下才能判断「这是同一个请求」。
             // 未认证的连接不参与去重——登录本身就允许重试，用 uid=0 当键会把两个玩家的登录合并。
-            RequestDeduplicator.Key? dedupeKey = null;
             if (_dedupe is not null
                 && (flags & FrameFlags.RpcRequest) != 0
                 && inbound.RequestId != 0
@@ -353,6 +363,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             // 细节只进服务端日志；对端只拿到一个稳定错误码和人话。
             // 原来这里直接回 ex.Message：仓储连接串、驱动类型名、文件路径都会漏给客户端。
             Error?.Invoke(ex);
+            // 必须放手：不放的话这个 (uid, 连接, MsgId, RequestId) 会永远停在「执行中」，
+            // 客户端重发只能等到 RPC 超时——比根本没做去重更糟。
+            if (dedupeKey is { } failedKey) _dedupe!.Forget(failedKey);
             if ((flags & FrameFlags.RpcRequest) != 0)
                 await session.ReplyErrorAsync(inbound.RequestId, CodeOf(ex), Describe(ex)).ConfigureAwait(false);
         }
