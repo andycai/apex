@@ -25,6 +25,9 @@ public sealed class ServerOptions
 
     /// <summary>空闲 Actor 回收时间；到期会先 flush 再移除。</summary>
     public TimeSpan ActorIdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>停服时等各连接把已收到的消息处理完的上限；超时后强制拆 Actor。</summary>
+    public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
@@ -74,7 +77,28 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     public async Task StopAsync()
     {
         await _transport.StopAsync().ConfigureAwait(false);
-        foreach (var session in _sessions.Values) session.Complete();
+
+        // 先断输入再排空：transport 停了之后不会再有新帧，但每条连接的消费链
+        // 可能还有已收到的消息在跑（handler 正在 Ask Actor / 正在落库）。
+        var draining = new List<Task>(_sessions.Count);
+        foreach (var session in _sessions.Values)
+        {
+            session.Complete();
+            draining.Add(session.Consumption);
+        }
+
+        if (draining.Count > 0)
+        {
+            var drained = Task.WhenAll(draining);
+            // 排空不设上限会让一个卡死的 handler 把进程停不下来；超时后带着未完成项继续关
+            if (await Task.WhenAny(drained, Task.Delay(_options.ShutdownDrainTimeout)).ConfigureAwait(false) != drained)
+                Error?.Invoke(new TimeoutException(
+                    $"停服排空超时（{_options.ShutdownDrainTimeout.TotalSeconds:0.#}s），仍有 {draining.Count} 条连接未处理完"));
+            else
+                try { await drained.ConfigureAwait(false); }
+                catch (Exception ex) { Error?.Invoke(ex); }
+        }
+
         // Complete 后每个 Actor 的邮箱会排空剩余消息，再执行最终一次落库
         if (Actors is not null) await Actors.DisposeAsync().ConfigureAwait(false);
     }

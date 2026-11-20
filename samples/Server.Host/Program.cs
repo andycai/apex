@@ -12,8 +12,10 @@ using NexTs.Demo.Proto;
 using NexTs.Persistence;
 using NexTs.Persistence.Mongo;
 using NexTs.Protocol;
+using NexTs.Routing;
 using NexTs.Rpc;
 using NexTs.Server;
+using NexTs.Sessions;
 using NexTs.Transport.Tcp;
 
 namespace NexTs.Demo;
@@ -235,6 +237,41 @@ internal static class Program
             CheckEq("[11] 正确 MsgId 的响应正常完成", (string?)await ok.ConfigureAwait(false), "done");
         }
 
+        // ── 停服排空：handler 在途时停服，已接的写入不能丢 ──
+        {
+            var drainRepo = new InMemoryStateRepository<PlayerState>();
+            var drainTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var drainServer = new ServerHost(drainTransport, new ServerOptions
+            {
+                RpcTimeout = TimeSpan.FromSeconds(5),
+                ActorFactory = id => new PlayerActor(id, drainRepo, TimeSpan.FromMilliseconds(100)),
+            });
+            drainServer.Serializers.RegisterAll();
+            drainServer.Router.RegisterGenerated();
+            // 只拖慢 AddCoins：制造「帧已经到了、handler 还在跑」的窗口
+            drainServer.Middlewares.Add(new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300)));
+            await drainServer.StartAsync().ConfigureAwait(false);
+
+            using (var drainClient = new FrameClient(drainTransport.BoundPort))
+            {
+                long duid = DemoUids.Of("drain");
+                await drainClient.SendAsync(MakeProto(MsgIds.LoginReq, 901, new LoginReq { Account = "drain" }))
+                    .ConfigureAwait(false);
+                await drainClient.WaitForAsync(
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 901, "LoginResp").ConfigureAwait(false);
+
+                await drainClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 902, new AddCoinsReq { Delta = 5 }))
+                    .ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false); // handler 已进中间件，还没拿到 Actor 结果
+                await drainServer.StopAsync().ConfigureAwait(false);
+
+                var persisted = await drainRepo.LoadAsync($"player:{duid}", CancellationToken.None)
+                    .ConfigureAwait(false);
+                CheckEq("[12] 停服排空：在途写入已落库", persisted?.Coins, 5L);
+            }
+            await drainServer.DisposeAsync().ConfigureAwait(false);
+        }
+
         if (mongo is null)
         {
             var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
@@ -249,6 +286,26 @@ internal static class Program
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(_failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{_failures} 项 ==");
         return _failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>只拖慢指定 MsgId，用来构造「停服时 handler 在途」的场景。</summary>
+    private sealed class SlowMiddleware : IMessageMiddleware
+    {
+        private readonly int _msgId;
+        private readonly TimeSpan _delay;
+
+        public SlowMiddleware(int msgId, TimeSpan delay)
+        {
+            _msgId = msgId;
+            _delay = delay;
+        }
+
+        public async ValueTask InvokeAsync(
+            Session session, MessageContext ctx, MessageDelegate next, CancellationToken ct)
+        {
+            if (ctx.MsgId == _msgId) await Task.Delay(_delay, ct).ConfigureAwait(false);
+            await next(session, ctx, ct).ConfigureAwait(false);
+        }
     }
 
     private sealed class BrokenRepository : IStateRepository<PlayerState>
