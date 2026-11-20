@@ -58,6 +58,8 @@ internal static class Program
         Console.WriteLine($"storage = {(mongo is null ? "InMemory" : "MongoDB")}");
 
         var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        // accept 失败不是断链：循环会退避重试，但必须留痕，否则端口在听、没人接连接也看不出来
+        transport.AcceptError += ex => Console.WriteLine($"[accept-error] {ex.GetType().Name}: {ex.Message}");
         var options = new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),

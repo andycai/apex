@@ -25,6 +25,9 @@ public sealed class TcpServerTransport : ITransport
 
     public TcpServerTransport(IPAddress address, int port) => _endPoint = new IPEndPoint(address, port);
 
+    /// <summary>单次 accept 失败（EMFILE / ECONNABORTED 等）时抛出，供宿主记录；不影响继续接受连接。</summary>
+    public event Action<Exception>? AcceptError;
+
     /// <summary>port 传 0 时由系统分配，启动后读这个属性拿实际端口（自测用）。</summary>
     public int BoundPort => _listener is null ? 0 : ((IPEndPoint)_listener.LocalEndpoint).Port;
 
@@ -59,21 +62,32 @@ public sealed class TcpServerTransport : ITransport
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
-        try
+        while (!ct.IsCancellationRequested)
         {
-            while (!ct.IsCancellationRequested)
+            TcpClient client;
+            try
             {
-                var client = await _listener!.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                long id = Interlocked.Increment(ref _nextId);
-                var conn = new TcpConnection(id, client, _sink!, OnClosed);
-                _connections[id] = conn;
-                _sink!.OnConnected(conn);
-                conn.Start();
+                client = await _listener!.AcceptTcpClientAsync(ct).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+            catch (SocketException ex)
+            {
+                // try 包住整个 while 的话，一次 EMFILE / ECONNABORTED 就让服务端
+                // 永久不再接受连接（进程活着、端口在听，但没人 accept），且静默：
+                // 这里只让当前这次失败退出，退避后继续。
+                AcceptError?.Invoke(ex);
+                try { await Task.Delay(TimeSpan.FromMilliseconds(100), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                continue;
+            }
+
+            long id = Interlocked.Increment(ref _nextId);
+            var conn = new TcpConnection(id, client, _sink!, OnClosed);
+            _connections[id] = conn;
+            _sink!.OnConnected(conn);
+            conn.Start();
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
-        catch (SocketException) { }
     }
 
     private void OnClosed(long id) => _connections.TryRemove(id, out _);
