@@ -21,6 +21,9 @@ public interface IActor
     ValueTask TellAsync(object message, CancellationToken ct);
     ValueTask<TResp> AskAsync<TResp>(object message, TimeSpan? timeout = null, CancellationToken ct = default);
     Task StopAsync();
+
+    /// <summary>激活失败的根因；非 null 说明这个实例已废，容器应该把它换掉而不是继续复用它。</summary>
+    Exception? ActivationError { get; }
 }
 
 /// <summary>

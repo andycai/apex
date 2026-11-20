@@ -212,9 +212,27 @@ internal static class Program
             catch (Exception ex) { caught = ex; }
             sw.Stop();
             Check("[10] 激活失败不挂到超时",
-                caught is not null && sw.ElapsedMilliseconds < 1000,
+                caught is not null && caught is not TimeoutException && sw.ElapsedMilliseconds < 1000,
                 $"(耗时 {sw.ElapsedMilliseconds}ms，异常={caught?.GetType().Name ?? "无"})");
+
+            // Tell 是没返回值的那一半：原来它一直「成功」，消息进了一个没人读的邮箱
+            Exception? tellError = null;
+            try { await actor.TellAsync(new GetProfile(), CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) { tellError = ex; }
+            Check("[10] 激活失败的 Actor 不接受 Tell", tellError is not null,
+                "(Tell 静默成功 = 消息进了没人读的邮箱)");
             await actor.StopAsync().ConfigureAwait(false);
+
+            // 容器必须把这个废实例换掉，否则这个 uid 从此再也用不了
+            var retryRepo = new BrokenRepository();
+            await using var retryActors = new ActorSystem(
+                id => new PlayerActor(id, retryRepo, TimeSpan.FromSeconds(30)),
+                TimeSpan.FromSeconds(30));
+            var key = ActorId.Player(-2);
+            try { await retryActors.AskAsync<ProfileDto>(key, new GetProfile(), TimeSpan.FromSeconds(2),
+                CancellationToken.None).ConfigureAwait(false); } catch (Exception) { }
+            Check("[10] 激活失败后容器淘汰该实例，可重试", retryActors.Count == 0,
+                $"(容器里还剩 {retryActors.Count} 个)");
         }
 
         // ── 响应 MsgId 校验：类型不对的响应不能提前完成别人的调用 ──
