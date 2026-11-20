@@ -519,6 +519,100 @@ internal static class Program
             await rateServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // ── [20] 客户端超时重发同一条请求，业务只能生效一次 ──
+        {
+            // 同一个 (uid, MsgId, RequestId) 发两遍：第二次必须拿到第一次的响应字节，
+            // 而不是再执行一次。移动端「没收到响应就重发」是常态，缺这一层就是加两次币。
+            async Task<long> ReplayCoins(TimeSpan window, bool sameRequestId)
+            {
+                var dupTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+                var dupRepo = new InMemoryStateRepository<PlayerState>();
+                var dupServer = new ServerHost(dupTransport, new ServerOptions
+                {
+                    RpcTimeout = TimeSpan.FromSeconds(2),
+                    AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                    RequestDeduplicationWindow = window,
+                    ActorFactory = id3 => new PlayerActor(id3, dupRepo, persistInterval: TimeSpan.FromMilliseconds(60)),
+                });
+                dupServer.Serializers.RegisterAll();
+                dupServer.Router.RegisterGenerated();
+                await dupServer.StartAsync().ConfigureAwait(false);
+
+                long replayUid;
+                using (var dup = new FrameClient(dupTransport.BoundPort))
+                {
+                    await dup.SendAsync(MakeProto(MsgIds.LoginReq, 70, Cred("replay"))).ConfigureAwait(false);
+                    var login = await dup.WaitForAsync(
+                        f => f.MsgId == MsgIds.LoginResp && f.RequestId == 70, "replay login").ConfigureAwait(false);
+                    replayUid = LoginResp.Parser.ParseFrom(login.Payload.ToArray()).Uid;
+
+                    var payload = new AddCoinsReq { Delta = 1 };
+                    await dup.SendAsync(MakeProto(MsgIds.AddCoinsReq, 71, payload)).ConfigureAwait(false);
+                    var first = await dup.WaitForAsync(f => f.RequestId == 71, "first add").ConfigureAwait(false);
+
+                    // 重发：RequestId 相同 = 同一次请求；换一个号才是另一次请求
+                    int secondReqId = sameRequestId ? 71 : 72;
+                    await dup.SendAsync(MakeProto(MsgIds.AddCoinsReq, secondReqId, payload)).ConfigureAwait(false);
+                    var second = await dup.WaitForAsync(
+                        f => f.RequestId == secondReqId && f.MsgId == MsgIds.AddCoinsResp, "second add").ConfigureAwait(false);
+
+                    // 只有去重开着时「两次响应相同」才成立；关掉去重那条是负向对照
+                    if (sameRequestId && window > TimeSpan.Zero)
+                        Check("[20] 重发拿到的是第一次的响应字节",
+                            first.Payload.Span.SequenceEqual(second.Payload.Span),
+                            $"(first={AddCoinsResp.Parser.ParseFrom(first.Payload.ToArray()).Coins}, " +
+                            $"second={AddCoinsResp.Parser.ParseFrom(second.Payload.ToArray()).Coins})");
+                }
+                await dupServer.DisposeAsync().ConfigureAwait(false);
+                await Task.Delay(150).ConfigureAwait(false); // 等最后一次落库
+                var final = await dupRepo.LoadAsync($"player:{replayUid}", CancellationToken.None).ConfigureAwait(false);
+                return final?.State.Coins ?? -1;
+            }
+
+            // 去重开着：两次重发只加一次
+            CheckEq("[20] 重发同一条请求只执行一次", await ReplayCoins(TimeSpan.FromMinutes(2), true).ConfigureAwait(false), 1L);
+            // 换个 RequestId：是新请求，必须真的执行——去重不能把正常重复操作也吞掉
+            CheckEq("[20] 换 RequestId 是另一次请求", await ReplayCoins(TimeSpan.FromMinutes(2), false).ConfigureAwait(false), 2L);
+            // 关掉去重：同一请求会执行两遍（证明这条检查本身是有牙的）
+            CheckEq("[20] 关掉去重后重发会执行两次", await ReplayCoins(TimeSpan.Zero, true).ConfigureAwait(false), 2L);
+        }
+
+        // ── [21] 重连后 RequestId 从 1 重新编号，不能命中上一条连接的缓存 ──
+        {
+            // RequestId 是客户端按连接分配的。玩家断线重连后从 1 重新数，
+            // 如果去重表只按 uid 记，新连接的第 1 号请求会回放旧连接的一份毫不相干的响应。
+            var rcTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var rcRepo = new InMemoryStateRepository<PlayerState>();
+            var rcServer = new ServerHost(rcTransport, new ServerOptions
+            {
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                ActorFactory = id4 => new PlayerActor(id4, rcRepo, persistInterval: TimeSpan.FromMilliseconds(60)),
+            });
+            rcServer.Serializers.RegisterAll();
+            rcServer.Router.RegisterGenerated();
+            await rcServer.StartAsync().ConfigureAwait(false);
+
+            long rcUid = 0;
+            for (int round = 0; round < 2; round++)
+            {
+                using var rc = new FrameClient(rcTransport.BoundPort);
+                await rc.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("reconnect"))).ConfigureAwait(false);
+                var login = await rc.WaitForAsync(
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 1, "rc login").ConfigureAwait(false);
+                rcUid = LoginResp.Parser.ParseFrom(login.Payload.ToArray()).Uid;
+
+                // 两条连接都用 RequestId = 2 发同一条 +1：这是两次真实的加币
+                await rc.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
+                await rc.WaitForAsync(f => f.RequestId == 2 && f.MsgId == MsgIds.AddCoinsResp, "rc add").ConfigureAwait(false);
+            }
+
+            await rcServer.DisposeAsync().ConfigureAwait(false);
+            await Task.Delay(150).ConfigureAwait(false);
+            var rcFinal = await rcRepo.LoadAsync($"player:{rcUid}", CancellationToken.None).ConfigureAwait(false);
+            CheckEq("[21] 重连后同号 RequestId 照常执行", rcFinal?.State.Coins, 2L);
+        }
+
         // ── [18] 落库必须带版本：别人先写过就不能覆盖 ──
         {
             var conflictRepo = new ConflictRepository();

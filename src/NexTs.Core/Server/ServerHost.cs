@@ -48,6 +48,15 @@ public sealed class ServerOptions
 
     /// <summary>允许的突发帧数；默认允许 1 秒的额度一次性用掉。</summary>
     public int MessageBurst { get; init; }
+
+    /// <summary>
+    /// 同 (uid, MsgId, RequestId) 的去重窗口；<see cref="TimeSpan.Zero"/> = 关闭。
+    /// 客户端超时重发在移动端是常态，没有这一层重发就真的执行两次。
+    /// </summary>
+    public TimeSpan RequestDeduplicationWindow { get; init; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>去重表上限；重放窗口有限，不追全历史。</summary>
+    public int RequestDeduplicationCapacity { get; init; } = 8192;
 }
 
 /// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
@@ -61,6 +70,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private int _disposed;
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
+    private readonly RequestDeduplicator? _dedupe;
 
     public SerializerRegistry Serializers { get; } = new();
     public MessageRouter Router { get; }
@@ -87,6 +97,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         if (_options.ShutdownDrainTimeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout 必须为正数");
         _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
+        _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
+            ? new RequestDeduplicator(_options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow)
+            : null;
         Router = new MessageRouter();
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
@@ -186,6 +199,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     void ITransportSink.OnDisconnected(IConnection connection)
     {
+        _dedupe?.ForgetConnection(connection.Id);
         if (_sessions.TryRemove(connection.Id, out var session)) Detach(session);
     }
 
@@ -285,6 +299,27 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 return;
             }
 
+            // 重放保护：只有在已认证、且客户端给了 RequestId 的情况下才能判断「这是同一个请求」。
+            // 未认证的连接不参与去重——登录本身就允许重试，用 uid=0 当键会把两个玩家的登录合并。
+            RequestDeduplicator.Key? dedupeKey = null;
+            if (_dedupe is not null
+                && (flags & FrameFlags.RpcRequest) != 0
+                && inbound.RequestId != 0
+                && session.UserId != 0)
+            {
+                var key = new RequestDeduplicator.Key(
+                    session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
+                if (!_dedupe.TryBegin(key, out var cachedFrame))
+                {
+                    // 重放：把第一次的响应原样再发一遍；还在执行时什么都不发，
+                    // 因为那次的响应会带回同一个 RequestId。
+                    if (cachedFrame is not null)
+                        await session.SendEncodedAsync(cachedFrame).ConfigureAwait(false);
+                    return;
+                }
+                dedupeKey = key;
+            }
+
             var message = Serializers.Deserialize(inbound.MsgId, inbound.Payload);
             var ctx = new MessageContext
             {
@@ -297,14 +332,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
             if ((flags & FrameFlags.RpcRequest) == 0) return;
 
-            if (ctx.ShortCircuited || ctx.Reply is null)
-                await session.ReplyErrorAsync(
+            var reply = ctx.ShortCircuited || ctx.Reply is null
+                ? Session.BuildError(
                     inbound.RequestId,
                     ctx.ErrorCode == 0 ? ErrorCodes.Internal : ctx.ErrorCode,
-                    ctx.Error ?? "handler 未返回响应").ConfigureAwait(false);
-            else
-                await session.ReplyAsync(inbound.RequestId, ctx.Reply.Value.MsgId, ctx.Reply.Value.Body)
-                    .ConfigureAwait(false);
+                    ctx.Error ?? "handler 未返回响应")
+                : session.BuildReply(inbound.RequestId, ctx.Reply.Value.MsgId, ctx.Reply.Value.Body);
+
+            // 成功的响应才进去重表：失败可能是瞬时的（数据库抖了一下），
+            // 把错误也缓存两分钟等于让玩家在两分钟内反复拿到同一个失败。
+            if (dedupeKey is { } completedKey)
+            {
+                if ((reply.Flags & FrameFlags.Error) == 0) _dedupe!.Complete(completedKey, FrameCodec.ToArray(reply));
+                else _dedupe!.Forget(completedKey);
+            }
+            await session.SendFrameAsync(reply).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

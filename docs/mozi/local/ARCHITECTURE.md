@@ -29,5 +29,6 @@
 - **依赖方向：** `Core` 零 NuGet 依赖，是唯一被所有其它项目引用的基底；`Protobuf`、`Persistence.Mongo`、`Transport.Tcp` 各自单向依赖 `Core`，彼此之间不互相引用。生成器以 `OutputItemType="Analyzer" ReferenceOutputAssembly="false"` 接入宿主，不把 Roslyn 依赖带进运行时。
 - **生成器产物不入库：** `EmitCompilerGeneratedFiles=true` 让产物落在 `obj/generated/` 仅供查看；`.gitignore` 忽略 `generated/`、`bin/`、`obj/`。
 - **过载边界：** 三条队列都有界（连接入站 `ServerOptions.InboundQueueCapacity`、Actor 邮箱 `ActorBase.DefaultMailboxCapacity`、在线连接数 `ServerOptions.MaxConnections`），满了让生产者等而不是丢消息；入站队列写满判定为慢消费者并断链。停服先排空在途消息（`ServerOptions.ShutdownDrainTimeout`）再拆 Actor。这些是内存上界的唯一来源，不要再引入 `Channel.CreateUnbounded`。
+- **重发去重的边界：** 框架只保证「同 uid + 同 MsgId + 同 RequestId」执行一次（`ServerOptions.RequestDeduplicationWindow`，默认 2 分钟，`TimeSpan.Zero` 关闭）。客户端换 RequestId 重发，框架无从判断那是重试还是新请求——那是业务幂等键，属于 handler。只缓存成功响应：失败可能是瞬时的，缓存两分钟等于让玩家反复撞同一堵墙。
 - **零反射约束：** 启动期不使用 `Assembly.GetTypes()` / `Activator`；Handler 与热更模块都由生成器产出显式 `new`，这是 Native AOT 安全的前提，不要为了少写注册代码而恢复反射扫描。
 - **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。

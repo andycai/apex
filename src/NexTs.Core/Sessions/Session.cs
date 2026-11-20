@@ -170,6 +170,14 @@ public sealed class Session
         finally { _sendGate.Release(); }
     }
 
+    /// <summary>发一帧已经编码好的字节（去重命中时直接回放原帧，不重新序列化）。</summary>
+    internal async ValueTask SendEncodedAsync(byte[] encodedFrame, CancellationToken ct = default)
+    {
+        await _sendGate.WaitAsync(ct).ConfigureAwait(false);
+        try { await _connection.SendAsync(encodedFrame, ct).ConfigureAwait(false); }
+        finally { _sendGate.Release(); }
+    }
+
     /// <summary>单向推送，RequestId = 0，不等响应。</summary>
     public ValueTask NotifyAsync(int msgId, object message, CancellationToken ct = default)
     {
@@ -201,17 +209,19 @@ public sealed class Session
 
     /// <summary>处理 RpcRequest 时回包，RequestId 原样带回。</summary>
     public ValueTask ReplyAsync(int requestId, int msgId, object response, CancellationToken ct = default)
-    {
-        var payload = _serializer.Serialize(msgId, response);
-        return SendFrameAsync(new Frame(FrameFlags.RpcResponse, msgId, requestId, payload), ct);
-    }
+        => SendFrameAsync(BuildReply(requestId, msgId, response), ct);
+
+    /// <summary>把回包编码成帧；去重层要缓存同一份字节。</summary>
+    internal Frame BuildReply(int requestId, int msgId, object response)
+        => new(FrameFlags.RpcResponse, msgId, requestId, _serializer.Serialize(msgId, response));
+
+    internal static Frame BuildError(int requestId, int code, string message)
+        => new(FrameFlags.RpcResponse | FrameFlags.Error, 0, requestId, new ErrorPayload(code, message).Encode());
 
     /// <summary>
     /// 回一个错误响应。<paramref name="code"/> 是稳定契约（<see cref="ErrorCodes"/>），
     /// <paramref name="message"/> 只给人看——调用方不要把内部异常文本传进来。
     /// </summary>
     public ValueTask ReplyErrorAsync(int requestId, int code, string message, CancellationToken ct = default)
-        => SendFrameAsync(
-            new Frame(FrameFlags.RpcResponse | FrameFlags.Error, 0, requestId,
-                new ErrorPayload(code, message).Encode()), ct);
+        => SendFrameAsync(BuildError(requestId, code, message), ct);
 }
