@@ -20,6 +20,10 @@
 >
 > 条目被某个会失败的东西钉住的那一刻就是它的退休时点：执行者到位即删掉文字。
 
+- [2026-11-21｜命令失败] **编辑器诊断不能当判据：** 批量改名后 pi-lens/LSP 会对 Program.cs 报 40 条 `A namespace cannot directly contain members` / `MsgIds does not exist`，而 `dotnet build` 每次都是 0 error。按 LSP 的红去改代码会改坏一个本来绿的树 -> 只认 `./scripts/verify.sh`（内含 `dotnet build NexTs.sln`），LSP 的红先当噪音，除非构建也红 ｜ 执行者: type（verify.sh 的构建段会在同一次运行里证伪）
+- [2026-11-21｜缺陷] **`ConcurrentDictionary.TryRemove` 比的是引用：** `Evict` 用 `new Lazy<IActor>(() => actor)` 去删，内容一样但引用不同，永远删不掉，激活失败的 Actor 于是永久钉住那个 uid -> 先 `TryGetValue` 取回字典里那个实例，按引用比对后再删 ｜ 执行者: type（自测 `[10] 激活失败后容器淘汰该实例`）
+- [2026-11-21｜缺陷] **停服排空要快照在前面：** 先停传输再读会话表，会读到一张已经被 `OnDisconnected` 摘空的表，在途 handler 既不 Complete 也不排空 -> 先 `_sessions.Values.ToList()` 再停传输 ｜ 执行者: type（自测 `[12]`，曾 3 次里红 2 次）
+
 ## 什么时候写
 
 - 同一类错误在本项目出现第二次；一次性笔误与 3 个月内不会再遇到的事件不写，当场改正即可。
