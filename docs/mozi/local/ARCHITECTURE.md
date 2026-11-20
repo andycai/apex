@@ -14,10 +14,11 @@
 
 > 填具体命令与判定标准，不写结果与耗时。
 
-- **一键入口：** `bash scripts/verify.sh`。串起契约校验 → 六工程构建 → 端到端自测，任一步失败即非 0。日常只说「验过了」时跑这条。
-- **构建：** `dotnet build samples/Server.Host/Server.Host.csproj`。失败即不可交付；判定标准是 `Build succeeded` 且 0 error / 0 warning。
-- **测试：** 本项目暂无独立测试工程，端到端自测内嵌在宿主里，见下一行。
-- **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测结束 ==`，且 `[0]`–`[9]` 十项全部出现、`[4][5][6]` 均为 `coins=10`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
+- **一键入口：** `./scripts/verify.sh`。串起契约校验 → `dotnet build NexTs.sln`（六工程）→ 端到端自测，任一步失败即以 exit 1 退出。日常只说「验过了」时跑这条。
+- **构建：** `dotnet build NexTs.sln`。判定标准是 `Build succeeded` 且 0 error / 0 warning。
+- **测试：** 本项目没有独立测试工程，端到端自测内嵌在宿主里；每条检查都经「改错期望值 → 必须红」验证过，因此「全绿」是有信号的结果。
+- **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测通过 ==`，且 `[0]`–`[14]` 每条检查都是 `PASS`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
+- **单一断言出口：** 自测里只允许用 `Check(...)` / `CheckEq(...)`，禁止裸 `Console.WriteLine` 断言——它不会让进程失败。
 - **契约校验（无 .NET SDK 时）：** `python3 tools/check_contract.py`。判定标准：输出 `=== 契约校验通过（proto 注释 / MsgId / @resp 三者一致） ===`。
 - **生成器产物查看：** `dotnet build` 后读 `samples/Server.Host/obj/generated/`。不入库，`.gitignore` 已忽略。
 
@@ -27,5 +28,6 @@
 - **命名空间约定：** 所有库项目前缀 `NexTs.`，程序集名与目录名一致（`src/NexTs.<Area>`）；示例宿主是 `samples/Server.Host`，其代码命名空间为 `NexTs.Demo`，生成代码落在 `NexTs.Demo.Generated`。改名前缀时必须连带改 `proto/msg_ids.json` 的 `csharp_namespace` / `constants_namespace`，否则生成器与 protoc 产物的命名空间会分叉。
 - **依赖方向：** `Core` 零 NuGet 依赖，是唯一被所有其它项目引用的基底；`Protobuf`、`Persistence.Mongo`、`Transport.Tcp` 各自单向依赖 `Core`，彼此之间不互相引用。生成器以 `OutputItemType="Analyzer" ReferenceOutputAssembly="false"` 接入宿主，不把 Roslyn 依赖带进运行时。
 - **生成器产物不入库：** `EmitCompilerGeneratedFiles=true` 让产物落在 `obj/generated/` 仅供查看；`.gitignore` 忽略 `generated/`、`bin/`、`obj/`。
+- **过载边界：** 三条队列都有界（连接入站 `ServerOptions.InboundQueueCapacity`、Actor 邮箱 `ActorBase.DefaultMailboxCapacity`、在线连接数 `ServerOptions.MaxConnections`），满了让生产者等而不是丢消息；入站队列写满判定为慢消费者并断链。停服先排空在途消息（`ServerOptions.ShutdownDrainTimeout`）再拆 Actor。这些是内存上界的唯一来源，不要再引入 `Channel.CreateUnbounded`。
 - **零反射约束：** 启动期不使用 `Assembly.GetTypes()` / `Activator`；Handler 与热更模块都由生成器产出显式 `new`，这是 Native AOT 安全的前提，不要为了少写注册代码而恢复反射扫描。
 - **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。
