@@ -83,7 +83,7 @@ message ChatPush  { string text = 1; }
 | NXT011 | handler 未 `sealed`（warning） |
 | NXT012 | 热更模块缺无参构造 |
 
-没有 .NET SDK 的环境先跑：
+只有 Python 的环境先跑契约校验（构建需要 .NET 8+ SDK）：
 
 ```bash
 python3 tools/check_contract.py          # 严格校验 + 打印 @resp 配对与 kind 分布
@@ -174,13 +174,22 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 ## 上生产前要补的清单
 
 - TLS / WS 握手认证、握手期消息白名单、心跳超时踢线
-- Channel 改有界 + 背压（保留 `SingleReader` 保序）；`ArrayPool<byte>` 消 `Payload.ToArray()` 分配
+- `ArrayPool<byte>` 消 `Payload.ToArray()` 分配（队列已是有界 + 背压，见 `ServerOptions`）
 - `Compressed` 位落地、大包分片、限流 / 防重放 / 幂等键（放 Middleware）
 - Mongo：`state` 加 `Version` + `$eq` 乐观锁、按 `ActorId.Kind` 分集合、写关注级别、索引与归档
 - Actor 迁移 / 跨服路由（当前单进程 ActorSystem）、停服灰度与状态回放
 - 服务间内部 RPC 重试 / 熔断 / 超时分级；OpenTelemetry 打点
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
 
-## 说明
+## 验证
 
-沙盒内没有 .NET SDK、外网不可达，**未做本地编译验证**，生成器本身（Roslyn API 调用）也未经编译。已实际验证的是：`check_contract.py` 实跑通过（9 条 proto 消息 / 2 条 extra / 11 个 MsgId / 4 组 `@resp` 配对一致）、`gen_msgid.py` 实跑产出 TS+Go 常量、以及全部 C# 文件的括号 / 命名空间 / using / 跨文件引用静态自查。请在你本机 `dotnet build` 跑一遍；若有编译报错（尤其生成器项目），把信息发我，我直接改。
+一条命令跑完全部：`./scripts/verify.sh`（契约校验 → `dotnet build NexTs.sln` → 端到端自测）。
+自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
+
+已实测覆盖（`samples/Server.Host` 自测 [0]–[14]）：契约元数据与 proto 对齐、粘包/半包拆帧、
+推送、并发 Actor 串行、断线重连、空闲回收重建、热更、RPC 超时、仓储快照、
+激活失败不僵尸、RPC 响应对不上 MsgId 时拒绝、停服排空在途写入、
+邮箱背压、连接上限拒连。
+
+尚未验证：Mongo 真实实例、TLS/握手认证、KCP/WebSocket 传输、AOT/IL2CPP、
+长时 soak 与压测数字。
