@@ -43,6 +43,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private readonly TimeSpan _askTimeout;
     private bool _dirty;
     private Exception? _lastPersistError;
+    private Exception? _activationError;
 
     public ActorId Id { get; }
     public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
@@ -88,7 +89,20 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         var ct = _stopCts.Token;
         try
         {
-            await OnActivateAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await OnActivateAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 激活失败（仓储连不上、状态损坏）必须立刻封死邮箱：
+                // 否则 Tell 继续返回「成功」、Ask 一律等到超时，Actor 变成收不到也回不了的僵尸，
+                // 而 ActorSystem 仍然把它当成活的实例留在字典里。
+                _activationError = ex;
+                OnHandlerError(ex);
+                return;
+            }
+
             using var timer = new PeriodicTimer(_persistInterval);
             var tick = TickAsync(timer, ct);
 
@@ -119,10 +133,21 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         catch (OperationCanceledException) { }
         finally
         {
-            // Complete 后 ReadAllAsync 会排空剩余项再结束，这里是唯一一次最终落库点
-            await FlushAsync(CancellationToken.None).ConfigureAwait(false);
-            try { await OnDeactivateAsync(CancellationToken.None).ConfigureAwait(false); }
-            catch (Exception ex) { OnHandlerError(ex); }
+            // 任何出口都要封邮箱（含激活失败与主循环异常），否则 TryWrite 会一直「成功」
+            _mailbox.Writer.TryComplete(_activationError);
+            // 已经排进邮箱但还没人处理的 Ask 不能留到超时：当场全部失败掉
+            while (_mailbox.Reader.TryRead(out var pending))
+                if (pending is AskItem ask)
+                    ask.Tcs.TrySetException(
+                        _activationError ?? new ObjectDisposedException($"Actor {Id} 已停止"));
+
+            if (_activationError is null)
+            {
+                // Complete 后 ReadAllAsync 会排空剩余项再结束，这里是唯一一次最终落库点
+                await FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                try { await OnDeactivateAsync(CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception ex) { OnHandlerError(ex); }
+            }
         }
     }
 
@@ -162,10 +187,20 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     protected virtual void OnHandlerError(Exception ex) { }
 
+    private void ThrowIfUnavailable()
+    {
+        if (_activationError is not null)
+            throw new InvalidOperationException($"Actor {Id} 激活失败，已停止", _activationError);
+    }
+
     public Exception? LastPersistError => _lastPersistError;
+
+    /// <summary>激活失败的根因；非 null 说明这个 Actor 已废，所有入口立刻失败而不是挂到超时。</summary>
+    public Exception? ActivationError => _activationError;
 
     public ValueTask TellAsync(object message, CancellationToken ct)
     {
+        ThrowIfUnavailable();
         if (!_mailbox.Writer.TryWrite(new TellItem(message)))
             throw new ObjectDisposedException($"Actor {Id} 已停止");
         return ValueTask.CompletedTask;
@@ -174,6 +209,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     public async ValueTask<TResp> AskAsync<TResp>(
         object message, TimeSpan? timeout = null, CancellationToken ct = default)
     {
+        ThrowIfUnavailable();
         var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_mailbox.Writer.TryWrite(new AskItem(message, tcs)))
             throw new ObjectDisposedException($"Actor {Id} 已停止");

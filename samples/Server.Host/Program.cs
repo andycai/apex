@@ -194,6 +194,25 @@ internal static class Program
             Check("[8] RPC 超时生效", timedOut, "(等待超时却拿到了正常结果)");
         }
 
+        // ── 激活失败：必须当场失败，而不是让调用方等到 Ask 超时 ──
+        {
+            var actor = new PlayerActor(
+                ActorId.Player(-1), new BrokenRepository(), TimeSpan.FromSeconds(30));
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Exception? caught = null;
+            try
+            {
+                await actor.AskAsync<ProfileDto>(new GetProfile(), TimeSpan.FromSeconds(3), CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) { caught = ex; }
+            sw.Stop();
+            Check("[10] 激活失败不挂到超时",
+                caught is not null && sw.ElapsedMilliseconds < 1000,
+                $"(耗时 {sw.ElapsedMilliseconds}ms，异常={caught?.GetType().Name ?? "无"})");
+            await actor.StopAsync().ConfigureAwait(false);
+        }
+
         if (mongo is null)
         {
             var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
@@ -208,6 +227,16 @@ internal static class Program
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(_failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{_failures} 项 ==");
         return _failures == 0 ? 0 : 1;
+    }
+
+    private sealed class BrokenRepository : IStateRepository<PlayerState>
+    {
+        public Task<PlayerState?> LoadAsync(string id, CancellationToken ct)
+            => throw new InvalidOperationException("仓储不可用（自测注入）");
+
+        public Task SaveAsync(string id, PlayerState state, CancellationToken ct) => Task.CompletedTask;
+
+        public Task DeleteAsync(string id, CancellationToken ct) => Task.CompletedTask;
     }
 
     private static async Task<long> CollectMaxCoinsAsync(FrameClient client, int count)
