@@ -95,9 +95,18 @@ internal sealed class ContractSpec
             if (kv.Value.Kind == "rpc_req")
             {
                 var resp = kv.Value.Resp;
-                if (string.IsNullOrEmpty(resp) || !protoKinds.ContainsKey(resp!))
+                // @resp 必须指向一条真实存在、且 @kind 为 rpc_resp 的消息。
+                // 只查存在性会放过「rpc_req 指向 notify/push」这种静默错配：
+                // 没有 handler 兜底时它一路编译通过，运行期才在路由上炸。
+                if (string.IsNullOrEmpty(resp))
                     spec.Diagnostics.Add(new DiagItem(Diag.MissingResp, Location.None,
-                        kv.Key, string.IsNullOrEmpty(resp) ? "<未填写>" : resp!));
+                        kv.Key, "<未填写>", "标了 rpc_req 却没写 @resp"));
+                else if (!protoKinds.TryGetValue(resp!, out var respProto))
+                    spec.Diagnostics.Add(new DiagItem(Diag.MissingResp, Location.None,
+                        kv.Key, resp!, "proto 里没有这条 message"));
+                else if (respProto.Kind != "rpc_resp")
+                    spec.Diagnostics.Add(new DiagItem(Diag.MissingResp, Location.None,
+                        kv.Key, resp!, "@kind=" + respProto.Kind + "，不是 rpc_resp"));
             }
         }
 

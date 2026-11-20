@@ -32,8 +32,8 @@ internal static class Diag
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor MissingResp = new(
-        "NXT005", "rpc_req 缺响应配对",
-        "消息 {0} 标了 rpc_req 但没有 @resp / @resp 指向不存在的消息 {1}",
+        "NXT005", "rpc_req 的响应配对无效",
+        "消息 {0} 标了 rpc_req，但 @resp {1} 无效：{2}",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor HandlerUnknownMsgId = new(
