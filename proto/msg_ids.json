@@ -1,0 +1,20 @@
+{
+  "_comment": "MsgId 唯一数据源：只管『消息名 -> 编号』。kind / resp 由 messages.proto 的 @kind 注释提供，绝不在这里重复；extra_ids 是非 proto 消息（热更模块）。",
+  "csharp_namespace": "NexTs.Demo.Proto",
+  "constants_namespace": "NexTs.Demo",
+  "proto_messages": [
+    { "id": "0x1001", "name": "LoginReq" },
+    { "id": "0x1002", "name": "LoginResp" },
+    { "id": "0x1003", "name": "ChatPush" },
+    { "id": "0x1004", "name": "Heartbeat" },
+    { "id": "0x2001", "name": "GetProfileReq" },
+    { "id": "0x2002", "name": "GetProfileResp" },
+    { "id": "0x2003", "name": "AddCoinsReq" },
+    { "id": "0x2004", "name": "AddCoinsResp" },
+    { "id": "0x2005", "name": "BroadcastNotify" }
+  ],
+  "extra_ids": [
+    { "id": "0x3001", "name": "HotPing",  "kind": "rpc_req",  "resp": "HotPong" },
+    { "id": "0x3002", "name": "HotPong",  "kind": "rpc_resp" }
+  ]
+}

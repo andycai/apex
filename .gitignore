@@ -1,0 +1,50 @@
+# ── .NET 构建产物 ──
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+artifacts/
+TestResults/
+*.dll
+*.pdb
+*.nupkg
+*.snupkg
+project.lock.json
+project.fragment.lock.json
+*.binlog
+msbuild.log
+
+# ── 生成器产物（生成期可见，不入库）──
+generated/
+
+# ── IDE / 编辑器 ──
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userprefs
+*.DotSettings.user
+*.swp
+*.swo
+*~
+
+# ── 操作系统 ──
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+
+# ── 过程产物：.mozi/ 只入库存 handoff ──
+.mozi/*
+!.mozi/handoff/
+!.mozi/handoff/**
+
+# ── 临时现场 ──
+.worktrees/
+*.log
+tmp/
+.tmp/
+
+.agents/
+.claude/

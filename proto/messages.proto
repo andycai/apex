@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package nexts.demo;
+
+option csharp_namespace = "NexTs.Demo.Proto";
+
+// ─────────────────────────────────────────────────────────────
+// 注释即路由语义（由 Roslyn Source Generator 在编译期解析）。
+// 标记写法：紧邻 message 的注释行里写 kind=... 与 resp=... 的真实标记（见下方各消息）。
+//   kind=rpc_req  + resp=XxxResp  → 生成 CallXxxAsync()，自动带 RpcRequest + 配对响应
+//   kind=rpc_resp                 → 注册响应解析器，不能单独发请求
+//   kind=notify                   → 客户端 → 服务端单向，生成 SendXxxAsync()
+//   kind=push                     → 服务端 → 客户端单向，生成 PushXxxAsync()
+//   kind=internal                 → 不走 MsgId 路由（如心跳帧），仅注册解析器
+// 严禁只改注释不改 msg_ids.json / 只改编号不改注释：check_contract.py 与生成器都会校验。
+// 字段编号一旦发布只增不改；废弃字段用 reserved，别复用编号。
+// proto 类只做网络 DTO，不要当 MongoDB 文档 / Actor 状态用。
+// ─────────────────────────────────────────────────────────────
+
+// @kind rpc_req @resp LoginResp
+message LoginReq {
+  string account = 1;
+  string token   = 2;
+}
+
+// @kind rpc_resp
+message LoginResp {
+  int32 code = 1;
+  int64 uid  = 2;
+}
+
+// @kind push
+message ChatPush {
+  string text     = 1;
+  int64  from_uid = 2;
+}
+
+// @kind internal
+message Heartbeat {
+  int64 client_time_ms = 1;
+}
+
+// ── 玩家 Actor 的网络契约 ──
+
+// @kind rpc_req @resp GetProfileResp
+message GetProfileReq {
+  int64 uid = 1;
+}
+
+// @kind rpc_resp
+message GetProfileResp {
+  int32  code     = 1;
+  string nickname = 2;
+  int32  level    = 3;
+  int64  coins    = 4;
+}
+
+// @kind rpc_req @resp AddCoinsResp
+message AddCoinsReq {
+  int64 delta = 1;
+}
+
+// @kind rpc_resp
+message AddCoinsResp {
+  int32 code  = 1;
+  int64 coins = 2;
+}
+
+// @kind notify
+message BroadcastNotify {
+  string text = 1;
+}

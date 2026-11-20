@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using NexTs.Actors;
+using NexTs.HotReload;
+using NexTs.Protocol;
+using NexTs.Routing;
+using NexTs.Rpc;
+using NexTs.Sessions;
+using NexTs.Transport;
+
+namespace NexTs.Server;
+
+public sealed class ServerOptions
+{
+    public TimeSpan RpcTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    public int MaxFrameSize { get; init; } = FrameCodec.DefaultMaxFrameSize;
+    public bool AutoPong { get; init; } = true;
+
+    /// <summary>不传则服务端不带 Actor 层（纯无状态转发也能用）。</summary>
+    public Func<ActorId, IActor>? ActorFactory { get; init; }
+
+    /// <summary>空闲 Actor 回收时间；到期会先 flush 再移除。</summary>
+    public TimeSpan ActorIdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
+}
+
+/// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
+public sealed class ServerHost : ITransportSink, IAsyncDisposable
+{
+    private readonly ITransport _transport;
+    private readonly ServerOptions _options;
+    private readonly ConcurrentDictionary<long, Session> _sessions = new();
+    private MiddlewarePipeline _pipeline = null!;
+
+    public SerializerRegistry Serializers { get; } = new();
+    public MessageRouter Router { get; }
+    public RpcManager Rpc { get; } = new();
+    public List<IMessageMiddleware> Middlewares { get; } = new();
+    public HotReloadHost HotReload { get; }
+
+    /// <summary>按 ActorId 串行的状态层；未配置 ActorFactory 时为 null。</summary>
+    public ActorSystem? Actors { get; }
+
+    /// <summary>uid -> 当前连接，用于推送与断线重连。</summary>
+    public PlayerSessionRegistry Players { get; } = new();
+
+    public event Action<Exception>? Error;
+
+    public ServerHost(ITransport transport, ServerOptions? options = null, Func<Type, object>? handlerFactory = null)
+    {
+        _transport = transport;
+        _options = options ?? new ServerOptions();
+        Router = new MessageRouter(handlerFactory);
+        HotReload = new HotReloadHost(this);
+        Actors = _options.ActorFactory is null
+            ? null
+            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout);
+        _transport.Attach(this);
+        RebuildPipeline();
+    }
+
+    /// <summary>热更模块增删中间件后调用；引用赋值是原子的，运行期切换无锁。</summary>
+    public void RebuildPipeline() => _pipeline = new MiddlewarePipeline(Middlewares, TerminalAsync);
+
+    public Task StartAsync(CancellationToken ct = default)
+    {
+        RebuildPipeline();
+        return _transport.StartAsync(ct);
+    }
+
+    public async Task StopAsync()
+    {
+        await _transport.StopAsync().ConfigureAwait(false);
+        foreach (var session in _sessions.Values) session.Complete();
+        // Complete 后每个 Actor 的邮箱会排空剩余消息，再执行最终一次落库
+        if (Actors is not null) await Actors.DisposeAsync().ConfigureAwait(false);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        await _transport.DisposeAsync().ConfigureAwait(false);
+        Rpc.Dispose();
+    }
+
+    void ITransportSink.OnConnected(IConnection connection)
+    {
+        var session = new Session(
+            this, connection, Serializers, Rpc, ProcessAsync, _options.MaxFrameSize, _options.RpcTimeout);
+        session.HandlerError += (_, ex) => Error?.Invoke(ex);
+        _sessions[connection.Id] = session;
+    }
+
+    void ITransportSink.OnDisconnected(IConnection connection)
+    {
+        if (!_sessions.TryRemove(connection.Id, out var session)) return;
+        if (session.State.TryGetValue("uid", out var value) && value is long uid)
+            Players.Unbind(uid, session); // 比对引用，旧断连不会踢掉重连的新连接
+        session.Complete();
+    }
+
+    void ITransportSink.OnData(IConnection connection, ReadOnlyMemory<byte> data)
+    {
+        if (_sessions.TryGetValue(connection.Id, out var session)) session.OnData(data);
+    }
+
+    private async ValueTask TerminalAsync(Session session, MessageContext ctx, CancellationToken ct)
+    {
+        if (ctx.ShortCircuited) return;
+        ctx.Reply = await Router.DispatchAsync(session, ctx.MsgId, ctx.Message, ct).ConfigureAwait(false);
+    }
+
+    private async ValueTask ProcessAsync(Session session, InboundFrame inbound)
+    {
+        var flags = inbound.Flags;
+        try
+        {
+            if ((flags & FrameFlags.Heartbeat) != 0)
+            {
+                if (_options.AutoPong)
+                    await session.SendFrameAsync(
+                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+                return;
+            }
+
+            if ((flags & FrameFlags.RpcResponse) != 0)
+            {
+                if ((flags & FrameFlags.Error) != 0)
+                    Rpc.TryFail(inbound.RequestId, new RpcRemoteException(Encoding.UTF8.GetString(inbound.Payload)));
+                else
+                    Rpc.TryComplete(inbound.RequestId, Serializers.Deserialize(inbound.MsgId, inbound.Payload));
+                return;
+            }
+
+            var message = Serializers.Deserialize(inbound.MsgId, inbound.Payload);
+            var ctx = new MessageContext
+            {
+                MsgId = inbound.MsgId,
+                RequestId = inbound.RequestId,
+                Flags = flags,
+                Message = message,
+            };
+            await _pipeline.InvokeAsync(session, ctx, CancellationToken.None).ConfigureAwait(false);
+
+            if ((flags & FrameFlags.RpcRequest) == 0) return;
+
+            if (ctx.ShortCircuited || ctx.Reply is null)
+                await session.ReplyErrorAsync(inbound.RequestId, ctx.Error ?? "handler 未返回响应").ConfigureAwait(false);
+            else
+                await session.ReplyAsync(inbound.RequestId, ctx.Reply.Value.MsgId, ctx.Reply.Value.Body)
+                    .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Error?.Invoke(ex);
+            if ((flags & FrameFlags.RpcRequest) != 0)
+                await session.ReplyErrorAsync(inbound.RequestId, ex.Message).ConfigureAwait(false);
+        }
+    }
+}

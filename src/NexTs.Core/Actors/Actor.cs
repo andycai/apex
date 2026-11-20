@@ -1,0 +1,193 @@
+using System;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+using NexTs.Persistence;
+
+namespace NexTs.Actors;
+
+/// <summary>Actor 唯一标识。同一 Id 的所有消息永远落到同一个邮箱，天然串行。</summary>
+public readonly record struct ActorId(string Kind, string Key)
+{
+    public static ActorId Player(long uid) => new("player", uid.ToString());
+    public static ActorId Room(long roomId) => new("room", roomId.ToString());
+    public override string ToString() => $"{Kind}:{Key}";
+}
+
+public interface IActor
+{
+    ActorId Id { get; }
+    DateTime LastActiveUtc { get; }
+    ValueTask TellAsync(object message, CancellationToken ct);
+    ValueTask<TResp> AskAsync<TResp>(object message, TimeSpan? timeout = null, CancellationToken ct = default);
+    Task StopAsync();
+}
+
+/// <summary>
+/// 单线程状态 Actor：一个 Channel + 单 reader，连接之间并行、同一 Actor 内严格串行。
+/// 状态是普通 POCO（不是 protobuf 生成类），由 IStateRepository 负责持久化。
+/// </summary>
+public abstract class ActorBase<TState> : IActor where TState : class, new()
+{
+    private abstract record WorkItem;
+    private sealed record TellItem(object Message) : WorkItem;
+    private sealed record AskItem(object Message, TaskCompletionSource<object> Tcs) : WorkItem;
+    // 定时落库也排进邮箱：State 的读写全部收敛到单 reader，避免定时器与业务并发
+    private sealed record FlushItem : WorkItem;
+
+    private readonly IStateRepository<TState> _repository;
+    private readonly Channel<WorkItem> _mailbox;
+    private readonly Task _runTask;
+    private readonly CancellationTokenSource _stopCts = new();
+    private readonly TimeSpan _persistInterval;
+    private readonly TimeSpan _askTimeout;
+    private bool _dirty;
+    private Exception? _lastPersistError;
+
+    public ActorId Id { get; }
+    public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
+
+    /// <summary>只给子类读；写入必须在 HandleAsync 内完成，避免外部并发改状态。</summary>
+    protected TState State { get; private set; } = new();
+
+    public event Action<ActorId, Exception>? PersistError;
+
+    protected ActorBase(
+        ActorId id,
+        IStateRepository<TState> repository,
+        TimeSpan? persistInterval = null,
+        TimeSpan? askTimeout = null)
+    {
+        Id = id;
+        _repository = repository;
+        _persistInterval = persistInterval ?? TimeSpan.FromSeconds(5);
+        _askTimeout = askTimeout ?? TimeSpan.FromSeconds(5);
+        _mailbox = Channel.CreateUnbounded<WorkItem>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        _runTask = RunLoopAsync();
+    }
+
+    /// <summary>激活时加载状态；仓储里没有就走 OnCreateDefault。</summary>
+    protected virtual async ValueTask OnActivateAsync(CancellationToken ct)
+    {
+        var loaded = await _repository.LoadAsync(Id.ToString(), ct).ConfigureAwait(false);
+        State = loaded ?? OnCreateDefault();
+    }
+
+    protected virtual TState OnCreateDefault() => new();
+
+    /// <summary>返回 null 表示不回包；返回对象即作为 Ask 的结果。</summary>
+    protected abstract ValueTask<object?> HandleAsync(object message, CancellationToken ct);
+
+    protected void MarkDirty() => _dirty = true;
+
+    protected virtual ValueTask OnDeactivateAsync(CancellationToken ct) => ValueTask.CompletedTask;
+
+    private async Task RunLoopAsync()
+    {
+        var ct = _stopCts.Token;
+        try
+        {
+            await OnActivateAsync(ct).ConfigureAwait(false);
+            using var timer = new PeriodicTimer(_persistInterval);
+            var tick = TickAsync(timer, ct);
+
+            await foreach (var item in _mailbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                LastActiveUtc = DateTime.UtcNow;
+                if (item is FlushItem)
+                {
+                    await FlushAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+                try
+                {
+                    var result = await HandleAsync(GetMessage(item), ct).ConfigureAwait(false);
+                    if (item is AskItem ask) ask.Tcs.TrySetResult(result ?? null!);
+                }
+                catch (Exception ex)
+                {
+                    if (item is AskItem ask) ask.Tcs.TrySetException(ex);
+                    // Tell 的异常不吞掉业务问题，交给 Error 钩子由宿主记录
+                    OnHandlerError(ex);
+                }
+            }
+
+            _stopCts.Cancel(); // 让 tick 退出
+            try { await tick.ConfigureAwait(false); } catch (OperationCanceledException) { }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            // Complete 后 ReadAllAsync 会排空剩余项再结束，这里是唯一一次最终落库点
+            await FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            try { await OnDeactivateAsync(CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) { OnHandlerError(ex); }
+        }
+    }
+
+    private async Task TickAsync(PeriodicTimer timer, CancellationToken ct)
+    {
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+                if (!_mailbox.Writer.TryWrite(new FlushItem())) break;
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private static object GetMessage(WorkItem item) => item switch
+    {
+        TellItem t => t.Message,
+        AskItem a => a.Message,
+        _ => throw new InvalidOperationException("未知的工作项"),
+    };
+
+    /// <summary>落库失败不丢状态：保留 _dirty，下一轮重试。</summary>
+    private async ValueTask FlushAsync(CancellationToken ct)
+    {
+        if (!_dirty) return;
+        try
+        {
+            await _repository.SaveAsync(Id.ToString(), State, ct).ConfigureAwait(false);
+            _dirty = false;
+            _lastPersistError = null;
+        }
+        catch (Exception ex)
+        {
+            _lastPersistError = ex;
+            PersistError?.Invoke(Id, ex);
+        }
+    }
+
+    protected virtual void OnHandlerError(Exception ex) { }
+
+    public Exception? LastPersistError => _lastPersistError;
+
+    public ValueTask TellAsync(object message, CancellationToken ct)
+    {
+        if (!_mailbox.Writer.TryWrite(new TellItem(message)))
+            throw new ObjectDisposedException($"Actor {Id} 已停止");
+        return ValueTask.CompletedTask;
+    }
+
+    public async ValueTask<TResp> AskAsync<TResp>(
+        object message, TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_mailbox.Writer.TryWrite(new AskItem(message, tcs)))
+            throw new ObjectDisposedException($"Actor {Id} 已停止");
+
+        var result = await tcs.Task
+            .WaitAsync(timeout ?? _askTimeout, ct)
+            .ConfigureAwait(false);
+        return result is TResp typed ? typed : default!;
+    }
+
+    public async Task StopAsync()
+    {
+        _mailbox.Writer.TryComplete();
+        await _runTask.ConfigureAwait(false);
+        _stopCts.Dispose();
+    }
+}

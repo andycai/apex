@@ -1,0 +1,135 @@
+using System;
+using System.Collections.Concurrent;
+using System.Text;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+using NexTs.Protocol;
+using NexTs.Rpc;
+using NexTs.Server;
+using NexTs.Transport;
+
+namespace NexTs.Sessions;
+
+public readonly record struct InboundFrame(FrameFlags Flags, int MsgId, int RequestId, byte[] Payload);
+
+/// <summary>
+/// 一条连接的上下文。每个 Session 一条 Channel，单 reader 顺序消费：
+/// 连接之间并行，同一连接内消息严格有序（登录包一定先于业务包处理）。
+/// </summary>
+public sealed class Session
+{
+    private readonly IConnection _connection;
+    private readonly IMessageSerializer _serializer;
+    private readonly RpcManager _rpc;
+    private readonly TimeSpan _defaultRpcTimeout;
+    private readonly Func<Session, InboundFrame, ValueTask> _onFrame;
+    private readonly Channel<InboundFrame> _inbound;
+    private readonly FrameAssembler _assembler;
+    private readonly SemaphoreSlim _sendGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, object> _state = new();
+
+    /// <summary>handler 通过它拿 ActorSystem / PlayerSessionRegistry，不引入 DI 容器。</summary>
+    public ServerHost Server { get; }
+
+    public long Id => _connection.Id;
+    public IConnection Connection => _connection;
+    public ConcurrentDictionary<string, object> State => _state;
+    public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
+    public Task Consumption { get; }
+
+    public event Action<Session, Exception>? HandlerError;
+
+    internal Session(
+        ServerHost server,
+        IConnection connection,
+        IMessageSerializer serializer,
+        RpcManager rpc,
+        Func<Session, InboundFrame, ValueTask> onFrame,
+        int maxFrameSize,
+        TimeSpan defaultRpcTimeout)
+    {
+        Server = server;
+        _connection = connection;
+        _serializer = serializer;
+        _rpc = rpc;
+        _onFrame = onFrame;
+        _defaultRpcTimeout = defaultRpcTimeout;
+        _assembler = new FrameAssembler(maxFrameSize);
+        _inbound = Channel.CreateUnbounded<InboundFrame>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        Consumption = RunAsync();
+    }
+
+    private async Task RunAsync()
+    {
+        await foreach (var inbound in _inbound.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            try { await _onFrame(this, inbound).ConfigureAwait(false); }
+            catch (Exception ex) { HandlerError?.Invoke(this, ex); }
+        }
+    }
+
+    /// <summary>
+    /// 由传输层的单读循环同步调用：拆帧后立刻把 Payload 复制出来，
+    /// 避免 FrameAssembler 复用缓冲区导致脏读。
+    /// </summary>
+    internal void OnData(ReadOnlyMemory<byte> data)
+    {
+        LastActiveUtc = DateTime.UtcNow;
+        _assembler.Append(data.Span);
+        while (_assembler.TryRead(out var frame))
+        {
+            _inbound.Writer.TryWrite(new InboundFrame(
+                frame.Flags, frame.MsgId, frame.RequestId, frame.Payload.ToArray()));
+        }
+    }
+
+    internal void Complete() => _inbound.Writer.TryComplete();
+
+    public async ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)
+    {
+        var bytes = FrameCodec.ToArray(frame);
+        await _sendGate.WaitAsync(ct).ConfigureAwait(false);
+        try { await _connection.SendAsync(bytes, ct).ConfigureAwait(false); }
+        finally { _sendGate.Release(); }
+    }
+
+    /// <summary>单向推送，RequestId = 0，不等响应。</summary>
+    public ValueTask NotifyAsync(int msgId, object message, CancellationToken ct = default)
+    {
+        var payload = _serializer.Serialize(msgId, message);
+        return SendFrameAsync(new Frame(FrameFlags.Notify, msgId, 0, payload), ct);
+    }
+
+    /// <summary>向对端发起 RPC 并等待响应（服务端主动调用客户端 / 内部服务间调用同理）。</summary>
+    public async ValueTask<TResp> CallAsync<TResp>(
+        int msgId, object request, TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        var payload = _serializer.Serialize(msgId, request);
+        int requestId = _rpc.NextRequestId();
+        var task = _rpc.Register(requestId, timeout ?? _defaultRpcTimeout, ct);
+        try
+        {
+            await SendFrameAsync(
+                new Frame(FrameFlags.RpcRequest, msgId, requestId, payload), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _rpc.TryFail(requestId, ex);
+            throw;
+        }
+        return (TResp)await task.ConfigureAwait(false);
+    }
+
+    /// <summary>处理 RpcRequest 时回包，RequestId 原样带回。</summary>
+    public ValueTask ReplyAsync(int requestId, int msgId, object response, CancellationToken ct = default)
+    {
+        var payload = _serializer.Serialize(msgId, response);
+        return SendFrameAsync(new Frame(FrameFlags.RpcResponse, msgId, requestId, payload), ct);
+    }
+
+    public ValueTask ReplyErrorAsync(int requestId, string error, CancellationToken ct = default)
+        => SendFrameAsync(
+            new Frame(FrameFlags.RpcResponse | FrameFlags.Error, 0, requestId, Encoding.UTF8.GetBytes(error)), ct);
+}

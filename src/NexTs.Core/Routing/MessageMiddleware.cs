@@ -1,0 +1,55 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using NexTs.Protocol;
+using NexTs.Sessions;
+
+namespace NexTs.Routing;
+
+/// <summary>横切上下文：鉴权、限流、日志、埋点都在这里拿数据。</summary>
+public sealed class MessageContext
+{
+    public int MsgId { get; init; }
+    public int RequestId { get; init; }
+    public FrameFlags Flags { get; init; }
+    public object Message { get; init; } = null!;
+
+    /// <summary>中间件之间传递数据（如 uid、traceId）。</summary>
+    public IDictionary<string, object?> Items { get; } = new Dictionary<string, object?>();
+
+    /// <summary>置 true 可短路，不再调用 handler；RpcRequest 会收到 Error 响应。</summary>
+    public bool ShortCircuited { get; set; }
+    public string? Error { get; set; }
+
+    /// <summary>由 terminal 写入：handler 的自动回包。</summary>
+    public RpcReply? Reply { get; set; }
+}
+
+public delegate ValueTask MessageDelegate(Session session, MessageContext ctx, CancellationToken ct);
+
+public interface IMessageMiddleware
+{
+    ValueTask InvokeAsync(Session session, MessageContext ctx, MessageDelegate next, CancellationToken ct);
+}
+
+/// <summary>启动期把中间件数组压成一条委托链，运行期零反射、零分配。</summary>
+public sealed class MiddlewarePipeline
+{
+    private readonly MessageDelegate _entry;
+
+    public MiddlewarePipeline(IReadOnlyList<IMessageMiddleware> middlewares, MessageDelegate terminal)
+    {
+        MessageDelegate next = terminal;
+        for (int i = middlewares.Count - 1; i >= 0; i--)
+        {
+            var mw = middlewares[i];
+            var downstream = next;
+            next = (s, c, ct) => mw.InvokeAsync(s, c, downstream, ct);
+        }
+        _entry = next;
+    }
+
+    public ValueTask InvokeAsync(Session session, MessageContext ctx, CancellationToken ct)
+        => _entry(session, ctx, ct);
+}
