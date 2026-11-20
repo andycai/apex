@@ -46,5 +46,6 @@ desktop.ini
 tmp/
 .tmp/
 
+# 环境本地链接（publish 产出，不入库）
 .agents/
 .claude/
