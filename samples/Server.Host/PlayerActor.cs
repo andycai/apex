@@ -10,8 +10,12 @@ public sealed class PlayerActor : ActorBase<PlayerState>
 {
     private readonly long _uid;
 
-    public PlayerActor(ActorId id, IStateRepository<PlayerState> repository, TimeSpan? persistInterval = null)
-        : base(id, repository, persistInterval)
+    public PlayerActor(
+        ActorId id,
+        IStateRepository<PlayerState> repository,
+        TimeSpan? persistInterval = null,
+        int mailboxCapacity = DefaultMailboxCapacity)
+        : base(id, repository, persistInterval, mailboxCapacity: mailboxCapacity)
         => _uid = long.Parse(id.Key);
 
     protected override async ValueTask OnActivateAsync(CancellationToken ct)

@@ -28,6 +28,12 @@ public sealed class ServerOptions
 
     /// <summary>停服时等各连接把已收到的消息处理完的上限；超时后强制拆 Actor。</summary>
     public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>每条连接的入站队列上限；写满说明对端发得比处理快，断链而不是无限缓冲。</summary>
+    public int InboundQueueCapacity { get; init; } = 1024;
+
+    /// <summary>同时在线连接上限；超过直接拒连。</summary>
+    public int MaxConnections { get; init; } = 1024;
 }
 
 /// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
@@ -112,9 +118,25 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     void ITransportSink.OnConnected(IConnection connection)
     {
+        // 连接数是这里唯一能拦的地方：超限就当场关，不建 session、不入字典
+        if (_sessions.Count >= _options.MaxConnections)
+        {
+            Error?.Invoke(new InvalidOperationException(
+                $"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}"));
+            connection.Close();
+            return;
+        }
+
         var session = new Session(
-            this, connection, Serializers, Rpc, ProcessAsync, _options.MaxFrameSize, _options.RpcTimeout);
+            this, connection, Serializers, Rpc, ProcessAsync,
+            _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity);
         session.HandlerError += (_, ex) => Error?.Invoke(ex);
+        session.Overflow += s =>
+        {
+            _sessions.TryRemove(s.Id, out _);
+            Error?.Invoke(new InvalidOperationException(
+                $"连接 {s.Id} 入站队列已满（{s.InboundCapacity}），判定为慢消费者并断开"));
+        };
         _sessions[connection.Id] = session;
     }
 

@@ -53,18 +53,30 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     public event Action<ActorId, Exception>? PersistError;
 
+    /// <summary>邮箱默认容量；满了让调用方等（背压），不丢消息也不无限涨内存。</summary>
+    public const int DefaultMailboxCapacity = 4096;
+
     protected ActorBase(
         ActorId id,
         IStateRepository<TState> repository,
         TimeSpan? persistInterval = null,
-        TimeSpan? askTimeout = null)
+        TimeSpan? askTimeout = null,
+        int mailboxCapacity = DefaultMailboxCapacity)
     {
         Id = id;
         _repository = repository;
         _persistInterval = persistInterval ?? TimeSpan.FromSeconds(5);
         _askTimeout = askTimeout ?? TimeSpan.FromSeconds(5);
-        _mailbox = Channel.CreateUnbounded<WorkItem>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        if (mailboxCapacity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(mailboxCapacity), "邮箱容量必须为正数");
+        _mailbox = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(mailboxCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            // FullMode.Wait 是本类背压的根基：写满时 Tell/Ask 等，而不是丢消息或让队列无限长。
+            // 注意它只在异步写入时生效，TryWrite 仍然直接返回 false。
+            FullMode = BoundedChannelFullMode.Wait,
+        });
         _runTask = RunLoopAsync();
     }
 
@@ -156,7 +168,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
-                if (!_mailbox.Writer.TryWrite(new FlushItem())) break;
+            {
+                try { await _mailbox.Writer.WriteAsync(new FlushItem(), ct).ConfigureAwait(false); }
+                catch (ChannelClosedException) { break; }
+            }
         }
         catch (OperationCanceledException) { }
     }
@@ -198,12 +213,17 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     /// <summary>激活失败的根因；非 null 说明这个 Actor 已废，所有入口立刻失败而不是挂到超时。</summary>
     public Exception? ActivationError => _activationError;
 
-    public ValueTask TellAsync(object message, CancellationToken ct)
+    public async ValueTask TellAsync(object message, CancellationToken ct)
     {
         ThrowIfUnavailable();
-        if (!_mailbox.Writer.TryWrite(new TellItem(message)))
+        try
+        {
+            await _mailbox.Writer.WriteAsync(new TellItem(message), ct).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException)
+        {
             throw new ObjectDisposedException($"Actor {Id} 已停止");
-        return ValueTask.CompletedTask;
+        }
     }
 
     public async ValueTask<TResp> AskAsync<TResp>(
@@ -211,8 +231,14 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     {
         ThrowIfUnavailable();
         var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_mailbox.Writer.TryWrite(new AskItem(message, tcs)))
+        try
+        {
+            await _mailbox.Writer.WriteAsync(new AskItem(message, tcs), ct).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException)
+        {
             throw new ObjectDisposedException($"Actor {Id} 已停止");
+        }
 
         var result = await tcs.Task
             .WaitAsync(timeout ?? _askTimeout, ct)

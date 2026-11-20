@@ -278,6 +278,76 @@ internal static class Program
             await drainServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // ── 邮箱背压：容量 2 + 慢 handler，8 个并发 Tell 必须全部送达，不丢也不炸 ──
+        {
+            var bpRepo = new InMemoryStateRepository<PlayerState>();
+            await using var actors = new ActorSystem(
+                // 容量 2 是自测的重点：默认 4096 的话这条检查永远碰不到边界
+                id => new SlowActor(id, bpRepo, TimeSpan.FromMilliseconds(100), mailboxCapacity: 2),
+                TimeSpan.FromSeconds(30));
+            var id = ActorId.Player(DemoUids.Of("mailbox"));
+            var tells = Enumerable.Range(0, 8)
+                .Select(_ => actors.TellAsync(id, new AddCoins(1), CancellationToken.None).AsTask())
+                .ToArray();
+            Exception? tellError = null;
+            try { await Task.WhenAll(tells).ConfigureAwait(false); }
+            catch (Exception ex) { tellError = ex; }
+            var coins = await actors.AskAsync<CoinsDto>(id, new AddCoins(0), TimeSpan.FromSeconds(10),
+                CancellationToken.None).ConfigureAwait(false);
+            Check("[13] 邮箱满时 Tell 等而不是丢/炸", tellError is null,
+                $"({tellError?.GetType().Name}: {tellError?.Message})");
+            CheckEq("[13] 8 次 +1 全部落到 State", coins.Coins, 8L);
+        }
+
+        // ── 连接上限：超过 MaxConnections 当场拒连，已连上的不受影响 ──
+        {
+            var capTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var capErrors = new List<string>();
+            var capServer = new ServerHost(capTransport, new ServerOptions
+            {
+                MaxConnections = 1,
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
+            });
+            capServer.Error += ex => { lock (capErrors) capErrors.Add(ex.Message); };
+            capServer.Serializers.RegisterAll();
+            capServer.Router.RegisterGenerated();
+            await capServer.StartAsync().ConfigureAwait(false);
+
+            using (var first = new FrameClient(capTransport.BoundPort))
+            {
+                await first.SendAsync(MakeProto(MsgIds.LoginReq, 11, new LoginReq { Account = "cap1" }))
+                    .ConfigureAwait(false);
+                await first.WaitForAsync(
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 11, "cap login").ConfigureAwait(false);
+
+                using (var second = new FrameClient(capTransport.BoundPort))
+                {
+                    bool rejected = false;
+                    try
+                    {
+                        await second.SendAsync(MakeProto(MsgIds.LoginReq, 12, new LoginReq { Account = "cap2" }))
+                            .ConfigureAwait(false);
+                        await second.WaitForAsync(
+                            f => f.MsgId == MsgIds.LoginResp && f.RequestId == 12, "cap2 login")
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception) { rejected = true; }
+                    lock (capErrors)
+                        Check("[14] 超过 MaxConnections 的连接被拒", rejected && capErrors.Any(e => e.Contains("连接数已达上限")),
+                            $"(被断开={rejected}，报错={string.Join(" | ", capErrors)})");
+                }
+
+                // 拒连不能影响已有的连接
+                await first.SendAsync(MakeProto(MsgIds.LoginReq, 13,
+                    new LoginReq { Account = "cap1" })).ConfigureAwait(false);
+                await first.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 13, "cap still alive")
+                    .ConfigureAwait(false);
+                Check("[14] 拒连不影响已连上的连接", true);
+            }
+            await capServer.DisposeAsync().ConfigureAwait(false);
+        }
+
         if (mongo is null)
         {
             var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
@@ -295,6 +365,27 @@ internal static class Program
     }
 
     /// <summary>只拖慢指定 MsgId，用来构造「停服时 handler 在途」的场景。</summary>
+    /// <summary>每帧慢 delay，用来把邮箱/队列压满；只出现在自测里。</summary>
+    private sealed class SlowActor : ActorBase<PlayerState>
+    {
+        private readonly TimeSpan _delay;
+
+        public SlowActor(ActorId id, IStateRepository<PlayerState> repository, TimeSpan delay,
+            int mailboxCapacity = DefaultMailboxCapacity)
+            : base(id, repository, mailboxCapacity: mailboxCapacity) => _delay = delay;
+
+        protected override async ValueTask<object?> HandleAsync(object message, CancellationToken ct)
+        {
+            await Task.Delay(_delay, ct).ConfigureAwait(false);
+            if (message is AddCoins add)
+            {
+                State.Coins += add.Delta;
+                MarkDirty();
+            }
+            return new CoinsDto(State.Coins);
+        }
+    }
+
     private sealed class SlowMiddleware : IMessageMiddleware
     {
         private readonly int _msgId;

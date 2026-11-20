@@ -25,6 +25,7 @@ public sealed class Session
     private readonly TimeSpan _defaultRpcTimeout;
     private readonly Func<Session, InboundFrame, ValueTask> _onFrame;
     private readonly Channel<InboundFrame> _inbound;
+    private readonly int _inboundCapacity;
     private readonly FrameAssembler _assembler;
     private readonly SemaphoreSlim _sendGate = new(1, 1);
     private readonly ConcurrentDictionary<string, object> _state = new();
@@ -33,12 +34,17 @@ public sealed class Session
     public ServerHost Server { get; }
 
     public long Id => _connection.Id;
+    /// <summary>入站队列容量，慢消费者报错时带上这个数。</summary>
+    public int InboundCapacity => _inboundCapacity;
     public IConnection Connection => _connection;
     public ConcurrentDictionary<string, object> State => _state;
     public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
     public Task Consumption { get; }
 
     public event Action<Session, Exception>? HandlerError;
+
+    /// <summary>入站队列写满：对端发得比处理快。宿主应该报错并断链，而不是让队列无限长。</summary>
+    public event Action<Session>? Overflow;
 
     internal Session(
         ServerHost server,
@@ -47,7 +53,8 @@ public sealed class Session
         RpcManager rpc,
         Func<Session, InboundFrame, ValueTask> onFrame,
         int maxFrameSize,
-        TimeSpan defaultRpcTimeout)
+        TimeSpan defaultRpcTimeout,
+        int inboundCapacity)
     {
         Server = server;
         _connection = connection;
@@ -56,8 +63,16 @@ public sealed class Session
         _onFrame = onFrame;
         _defaultRpcTimeout = defaultRpcTimeout;
         _assembler = new FrameAssembler(maxFrameSize);
-        _inbound = Channel.CreateUnbounded<InboundFrame>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        if (inboundCapacity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(inboundCapacity), "入站队列容量必须为正数");
+        _inboundCapacity = inboundCapacity;
+        // 有界：慢客户端刷包时丢的是它自己的连接（上层报错），不是整台服务器的内存。
+        _inbound = Channel.CreateBounded<InboundFrame>(new BoundedChannelOptions(inboundCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
         Consumption = RunAsync();
     }
 
@@ -80,8 +95,15 @@ public sealed class Session
         _assembler.Append(data.Span);
         while (_assembler.TryRead(out var frame))
         {
-            _inbound.Writer.TryWrite(new InboundFrame(
-                frame.Flags, frame.MsgId, frame.RequestId, frame.Payload.ToArray()));
+            if (!_inbound.Writer.TryWrite(new InboundFrame(
+                    frame.Flags, frame.MsgId, frame.RequestId, frame.Payload.ToArray())))
+            {
+                // 满了就是慢消费者：断链让它自己重连，而不是把内存交给对端控制。
+                // 注意不能改成丢包——丢一帧会让后续请求永远等不到响应。
+                Overflow?.Invoke(this);
+                _connection.Close();
+                return;
+            }
         }
     }
 
