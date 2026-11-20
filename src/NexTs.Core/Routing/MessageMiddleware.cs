@@ -36,7 +36,12 @@ public interface IMessageMiddleware
     ValueTask InvokeAsync(Session session, MessageContext ctx, MessageDelegate next, CancellationToken ct);
 }
 
-/// <summary>启动期把中间件数组压成一条委托链，运行期零反射、零分配。</summary>
+/// <summary>
+/// 启动期把中间件数组压成一条委托链：运行期没有数组遍历、没有反射、没有类型查找。
+/// 注意这里只承诺「不查表」——每帧仍然会 new 一个 <see cref="MessageContext"/>
+/// （含一个 Items 字典），解码本身也分配字节数组。要真做到零分配是另一件事，
+/// 别把这句话当成性能结论去引用。
+/// </summary>
 public sealed class MiddlewarePipeline
 {
     private readonly MessageDelegate _entry;
