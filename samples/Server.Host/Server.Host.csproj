@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <!-- 生成器产物落在 obj/generated，编译期可见，不再提交到仓库 -->
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+    <CompilerGeneratedFilesOutputPath>$(BaseIntermediateOutputPath)generated</CompilerGeneratedFilesOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
+    <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
+    <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
+    <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
+
+    <!-- 生成器按 Analyzer 方式接入：不把 Roslyn 依赖带进宿主 -->
+    <ProjectReference Include="../../src/NexTs.SourceGenerator/NexTs.SourceGenerator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+
+    <!-- 契约单一数据源，作为 AdditionalFiles 喂给生成器 -->
+    <AdditionalFiles Include="../../proto/messages.proto" Link="Contract/messages.proto" />
+    <AdditionalFiles Include="../../proto/msg_ids.json" Link="Contract/msg_ids.json" />
+
+    <!-- Grpc.Tools 自带 protoc + C# 插件：build 时生成消息类 -->
+    <PackageReference Include="Grpc.Tools" Version="2.66.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="../../proto/messages.proto" ProtoRoot="../../proto" GrpcServices="None" />
+  </ItemGroup>
+</Project>

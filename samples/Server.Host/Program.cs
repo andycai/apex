@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Google.Protobuf;
+using NexTs.Actors;
+using NexTs.Demo.Generated;
+using NexTs.Demo.Proto;
+using NexTs.Persistence;
+using NexTs.Persistence.Mongo;
+using NexTs.Protocol;
+using NexTs.Rpc;
+using NexTs.Server;
+using NexTs.Transport.Tcp;
+
+namespace NexTs.Demo;
+
+internal static class Program
+{
+    private static async Task<int> Main(string[] args)
+    {
+        Console.WriteLine("== NexTs v3 自测 ==");
+
+        // [0] 契约自检：全部由 proto 注释 @kind / @resp 编译期推导，不是手写常量
+        Console.WriteLine($"[0] ResponseOf(LoginReq)=0x{MsgMeta.ResponseOf(MsgIds.LoginReq):X}" +
+                          $"  KindOf(ChatPush)={MsgMeta.KindOf(MsgIds.ChatPush)}" +
+                          $"  KindOf(BroadcastNotify)={MsgMeta.KindOf(MsgIds.BroadcastNotify)}");
+
+        string? mongo = null;
+        for (int i = 0; i + 1 < args.Length; i++)
+            if (args[i] == "--mongo") mongo = args[i + 1];
+
+        // 默认零外部依赖；传 --mongo mongodb://localhost:27017 切到 MongoDB
+        IStateRepository<PlayerState> repository = mongo is null
+            ? new InMemoryStateRepository<PlayerState>()
+            : MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo });
+        Console.WriteLine($"storage = {(mongo is null ? "InMemory" : "MongoDB")}");
+
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        var options = new ServerOptions
+        {
+            RpcTimeout = TimeSpan.FromSeconds(2),
+            ActorFactory = id => new PlayerActor(id, repository, TimeSpan.FromMilliseconds(200)),
+            ActorIdleTimeout = TimeSpan.FromSeconds(30),
+        };
+        var server = new ServerHost(transport, options);
+
+        server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
+        if (server.Actors is not null)
+            server.Actors.ActorError += (id, ex) => Console.WriteLine($"[actor-error] {id}: {ex.Message}");
+
+        // ① protobuf 解析器：生成器产出的全量显式注册表（AOT 侧，无反射）
+        server.Serializers.RegisterAll();
+        // ② handler：生成器产出的显式 new 表，替代 Assembly.GetTypes() 扫描
+        server.Router.RegisterGenerated();
+        // ③ 中间件 + 热更模块：生成器产出的显式模块实例列表，替代 Activator.CreateInstance
+        server.Middlewares.Add(new LoggingMiddleware());
+        server.HotReload.LoadModules(HotReloadModules.CreateAll());
+
+        await server.StartAsync().ConfigureAwait(false);
+        Console.WriteLine($"listening 127.0.0.1:{transport.BoundPort}");
+
+        const string account = "tom";
+        long uid = 0;
+        using (var c1 = new FrameClient(transport.BoundPort))
+        {
+            // ── 粘包：LoginReq + Heartbeat 一次写入 ──
+            var login = MakeProto(MsgIds.LoginReq, 1,
+                new LoginReq { Account = account, Token = "t" });
+            var hb = FrameCodec.ToArray(
+                new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty));
+            await c1.SendAsync(Concat(login, hb)).ConfigureAwait(false);
+
+            var loginResp = await c1.WaitForAsync(
+                f => f.MsgId == MsgIds.LoginResp && f.RequestId == 1, "LoginResp").ConfigureAwait(false);
+            var lr = LoginResp.Parser.ParseFrom(loginResp.Payload.ToArray());
+            uid = lr.Uid;
+            Console.WriteLine($"[1] 粘包 LoginResp code={lr.Code} uid={uid}");
+
+            await c1.WaitForAsync(f => f.IsHeartbeat, "Heartbeat pong").ConfigureAwait(false);
+            Console.WriteLine("[1] 心跳 pong 收到");
+
+            // ── 半包：第二条请求拆成两段发 ──
+            var login2 = MakeProto(MsgIds.LoginReq, 2,
+                new LoginReq { Account = account, Token = "t" });
+            await c1.SendAsync(login2.AsMemory(0, 5).ToArray()).ConfigureAwait(false);
+            await Task.Delay(30).ConfigureAwait(false);
+            await c1.SendAsync(login2.AsMemory(5).ToArray()).ConfigureAwait(false);
+            await c1.WaitForAsync(
+                f => f.MsgId == MsgIds.LoginResp && f.RequestId == 2, "半包 LoginResp").ConfigureAwait(false);
+            Console.WriteLine("[2] 半包拆帧正常");
+
+            // ── 推送：@kind notify 不回包，服务端按 uid 推 @kind push 消息 ──
+            await c1.SendAsync(MakeProto(MsgIds.BroadcastNotify, 0,
+                new BroadcastNotify { Text = "hello" })).ConfigureAwait(false);
+            var push = await c1.WaitForAsync(f => f.MsgId == MsgIds.ChatPush, "ChatPush").ConfigureAwait(false);
+            var chat = ChatPush.Parser.ParseFrom(push.Payload.ToArray());
+            Console.WriteLine($"[3] 推送 text={chat.Text} fromUid={chat.FromUid}");
+        } // c1 断开 -> OnDisconnected 按引用解绑
+
+        // ── 3 条连接并发写同一 uid，共 10 次 +1 ──
+        // 单连接内消息本来就是串行的，只有多连接才能真正压到「同一 Actor 邮箱串行」
+        var burstClients = new List<FrameClient>();
+        try
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                var client = new FrameClient(transport.BoundPort);
+                await client.SendAsync(MakeProto(MsgIds.LoginReq, 300 + k,
+                    new LoginReq { Account = account, Token = "t" })).ConfigureAwait(false);
+                await client.WaitForAsync(
+                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 300 + k, "burst login")
+                    .ConfigureAwait(false);
+                burstClients.Add(client);
+            }
+
+            int[] counts = { 4, 3, 3 };
+            int nextReqId = 100;
+            var collectTasks = new List<Task<long>>();
+            for (int k = 0; k < burstClients.Count; k++)
+            {
+                var parts = new List<byte[]>();
+                for (int j = 0; j < counts[k]; j++)
+                    parts.Add(MakeProto(MsgIds.AddCoinsReq, nextReqId++,
+                        new AddCoinsReq { Delta = 1 }));
+                await burstClients[k].SendAsync(Concat(parts.ToArray())).ConfigureAwait(false);
+                collectTasks.Add(CollectMaxCoinsAsync(burstClients[k], counts[k]));
+            }
+            long maxCoins = (await Task.WhenAll(collectTasks).ConfigureAwait(false)).Max();
+            Console.WriteLine($"[4] 3 连接并发 10 次 +1 => coins={maxCoins} (预期 10，证明 Actor 串行)");
+        }
+        finally
+        {
+            foreach (var client in burstClients) client.Dispose();
+        }
+
+        await Task.Delay(100).ConfigureAwait(false);
+
+        // ── 断线重连：新连接登录同账号，Actor 状态还在 ──
+        using (var c2 = new FrameClient(transport.BoundPort))
+        {
+            await c2.SendAsync(MakeProto(MsgIds.LoginReq, 3,
+                new LoginReq { Account = account, Token = "t" })).ConfigureAwait(false);
+            await c2.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 3, "重连 LoginResp")
+                .ConfigureAwait(false);
+            var after = await QueryCoinsAsync(c2, uid, 201).ConfigureAwait(false);
+            Console.WriteLine($"[5] 重连后 coins={after} (预期 10)");
+
+            // ── 强制回收全部 Actor：flush -> 移除 -> 再查时从仓储重新加载 ──
+            await server.Actors!.StopAllAsync().ConfigureAwait(false);
+            var reloaded = await QueryCoinsAsync(c2, uid, 202).ConfigureAwait(false);
+            Console.WriteLine($"[6] Actor 回收重建后 coins={reloaded} (预期 10，证明状态已落库)");
+
+            // ── 热更模块（Json 序列化，与 proto 消息共存于同一张路由表）──
+            var hot = FrameCodec.ToArray(new Frame(
+                MsgMeta.DefaultFlags(MsgIds.HotPing), MsgIds.HotPing, 9,
+                JsonSerializer.SerializeToUtf8Bytes(new HotPing { Value = 5 })));
+            await c2.SendAsync(hot).ConfigureAwait(false);
+            var hotPong = await c2.WaitForAsync(f => f.MsgId == MsgIds.HotPong, "HotPong").ConfigureAwait(false);
+            Console.WriteLine($"[7] 热更模块响应 reqId={hotPong.RequestId}");
+            server.HotReload.Unload("demo.battle.v1");
+        }
+
+        // ── RPC 超时单测 ──
+        using (var rpc = new RpcManager())
+        {
+            int reqId = rpc.NextRequestId();
+            var waiting = rpc.Register(reqId, TimeSpan.FromMilliseconds(60), CancellationToken.None);
+            bool timedOut = false;
+            try { await waiting.ConfigureAwait(false); }
+            catch (TimeoutException) { timedOut = true; }
+            Console.WriteLine($"[8] RPC 超时生效 = {timedOut}");
+        }
+
+        if (mongo is null)
+        {
+            var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
+            Console.WriteLine($"[9] 仓储快照 coins={saved?.Coins} loginCount={saved?.LoginCount}");
+        }
+        else
+        {
+            Console.WriteLine("[9] Mongo 模式：请查看 actor_state_playerstate 集合");
+        }
+
+        await server.DisposeAsync().ConfigureAwait(false);
+        Console.WriteLine("== 自测结束 ==");
+        return 0;
+    }
+
+    private static async Task<long> CollectMaxCoinsAsync(FrameClient client, int count)
+    {
+        long max = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var frame = await client.WaitForAsync(
+                f => f.MsgId == MsgIds.AddCoinsResp, "AddCoinsResp").ConfigureAwait(false);
+            max = Math.Max(max, AddCoinsResp.Parser.ParseFrom(frame.Payload.ToArray()).Coins);
+        }
+        return max;
+    }
+
+    private static async Task<long> QueryCoinsAsync(FrameClient client, long uid, int reqId)
+    {
+        await client.SendAsync(MakeProto(MsgIds.GetProfileReq, reqId,
+            new GetProfileReq { Uid = uid })).ConfigureAwait(false);
+        var frame = await client.WaitForAsync(
+            f => f.MsgId == MsgIds.GetProfileResp && f.RequestId == reqId, "GetProfileResp")
+            .ConfigureAwait(false);
+        return GetProfileResp.Parser.ParseFrom(frame.Payload.ToArray()).Coins;
+    }
+
+    /// <summary>客户端侧也用 MsgMeta.DefaultFlags：FrameFlags 不再手写，由 @kind 推导。</summary>
+    private static byte[] MakeProto<T>(int msgId, int reqId, T body) where T : IMessage
+        => FrameCodec.ToArray(new Frame(MsgMeta.DefaultFlags(msgId), msgId, reqId, body.ToByteArray()));
+
+    private static byte[] Concat(params byte[][] parts)
+    {
+        var total = parts.Sum(p => p.Length);
+        var result = new byte[total];
+        int offset = 0;
+        foreach (var part in parts)
+        {
+            Buffer.BlockCopy(part, 0, result, offset, part.Length);
+            offset += part.Length;
+        }
+        return result;
+    }
+}

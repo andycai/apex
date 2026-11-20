@@ -1,0 +1,183 @@
+# NexTs v3
+
+C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反射全部搬到编译期。**
+
+借鉴 Fantasy 框架的「零反射 + 源生成 + 契约即路由」思路，但不搬它的 ECS / FTask / Roaming / Control Center —— 那套是重型分布式范式，和轻量单进程路线不匹配。
+
+```
+协议契约  proto/messages.proto (@kind/@resp) + proto/msg_ids.json (编号)
+              │  Roslyn Source Generator（编译期）
+              ▼
+生成 6 张表 ── MsgIds / MsgMeta / ProtoRegistry / HandlerRegistration
+              SessionMessageExtensions / HotReloadModules
+              │
+运行期 ─── 显式 new、显式 Register、零 Assembly.GetTypes()、零 Activator
+```
+
+## 这一版改了什么（①②③）
+
+| # | v2 | v3 |
+|---|---|---|
+| ① 零反射 | `Router.RegisterFromAssembly(asm)`、`HotReload.LoadFrom(asm)` 扫 `GetTypes()` + `Activator` | 生成器产出显式 `new XxxHandler()` / `new XxxModule()`；启动期零反射，Native AOT 安全 |
+| ② Req/Resp 绑死 | `[MessageHandler(MsgId, ResponseMsgId=...)]` 手写 int，配错运行时才炸 | `MessageHandlerBase<TReq,TResp>` 返回强类型；`ResponseMsgId` 由 proto `@resp` 自动推导（`MsgMeta.ResponseOf`），配错编译不过 |
+| ③ 契约即路由 | `msg_ids.json` 只有 ID↔名字，FrameFlags 到处手写 | `.proto` 注释 `@kind rpc_req\|rpc_resp\|notify\|push\|internal` + `@resp` 驱动生成 `MsgMeta.DefaultFlags`、`CallXxxAsync` / `SendXxxAsync` / `PushXxxAsync` |
+
+**④ ArrayPool 消分配这次没动**：`Session.OnData` 的 `Payload.ToArray()` 要改成池化数组，就得在 Channel 消费后精确归还，生命周期横跨拆包器 / 中间件 / handler，在没有编译和压测验证的环境里引入它弊大于利。它属于性能优化，不属于「消反射」这条主线。
+
+## 目录
+
+```
+proto/
+  messages.proto                  网络契约 + @kind/@resp 路由语义（唯一语义源）
+  msg_ids.json                    消息名 -> MsgId（唯一编号源）
+tools/
+  check_contract.py               离线严格校验三者一致性（无 .NET SDK 时的兜底）
+  gen_msgid.py                    给 TS / Go 客户端出常量（不再生成 .cs）
+  gen_proto.sh                    多端 descriptor / csharp 生成
+src/NexTs.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator
+  NexTsGenerator.cs              符号采集 + 诊断编排
+  ContractSpec.cs                proto 注释 / json 交叉校验
+  CodeEmitter.cs                 6 个 g.cs 的文本产出
+  Diagnostics.cs                 LGF000~LGF012
+src/NexTs.Core/                  零 NuGet 依赖
+  Protocol/  Transport/  Routing/  Rpc/  Sessions/
+  Server/  HotReload/  Actors/  Persistence/
+src/NexTs.Protobuf/              唯一引用 Google.Protobuf
+src/NexTs.Persistence.Mongo/     唯一引用 MongoDB.Driver
+src/NexTs.Transport.Tcp/         最小 TCP 传输
+samples/Server.Host/             完整装配 + 端到端自测
+```
+
+生成器产物落在 `obj/generated`（`EmitCompilerGeneratedFiles=true`），**不提交进仓库**。想看实际产出：`dotnet build` 后打开 `samples/Server.Host/obj/generated/`。
+
+## 契约写法
+
+```proto
+// @kind rpc_req @resp LoginResp
+message LoginReq  { string account = 1; }
+// @kind rpc_resp
+message LoginResp { int32 code = 1; }
+// @kind push
+message ChatPush  { string text = 1; }
+```
+
+```json
+{ "proto_messages": [ { "id": "0x1001", "name": "LoginReq" }, ... ] }
+```
+
+`.proto` 管语义、json 管编号，**两边都不重复对方的信息**。生成器会把它们交叉校验，任何一处漏改都会变成编译错误：
+
+| 诊断 | 含义 |
+|---|---|
+| LGF000 | csproj 没配 `<AdditionalFiles>`，契约文件没喂给生成器 |
+| LGF001/002/003 | proto 缺 `@kind` / 缺编号 / json 里的名字在 proto 不存在 |
+| LGF004 | MsgId 重复 |
+| LGF005 | `rpc_req` 缺 `@resp` 或响应不是 `rpc_resp` |
+| LGF006/010 | handler 的 MsgId 未登记 / 同一 MsgId 被两个 handler 标注 |
+| LGF007 | handler 没继承 `MessageHandlerBase<...>` |
+| **LGF008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
+| **LGF009** | **手写 `ResponseMsgId` 与 `@resp` 不一致** ← 逼你删掉手写值 |
+| LGF011 | handler 未 `sealed`（warning） |
+| LGF012 | 热更模块缺无参构造 |
+
+没有 .NET SDK 的环境先跑：
+
+```bash
+python3 tools/check_contract.py          # 严格校验 + 打印 @resp 配对与 kind 分布
+python3 tools/gen_msgid.py               # 生成 generated/msg_ids.ts / .go
+```
+
+## 装配（Program.cs）
+
+```csharp
+server.Serializers.RegisterAll();                    // 生成：全量 proto 解析器，AOT 侧
+server.Router.RegisterGenerated();                   // 生成：显式 new handler，零反射
+server.Middlewares.Add(new LoggingMiddleware());
+server.HotReload.LoadModules(HotReloadModules.CreateAll()); // 生成：显式 new 模块
+
+// handler 只需写 MsgId，响应类型与配对全自动
+[MessageHandler(MsgIds.LoginReq)]
+public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginResp>
+{
+    public override async ValueTask<LoginResp> HandleAsync(Session s, LoginReq req, CancellationToken ct)
+        => new LoginResp { Code = 0, Uid = 42 };
+}
+
+// 发消息不再手写 MsgId + FrameFlags
+var resp = await session.LoginAsync(new LoginReq { Account = "tom" });
+await session.PushChatPushAsync(new ChatPush { Text = "hi" });
+// 客户端侧构造帧：MsgMeta.DefaultFlags(MsgIds.AddCoinsReq)
+```
+
+## 跑起来
+
+```bash
+cd samples/Server.Host
+dotnet run                                  # 默认 InMemory 仓储，零外部服务
+dotnet run -- --mongo mongodb://localhost:27017   # 切 MongoDB
+```
+
+首次 `dotnet restore` 需要网络：`Google.Protobuf`、`Grpc.Tools`、`MongoDB.Driver`、`Microsoft.CodeAnalysis.CSharp`（生成器，仅编译期依赖）。`Grpc.Tools` 的 `<Protobuf>` 在 build 时自动跑 protoc。
+
+自测 10 项：
+
+| # | 验证点 |
+|---|---|
+| 0 | `MsgMeta.ResponseOf` / `KindOf` 由契约推导正确 |
+| 1 | 粘包、自动 RpcResponse、心跳 pong |
+| 2 | 半包 |
+| 3 | `@kind notify` 推送触发 `@kind push` |
+| 4 | **3 连接并发 10 次 +1 → coins 必为 10**（Actor 邮箱串行） |
+| 5 | 断线重连后状态还在 |
+| 6 | **强制回收 Actor → 从仓储重建 → coins 仍为 10**（落库生效） |
+| 7 | 热更模块用 Json 序列化，与 proto 消息共存于同一路由表 |
+| 8 | RPC 超时 |
+| 9 | 仓储快照校验 |
+
+## 分层与边界（未变）
+
+```
+业务层  Handler / HotReloadModule / Actor 子类
+协议层  Router + Middleware + RpcManager
+信封层  [Len:4][Flags:1][MsgId:4][RequestId:4][Payload:N]
+传输层  ITransport (TCP / WS / KCP / UDP)
+状态层  ActorSystem → ActorBase<TState>，脏标记 + 邮箱内串行 flush
+持久化  IStateRepository<TState>（InMemory / MongoDB）
+序列化  IMessageSerializer（protobuf 只负责 Body）
+```
+
+Core 不引用 `Google.Protobuf`，不引用 `MongoDB.Driver`，也**不引用生成器**：analyzer 只按符号名识别 `[MessageHandler]` / `IHotReloadModule`，产出纯文本代码。这是 Roslyn 组件的标准约束——生成器不能带运行时依赖进宿主进程。
+
+**两条别踩的坑**（沿用 v2）：
+- proto 生成类不当 MongoDB 文档 / Actor 状态，网络 DTO 与领域状态 `PlayerState` 分开
+- 信封层对序列化零感知：热更模块用 `System.Text.Json` 也能挂在同一张路由表上
+
+## 接 HybridCLR 的约束（v3 更新）
+
+1. **Core / 协议接口 / 生成器产物只在 AOT 主工程打一份**，热更 DLL 只引用不重复打包，否则 `IMessageHandler`、`Session` 是两个 Type。
+2. **解析器注册、handler 注册、模块实例化全部是 AOT 侧显式代码**，`MessageParser<T>` 泛型实例化、handler 类型都在编译期可见，不会被裁剪。
+3. **不能真卸载程序集**：热更语义仍是「反注册旧 handler / 序列化器 + 注册新版本」；新旧共存期 proto 契约必须双向兼容（字段编号只增不改，废弃字段 `reserved`）。
+4. **动态装载第三方 DLL** 才用 `LoadFrom(Assembly)` / `RegisterFromAssembly(Assembly)`，这两个已标 `[Obsolete]` 并保留兼容；AOT 主路径一律走生成表。
+5. **Actor 状态与 `TState` 类型不要放进热更 DLL**，否则反序列化会拿到旧类型。
+
+## 从 Fantasy 借了什么、没借什么
+
+**借**：编译期源生成替代反射、`ResponseType` 式的编译期请求响应配对、`.proto` 注释驱动路由语义、消息对象池的思路、按用途区分序列化器（ProtoBuf 网络 / Bson 存储）。
+
+**没借**：ECS + `FTask` + `AwakeSystem` 生命周期（会换掉对象模型）、`Roaming` / `Addressable` / `Control Center` / `SphereEvent`（分布式拓扑与 rendezvous hash，对卡牌/小游戏是净负担，且跨进程调用会让堆栈和日志失去定位能力）、`Fantasy.config` 四级拓扑（单进程用 `ServerOptions` 就够）。
+
+Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死在 `msg_ids.json`，由 `check_contract.py` + 生成器双重校验，等价且更直观。
+
+## 上生产前要补的清单
+
+- TLS / WS 握手认证、握手期消息白名单、心跳超时踢线
+- Channel 改有界 + 背压（保留 `SingleReader` 保序）；`ArrayPool<byte>` 消 `Payload.ToArray()` 分配
+- `Compressed` 位落地、大包分片、限流 / 防重放 / 幂等键（放 Middleware）
+- Mongo：`state` 加 `Version` + `$eq` 乐观锁、按 `ActorId.Kind` 分集合、写关注级别、索引与归档
+- Actor 迁移 / 跨服路由（当前单进程 ActorSystem）、停服灰度与状态回放
+- 服务间内部 RPC 重试 / 熔断 / 超时分级；OpenTelemetry 打点
+- 契约版本协商、未知字段忽略策略、新旧客户端并存
+
+## 说明
+
+沙盒内没有 .NET SDK、外网不可达，**未做本地编译验证**，生成器本身（Roslyn API 调用）也未经编译。已实际验证的是：`check_contract.py` 实跑通过（9 条 proto 消息 / 2 条 extra / 11 个 MsgId / 4 组 `@resp` 配对一致）、`gen_msgid.py` 实跑产出 TS+Go 常量、以及全部 C# 文件的括号 / 命名空间 / using / 跨文件引用静态自查。请在你本机 `dotnet build` 跑一遍；若有编译报错（尤其生成器项目），把信息发我，我直接改。
