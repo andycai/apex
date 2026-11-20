@@ -14,6 +14,7 @@
 
 > 填具体命令与判定标准，不写结果与耗时。
 
+- **一键入口：** `bash scripts/verify.sh`。串起契约校验 → 六工程构建 → 端到端自测，任一步失败即非 0。日常只说「验过了」时跑这条。
 - **构建：** `dotnet build samples/Server.Host/Server.Host.csproj`。失败即不可交付；判定标准是 `Build succeeded` 且 0 error / 0 warning。
 - **测试：** 本项目暂无独立测试工程，端到端自测内嵌在宿主里，见下一行。
 - **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测结束 ==`，且 `[0]`–`[9]` 十项全部出现、`[4][5][6]` 均为 `coins=10`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
