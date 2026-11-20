@@ -455,6 +455,51 @@ internal static class Program
             await capServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // ── [16] 内部异常只进服务端日志，不回灌客户端 ──
+        {
+            var leakTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var serverSide = new List<string>();
+            var leakServer = new ServerHost(leakTransport, new ServerOptions
+            {
+                RpcTimeout = TimeSpan.FromSeconds(2),
+            });
+            leakServer.Error += ex => { lock (serverSide) serverSide.Add(ex.ToString()); };
+            leakServer.Serializers.RegisterAll();
+            // 故意注册一个抛异常的 handler：模拟仓储/驱动炸掉，异常文本里有连接串与口令
+            leakServer.Router.Register(MsgIds.AddCoinsReq, new ExplodingHandler(), MsgIds.AddCoinsResp);
+            await leakServer.StartAsync().ConfigureAwait(false);
+
+            using (var leakClient = new FrameClient(leakTransport.BoundPort))
+            {
+                await leakClient.SendAsync(
+                    MakeProto(MsgIds.AddCoinsReq, 31, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
+                var err = await leakClient.WaitForAsync(
+                    f => f.RequestId == 31 && (f.Flags & FrameFlags.Error) != 0, "error reply").ConfigureAwait(false);
+                var payload = ErrorPayload.Decode(err.Payload.Span);
+                CheckEq("[16] 内部错误回 500", payload.Code, (int)ErrorCodes.Internal);
+                Check("[16] 响应不含内部异常文本",
+                    !payload.Message.Contains("hunter2", StringComparison.Ordinal) &&
+                    !payload.Message.Contains("mongodb://", StringComparison.Ordinal),
+                    $"(实际「{payload.Message}」)");
+                lock (serverSide)
+                    Check("[16] 完整异常留在服务端", serverSide.Any(t => t.Contains("hunter2", StringComparison.Ordinal)),
+                        $"({serverSide.Count} 条服务端日志)");
+            }
+
+            using (var unknownClient = new FrameClient(leakTransport.BoundPort))
+            {
+                // 契约里没有的 MsgId：客户端可据此行动，所以回 404 而不是 500。
+                // 手写 Flags 而不是 MsgMeta.DefaultFlags——没注册的号只会落到默认的 Notify，
+                // 那样服务端连「这是请求」都不知道，自然不会回错误码。
+                await unknownClient.SendAsync(FrameCodec.ToArray(
+                    new Frame(FrameFlags.RpcRequest, 0x2FFF, 32, new byte[] { 0x08, 0x01 }))).ConfigureAwait(false);
+                var err = await unknownClient.WaitForAsync(
+                    f => f.RequestId == 32 && (f.Flags & FrameFlags.Error) != 0, "unknown msg error").ConfigureAwait(false);
+                CheckEq("[16] 未注册消息回 404", ErrorPayload.Decode(err.Payload.Span).Code, (int)ErrorCodes.NotFound);
+            }
+            await leakServer.DisposeAsync().ConfigureAwait(false);
+        }
+
         if (mongo is null)
         {
             var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
@@ -472,6 +517,14 @@ internal static class Program
     }
 
     /// <summary>只拖慢指定 MsgId，用来构造「停服时 handler 在途」的场景。</summary>
+    /// <summary>抛异常时把连接串和口令写进异常文本：用来验证这些字不会漏给对端。</summary>
+    private sealed class ExplodingHandler : MessageHandlerBase<AddCoinsReq>
+    {
+        public override ValueTask<object?> HandleAsync(Session session, AddCoinsReq message, CancellationToken ct)
+            => throw new InvalidOperationException(
+                "MongoCommandException: connect failed mongodb://admin:hunter2@10.0.0.7:27017/nexts");
+    }
+
     /// <summary>每帧慢 delay，用来把邮箱/队列压满；只出现在自测里。</summary>
     private sealed class SlowActor : ActorBase<PlayerState>
     {

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Concurrent;
-using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -153,7 +152,12 @@ public sealed class Session
         return SendFrameAsync(new Frame(FrameFlags.RpcResponse, msgId, requestId, payload), ct);
     }
 
-    public ValueTask ReplyErrorAsync(int requestId, string error, CancellationToken ct = default)
+    /// <summary>
+    /// 回一个错误响应。<paramref name="code"/> 是稳定契约（<see cref="ErrorCodes"/>），
+    /// <paramref name="message"/> 只给人看——调用方不要把内部异常文本传进来。
+    /// </summary>
+    public ValueTask ReplyErrorAsync(int requestId, int code, string message, CancellationToken ct = default)
         => SendFrameAsync(
-            new Frame(FrameFlags.RpcResponse | FrameFlags.Error, 0, requestId, Encoding.UTF8.GetBytes(error)), ct);
+            new Frame(FrameFlags.RpcResponse | FrameFlags.Error, 0, requestId,
+                new ErrorPayload(code, message).Encode()), ct);
 }

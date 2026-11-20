@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NexTs.Actors;
@@ -186,6 +185,28 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         if (_sessions.TryGetValue(connection.Id, out var session)) session.OnData(data);
     }
 
+    /// <summary>异常类型 -> 契约错误码。只有这几种是「客户端可以据此行动」的。</summary>
+    private static int CodeOf(Exception ex) => ex switch
+    {
+        UnknownMessageException => ErrorCodes.NotFound,
+        UnauthenticatedException => ErrorCodes.Unauthorized,
+        RpcProtocolException => ErrorCodes.BadRequest,
+        RateLimitedException => ErrorCodes.RateLimited,
+        OperationCanceledException => ErrorCodes.Unavailable,
+        _ => ErrorCodes.Internal,
+    };
+
+    /// <summary>给对端看的一句话。内部异常只回类型名，不回消息体。</summary>
+    private static string Describe(Exception ex) => ex switch
+    {
+        UnknownMessageException unknown => unknown.Message,
+        UnauthenticatedException unauthenticated => unauthenticated.Message,
+        RpcProtocolException protocol => protocol.Message,
+        RateLimitedException limited => limited.Message,
+        OperationCanceledException => "服务正在停机",
+        _ => "服务端内部错误",
+    };
+
     private async ValueTask TerminalAsync(Session session, MessageContext ctx, CancellationToken ct)
     {
         if (ctx.ShortCircuited) return;
@@ -208,7 +229,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             if ((flags & FrameFlags.RpcResponse) != 0)
             {
                 if ((flags & FrameFlags.Error) != 0)
-                    Rpc.TryFail(inbound.RequestId, new RpcRemoteException(Encoding.UTF8.GetString(inbound.Payload)));
+                {
+                    var error = ErrorPayload.Decode(inbound.Payload);
+                    Rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
+                }
                 else
                     Rpc.TryComplete(inbound.RequestId, inbound.MsgId, Serializers.Deserialize(inbound.MsgId, inbound.Payload));
                 return;
@@ -227,16 +251,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             if ((flags & FrameFlags.RpcRequest) == 0) return;
 
             if (ctx.ShortCircuited || ctx.Reply is null)
-                await session.ReplyErrorAsync(inbound.RequestId, ctx.Error ?? "handler 未返回响应").ConfigureAwait(false);
+                await session.ReplyErrorAsync(
+                    inbound.RequestId,
+                    ctx.ErrorCode == 0 ? ErrorCodes.Internal : ctx.ErrorCode,
+                    ctx.Error ?? "handler 未返回响应").ConfigureAwait(false);
             else
                 await session.ReplyAsync(inbound.RequestId, ctx.Reply.Value.MsgId, ctx.Reply.Value.Body)
                     .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            // 细节只进服务端日志；对端只拿到一个稳定错误码和人话。
+            // 原来这里直接回 ex.Message：仓储连接串、驱动类型名、文件路径都会漏给客户端。
             Error?.Invoke(ex);
             if ((flags & FrameFlags.RpcRequest) != 0)
-                await session.ReplyErrorAsync(inbound.RequestId, ex.Message).ConfigureAwait(false);
+                await session.ReplyErrorAsync(inbound.RequestId, CodeOf(ex), Describe(ex)).ConfigureAwait(false);
         }
     }
 }

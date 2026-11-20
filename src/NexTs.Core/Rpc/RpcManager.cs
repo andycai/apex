@@ -5,9 +5,12 @@ using System.Threading.Tasks;
 
 namespace NexTs.Rpc;
 
+/// <summary>对端回了错误响应。<see cref="Code"/> 是稳定契约，Message 只给人看。</summary>
 public sealed class RpcRemoteException : Exception
 {
-    public RpcRemoteException(string message) : base(message) { }
+    public int Code { get; }
+
+    public RpcRemoteException(int code, string message) : base(message) => Code = code;
 }
 
 /// <summary>对端回了一个 RequestId 对得上、但消息类型不对的响应。不清掉挂起项：合法响应仍可完成它。</summary>

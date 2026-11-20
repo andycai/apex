@@ -22,6 +22,9 @@ public sealed class MessageContext
     public bool ShortCircuited { get; set; }
     public string? Error { get; set; }
 
+    /// <summary>短路的错误码（见 <see cref="ErrorCodes"/>）。置 0 按 Internal 处理。</summary>
+    public int ErrorCode { get; set; }
+
     /// <summary>由 terminal 写入：handler 的自动回包。</summary>
     public RpcReply? Reply { get; set; }
 }
