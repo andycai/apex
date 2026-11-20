@@ -320,6 +320,8 @@ internal static class Program
                 ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
             });
             slowServer.Error += ex => { lock (slowErrors) slowErrors.Add(ex.Message); };
+            // 慢消费者是预期内的拒绝，走 Notice 通道（Error 只留内部异常）
+            slowServer.Notice += text => { lock (slowErrors) slowErrors.Add(text); };
             slowServer.Serializers.RegisterAll();
             slowServer.Router.RegisterGenerated();
             slowServer.Middlewares.Add(new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300)));
@@ -430,6 +432,7 @@ internal static class Program
                 ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
             });
             capServer.Error += ex => { lock (capErrors) capErrors.Add(ex.Message); };
+            capServer.Notice += text => { lock (capErrors) capErrors.Add(text); };
             capServer.Serializers.RegisterAll();
             capServer.Router.RegisterGenerated();
             await capServer.StartAsync().ConfigureAwait(false);
@@ -606,6 +609,7 @@ internal static class Program
         {
             var cap2Transport = new TcpServerTransport(IPAddress.Loopback, 0);
             var cap2Errors = new List<Exception>();
+            var cap2Notices = new List<string>();
             var cap2Server = new ServerHost(cap2Transport, new ServerOptions
             {
                 RpcTimeout = TimeSpan.FromSeconds(2),
@@ -616,6 +620,7 @@ internal static class Program
                 ActorFactory = id5 => new PlayerActor(id5, new InMemoryStateRepository<PlayerState>()),
             });
             cap2Server.Error += ex => { lock (cap2Errors) cap2Errors.Add(ex); };
+            cap2Server.Notice += text => { lock (cap2Notices) cap2Notices.Add(text); };
             // 每个请求都慢：入站队列只有 2 格，客户端刷 8 帧必然写满
             cap2Server.Middlewares.Add(new SlowMiddleware(MsgIds.GetProfileReq, TimeSpan.FromMilliseconds(200)));
             cap2Server.RebuildPipeline();
@@ -676,6 +681,16 @@ internal static class Program
                     e.Message.Contains("disposed object", StringComparison.Ordinal));
             Check("[22] 断开后回包失败不进错误通道", !disposedStorm,
                 $"({cap2Errors.Count} 条错误)");
+
+            // 限流/拒连是预期内事件：运维要看得见，但不该和内部异常混成一个通道
+            bool limitInError;
+            lock (cap2Errors)
+                limitInError = cap2Errors.Any(e => e.Message.Contains("慢消费者", StringComparison.Ordinal) ||
+                                                   e.Message.Contains("连接数已达上限", StringComparison.Ordinal));
+            int noticeCount;
+            lock (cap2Notices) noticeCount = cap2Notices.Count;
+            Check("[22] 限流事件走 Notice 而不是 Error", !limitInError && noticeCount > 0,
+                $"(notice={noticeCount}, 混进 error={limitInError})");
 
             await cap2Server.DisposeAsync().ConfigureAwait(false);
         }

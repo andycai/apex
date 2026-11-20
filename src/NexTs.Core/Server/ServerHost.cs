@@ -86,6 +86,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     public event Action<Exception>? Error;
 
+    /// <summary>
+    /// 预期内的拒绝（连接超限、慢消费者被踢）。它们不是程序缺陷，但运维必须看得见。
+    /// 和 <see cref="Error"/> 分开：混在一起时，告警要么被正常拒绝刷爆，要么把真异常一起降级。
+    /// </summary>
+    public event Action<string>? Notice;
+
     public ServerHost(ITransport transport, ServerOptions? options = null)
     {
         _transport = transport;
@@ -176,8 +182,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         if (Interlocked.Increment(ref _connectionCount) > _options.MaxConnections)
         {
             Interlocked.Decrement(ref _connectionCount);
-            Error?.Invoke(new InvalidOperationException(
-                $"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}"));
+            Notice?.Invoke($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
             connection.Close();
             return;
         }
@@ -191,8 +196,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         {
             // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
             Detach(s);
-            Error?.Invoke(new InvalidOperationException(
-                $"连接 {s.Id} 入站队列已满（{s.InboundCapacity}），判定为慢消费者并断开"));
+            Notice?.Invoke($"连接 {s.Id} 入站队列已满（{s.InboundCapacity}），判定为慢消费者并断开");
         };
         _sessions[connection.Id] = session;
     }
