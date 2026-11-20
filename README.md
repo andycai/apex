@@ -74,7 +74,7 @@ message ChatPush  { string text = 1; }
 | NXT002 | proto 消息缺 MsgId（`msg_ids.json` 里没登记） |
 | NXT003 | `msg_ids.json` 里的名字在 proto 中不存在 |
 | NXT004 | MsgId 重复 |
-| NXT005 | `rpc_req` 缺 `@resp`，或 `@resp` 指向 proto 里不存在的消息（不校验目标的 `@kind`） |
+| NXT005 | `rpc_req` 的 `@resp` 缺填写、指向 proto 里不存在的消息，或指向的消息 `@kind` 不是 `rpc_resp` |
 | NXT006 | handler 的 MsgId 未登记在契约里 |
 | NXT007 | handler 没继承 `MessageHandlerBase<...>` |
 | **NXT008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
