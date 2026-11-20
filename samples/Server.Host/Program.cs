@@ -296,6 +296,95 @@ internal static class Program
             await drainServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        // ── 慢消费者：入站队列写满必须断它自己，且把连接名额与 uid 绑定的账目还回去 ──
+        {
+            var slowTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            var slowErrors = new List<string>();
+            var slowServer = new ServerHost(slowTransport, new ServerOptions
+            {
+                MaxConnections = 1,
+                InboundQueueCapacity = 1,
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
+            });
+            slowServer.Error += ex => { lock (slowErrors) slowErrors.Add(ex.Message); };
+            slowServer.Serializers.RegisterAll();
+            slowServer.Router.RegisterGenerated();
+            slowServer.Middlewares.Add(new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300)));
+            await slowServer.StartAsync().ConfigureAwait(false);
+
+            long floodUid;
+            FrameClient? flooder = null;
+            try
+            {
+                flooder = new FrameClient(slowTransport.BoundPort);
+                await flooder.SendAsync(MakeProto(MsgIds.LoginReq, 21, new LoginReq { Account = "flood" }))
+                    .ConfigureAwait(false);
+                await flooder.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 21, "flood login")
+                    .ConfigureAwait(false);
+                floodUid = DemoUids.Of("flood");
+                lock (slowErrors)
+                    Check("[15] 登录后 uid 已绑定", slowServer.Players.Count == 1,
+                        $"(Players={slowServer.Players.Count})");
+
+                // 不读响应，一口气灌 60 帧：容量 1 + 300ms 的 handler 必然溢出
+                for (int i = 0; i < 60; i++)
+                    await flooder.SendAsync(MakeProto(MsgIds.AddCoinsReq, 100 + i, new AddCoinsReq { Delta = 1 }))
+                        .ConfigureAwait(false);
+
+            // 溢出后在 5s 内应报出慢消费者；不等它判定就无法区分「还没处理」与「永远不会处理」
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                lock (slowErrors) if (slowErrors.Any(e => e.Contains("慢消费者"))) break;
+                await Task.Delay(50).ConfigureAwait(false);
+            }
+            bool overflowed;
+            lock (slowErrors) overflowed = slowErrors.Any(e => e.Contains("慢消费者"));
+            Check("[15] 入站队列写满判定为慢消费者并报错", overflowed,
+                $"({string.Join(" | ", slowErrors)})");
+
+            // 报错但不断链 = 客户端留在一个永远没人读的半死连接上。服务端必须主动关掉它。
+            bool closedByServer = false;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await flooder.ReadAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (EndOfStreamException) { closedByServer = true; }
+            catch (IOException) { closedByServer = true; }
+            catch (OperationCanceledException) { }  // 还在被读：没关
+            Check("[15] 慢消费者连接被服务端关闭", closedByServer, "(客户端仍可读 = 半死连接)");
+            flooder.Dispose();
+            flooder = null;
+
+            // 断链账目必须还回去：连接名额不还，服务器从此拒掉所有新连接；
+            // uid 不解绑，注册表里留着一个永远不会断的会话
+            var reclaimDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < reclaimDeadline && (slowServer.Players.Count > 0))
+                await Task.Delay(50).ConfigureAwait(false);
+            Check("[15] 慢消费者断开后解绑 uid", slowServer.Players.Count == 0,
+                $"(Players={slowServer.Players.Count}，uid={floodUid})");
+
+            using (var next = new FrameClient(slowTransport.BoundPort))
+            {
+                bool rejoined = true;
+                try
+                {
+                    await next.SendAsync(MakeProto(MsgIds.LoginReq, 22, new LoginReq { Account = "next" }))
+                        .ConfigureAwait(false);
+                    await next.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 22, "next login")
+                        .ConfigureAwait(false);
+                }
+                catch (Exception) { rejoined = false; }
+                Check("[15] 慢消费者断开后连接名额已归还", rejoined,
+                    "(MaxConnections=1，名额没还就会一直拒连)");
+            }
+            await slowServer.DisposeAsync().ConfigureAwait(false);
+            }
+            finally { flooder?.Dispose(); }
+        }
+
         // ── 邮箱背压：容量 2 + 慢 handler，8 个并发 Tell 必须全部送达，不丢也不炸 ──
         {
             var bpRepo = new InMemoryStateRepository<PlayerState>();
