@@ -172,10 +172,11 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 
 ## 上生产前要补的清单
 
-- TLS / WS 握手认证、握手期消息白名单、心跳超时踢线
+- TLS；账号体系对接（当前 `SignedToken` 只验证签名，由外部认证服务签发令牌）、心跳超时踢线
 - `ArrayPool<byte>` 消 `Payload.ToArray()` 分配（队列已是有界 + 背压，见 `ServerOptions`）
 - `Compressed` 位落地、大包分片、`msg_ids.json` 的按用途配额校验
-- Mongo：`state` 加 `Version` + `$eq` 乐观锁、按 `ActorId.Kind` 分集合、写关注级别、索引与归档
+- Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），但本机没有 mongod——**只做了编译验证**；
+  还需要按 `ActorId.Kind` 分集合、写关注级别、索引与归档
 - Actor 迁移 / 跨服路由（当前单进程 ActorSystem）、停服灰度与状态回放
 - 服务间内部 RPC 重试 / 熔断 / 超时分级；OpenTelemetry 打点
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
