@@ -172,7 +172,8 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 
 ## 上生产前要补的清单
 
-- TLS；账号体系对接（当前 `SignedToken` 只验证签名，由外部认证服务签发令牌）、心跳超时踢线
+- TLS；账号体系对接（当前 `SignedToken` 只验证签名与有效期，由外部认证服务签发令牌）；
+  令牌没有 nonce/吊销表，登出即失效需要 jti + 吊销名单
 - `ArrayPool<byte>` 消 `Payload.ToArray()` 分配（队列已是有界 + 背压，见 `ServerOptions`）
 - `Compressed` 位落地、大包分片、`msg_ids.json` 的按用途配额校验
 - Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），但本机没有 mongod——**只做了编译验证**；
@@ -186,7 +187,7 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 一条命令跑完全部：`./scripts/verify.sh`（契约校验 → `dotnet build NexTs.sln` → 端到端自测）。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
-已实测覆盖（`samples/Server.Host` 自测 [0]–[24]）：契约元数据与 proto 对齐、粘包/半包拆帧、
+已实测覆盖（`samples/Server.Host` 自测 [0]–[25]）：契约元数据与 proto 对齐、粘包/半包拆帧、
 推送、并发 Actor 串行、断线重连、空闲回收重建、热更、RPC 超时、仓储快照、
 激活失败不僵尸、RPC 响应对不上 MsgId 时拒绝、停服排空在途写入、
 邮箱/入站队列的有界与背压、连接数上限、内部错误不回灌、令牌身份、落库版本冲突、单连接限速、重发去重、

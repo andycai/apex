@@ -103,7 +103,8 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
             }
             catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
             {
-                throw new StateConflictException(id, expectedVersion, -1);
+                throw new StateConflictException(id, expectedVersion,
+                    await ReadVersionAsync(id, timeout.Token).ConfigureAwait(false));
             }
         }
 
@@ -117,9 +118,28 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
             timeout.Token).ConfigureAwait(false);
 
         if (result.MatchedCount == 0)
-            throw new StateConflictException(id, expectedVersion, -1);
+            throw new StateConflictException(id, expectedVersion,
+                await ReadVersionAsync(id, timeout.Token).ConfigureAwait(false));
 
         return next;
+    }
+
+    /// <summary>
+    /// 冲突时回读真实版本，失败就报 -1。
+    /// 冲突异常的唯一用途就是让上层决定「重读后重试」，只报 -1 等于把这条路堵死。
+    /// 回读的代价只在冲突时付一次，正常路径没有额外往返。
+    /// </summary>
+    private async Task<long> ReadVersionAsync(string id, CancellationToken ct)
+    {
+        try
+        {
+            var current = await _collection
+                .Find(Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, id))
+                .Project(d => d.Version)
+                .FirstOrDefaultAsync(ct).ConfigureAwait(false);
+            return current;
+        }
+        catch (Exception) { return -1; }
     }
 
     public Task DeleteAsync(string id, CancellationToken ct)

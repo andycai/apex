@@ -577,6 +577,31 @@ internal static class Program
             CheckEq("[20] 关掉去重后重发会执行两次", await ReplayCoins(TimeSpan.Zero, true).ConfigureAwait(false), 2L);
         }
 
+        // ── [25] 令牌的三个边界：宽限期、有效期上限、密钥强度 ──
+        {
+            var now = DateTimeOffset.UtcNow;
+
+            // 宽限期只该覆盖时钟漂移，不该是「过期后还能用一分钟」
+            CheckEq("[25] 过期 30 秒的令牌被拒",
+                Tokens.Verify(Tokens.Issue(101, now.AddSeconds(-30))), 0L);
+            CheckEq("[25] 刚过期 3 秒仍在宽限内",
+                Tokens.Verify(Tokens.Issue(102, now.AddSeconds(-3))), 102L);
+
+            // 有效期上限：签不出「永不过期」的令牌
+            Exception? tooLong = null;
+            try { Tokens.Issue(103, now.AddYears(100)); }
+            catch (Exception ex) { tooLong = ex; }
+            Check("[25] 有效期超过上限时拒绝签发", tooLong is ArgumentOutOfRangeException,
+                $"({tooLong?.GetType().Name ?? "没拒绝"})");
+
+            // 弱密钥：16 字节能算出 HMAC，但强度不够，构造时就该拒绝
+            Exception? weakKey = null;
+            try { _ = new SignedToken(new byte[16]); }
+            catch (Exception ex) { weakKey = ex; }
+            Check("[25] 16 字节密钥被拒绝", weakKey is ArgumentException,
+                $"({weakKey?.GetType().Name ?? "接受了"})");
+        }
+
         // ── [22] 慢消费者被踢不能凭空多出连接名额（上限是唯一的内存闸门） ──
         {
             var cap2Transport = new TcpServerTransport(IPAddress.Loopback, 0);
