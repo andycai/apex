@@ -249,7 +249,8 @@ internal static class Program
             drainServer.Serializers.RegisterAll();
             drainServer.Router.RegisterGenerated();
             // 只拖慢 AddCoins：制造「帧已经到了、handler 还在跑」的窗口
-            drainServer.Middlewares.Add(new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300)));
+            var slow = new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300));
+            drainServer.Middlewares.Add(slow);
             await drainServer.StartAsync().ConfigureAwait(false);
 
             using (var drainClient = new FrameClient(drainTransport.BoundPort))
@@ -262,7 +263,10 @@ internal static class Program
 
                 await drainClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 902, new AddCoinsReq { Delta = 5 }))
                     .ConfigureAwait(false);
-                await Task.Delay(120).ConfigureAwait(false); // handler 已进中间件，还没拿到 Actor 结果
+                // 等中间件自己报告「AddCoins 已进入 handler」，不赌墙钟：
+                // 上一版用 Task.Delay(120) 赶窗口，帧还没被读线程取走就停服，
+                // 3 次里红 2 次。
+                await slow.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
                 await drainServer.StopAsync().ConfigureAwait(false);
 
                 var persisted = await drainRepo.LoadAsync($"player:{duid}", CancellationToken.None)
@@ -300,10 +304,18 @@ internal static class Program
             _delay = delay;
         }
 
+        /// <summary>目标 MsgId 的帧进入中间件时完成，用来消除停服测试里的时序赌注。</summary>
+        public TaskCompletionSource Entered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public async ValueTask InvokeAsync(
             Session session, MessageContext ctx, MessageDelegate next, CancellationToken ct)
         {
-            if (ctx.MsgId == _msgId) await Task.Delay(_delay, ct).ConfigureAwait(false);
+            if (ctx.MsgId == _msgId)
+            {
+                Entered.TrySetResult();
+                await Task.Delay(_delay, ct).ConfigureAwait(false);
+            }
             await next(session, ctx, ct).ConfigureAwait(false);
         }
     }
