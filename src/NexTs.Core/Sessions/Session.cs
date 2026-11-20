@@ -103,12 +103,14 @@ public sealed class Session
     }
 
     /// <summary>向对端发起 RPC 并等待响应（服务端主动调用客户端 / 内部服务间调用同理）。</summary>
+    /// <param name="expectedResponseMsgId">期待的响应 MsgId（由契约 @resp 推导）；传 0 则不校验。</param>
     public async ValueTask<TResp> CallAsync<TResp>(
-        int msgId, object request, TimeSpan? timeout = null, CancellationToken ct = default)
+        int msgId, object request, TimeSpan? timeout = null, CancellationToken ct = default,
+        int expectedResponseMsgId = 0)
     {
         var payload = _serializer.Serialize(msgId, request);
         int requestId = _rpc.NextRequestId();
-        var task = _rpc.Register(requestId, timeout ?? _defaultRpcTimeout, ct);
+        var task = _rpc.Register(requestId, timeout ?? _defaultRpcTimeout, ct, expectedResponseMsgId);
         try
         {
             await SendFrameAsync(

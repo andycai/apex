@@ -10,6 +10,12 @@ public sealed class RpcRemoteException : Exception
     public RpcRemoteException(string message) : base(message) { }
 }
 
+/// <summary>对端回了一个 RequestId 对得上、但消息类型不对的响应。不清掉挂起项：合法响应仍可完成它。</summary>
+public sealed class RpcProtocolException : Exception
+{
+    public RpcProtocolException(string message) : base(message) { }
+}
+
 /// <summary>
 /// RequestId -> TaskCompletionSource 的等待表。用 Timer 做超时，避免为每个请求挂一个 Task.Delay。
 /// TryComplete / TryFail 谁先摘掉 pending 谁生效，天然处理「响应与超时同时到达」。
@@ -22,6 +28,8 @@ public sealed class RpcManager : IDisposable
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Timer? Timer;
         public CancellationTokenRegistration CallerReg;
+        /// <summary>期望的响应 MsgId（由契约 @resp 推导）；0 表示调用方未声明，不校验。</summary>
+        public int ExpectedMsgId;
 
         public void Cleanup()
         {
@@ -41,9 +49,10 @@ public sealed class RpcManager : IDisposable
         return id;
     }
 
-    public Task<object> Register(int requestId, TimeSpan timeout, CancellationToken callerToken)
+    public Task<object> Register(
+        int requestId, TimeSpan timeout, CancellationToken callerToken, int expectedMsgId = 0)
     {
-        var pending = new Pending();
+        var pending = new Pending { ExpectedMsgId = expectedMsgId };
         if (!_pending.TryAdd(requestId, pending))
             throw new InvalidOperationException($"重复的 RequestId: {requestId}");
 
@@ -70,9 +79,18 @@ public sealed class RpcManager : IDisposable
         return pending.Tcs.Task;
     }
 
-    public bool TryComplete(int requestId, object response)
+    /// <summary>
+    /// 完成一个挂起调用。msgId 必须等于注册时声明的期望响应号：
+    /// 只按 RequestId 认领的话，任何一条 RpcResponse（哪怕是别的原因发来的）都能提前完成别人的调用，
+    /// 调用方拿到的是类型不对的结果，而真正的响应到后因 pending 已摘除被静默丢弃。
+    /// </summary>
+    public bool TryComplete(int requestId, int msgId, object response)
     {
-        if (!_pending.TryRemove(requestId, out var pending)) return false;
+        if (!_pending.TryGetValue(requestId, out var pending)) return false;
+        if (pending.ExpectedMsgId != 0 && msgId != pending.ExpectedMsgId)
+            throw new RpcProtocolException(
+                $"RPC 请求 {requestId} 期望响应 MsgId 0x{pending.ExpectedMsgId:X}，实际收到 0x{msgId:X}");
+        if (!_pending.TryRemove(requestId, out pending)) return false;
         pending.Cleanup();
         return pending.Tcs.TrySetResult(response);
     }

@@ -188,7 +188,7 @@ internal static class CodeEmitter
                 b.Append("        this Session session, ").Append(type).AppendLine(" request,");
                 b.AppendLine("        TimeSpan? timeout = null, CancellationToken ct = default)");
                 b.Append("        => session.CallAsync<").Append(respType).Append(">(MsgIds.")
-                 .Append(m.Name).AppendLine(", request, timeout, ct);\n");
+                 .Append(m.Name).AppendLine(", request, timeout, ct, MsgMeta.ResponseOf(MsgIds." + m.Name + "));\n");
             }
             else if (m.Kind == "notify" || m.Kind == "push")
             {

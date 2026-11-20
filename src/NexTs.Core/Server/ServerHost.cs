@@ -131,7 +131,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 if ((flags & FrameFlags.Error) != 0)
                     Rpc.TryFail(inbound.RequestId, new RpcRemoteException(Encoding.UTF8.GetString(inbound.Payload)));
                 else
-                    Rpc.TryComplete(inbound.RequestId, Serializers.Deserialize(inbound.MsgId, inbound.Payload));
+                    Rpc.TryComplete(inbound.RequestId, inbound.MsgId, Serializers.Deserialize(inbound.MsgId, inbound.Payload));
                 return;
             }
 

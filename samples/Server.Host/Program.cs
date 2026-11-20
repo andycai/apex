@@ -213,6 +213,28 @@ internal static class Program
             await actor.StopAsync().ConfigureAwait(false);
         }
 
+        // ── 响应 MsgId 校验：类型不对的响应不能提前完成别人的调用 ──
+        using (var rpc = new RpcManager())
+        {
+            int reqId = rpc.NextRequestId();
+            var waiting = rpc.Register(reqId, TimeSpan.FromMilliseconds(150), CancellationToken.None,
+                expectedMsgId: MsgIds.AddCoinsResp);
+            bool rejected = false;
+            try { rpc.TryComplete(reqId, MsgIds.LoginResp, new object()); }
+            catch (RpcProtocolException) { rejected = true; }
+            bool stillWaits = false;
+            try { await waiting.ConfigureAwait(false); }
+            catch (TimeoutException) { stillWaits = true; }
+            Check("[11] 错 MsgId 的响应不能完成挂起调用", rejected && stillWaits,
+                $"(拒绝={rejected}，仍等到超时={stillWaits})");
+
+            int okId = rpc.NextRequestId();
+            var ok = rpc.Register(okId, TimeSpan.FromSeconds(2), CancellationToken.None,
+                expectedMsgId: MsgIds.AddCoinsResp);
+            rpc.TryComplete(okId, MsgIds.AddCoinsResp, "done");
+            CheckEq("[11] 正确 MsgId 的响应正常完成", (string?)await ok.ConfigureAwait(false), "done");
+        }
+
         if (mongo is null)
         {
             var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
