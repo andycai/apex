@@ -20,14 +20,30 @@ namespace NexTs.Demo;
 
 internal static class Program
 {
+    private static int _failures;
+
+    /// <summary>
+    /// 自测的判据在这里：每条检查独立打印 PASS/FAIL，末位有失败就返回非 0。
+    /// 没有它时脚本永远 exit 0，改坏任何一项都不会变红，"我跑过了"等于没跑。
+    /// </summary>
+    private static void Check(string label, bool ok, string detail = "")
+    {
+        Console.WriteLine(ok ? $"  PASS {label}" : $"  FAIL {label} {detail}");
+        if (!ok) _failures++;
+    }
+
+    private static void CheckEq<T>(string label, T actual, T expected)
+        => Check(label, EqualityComparer<T>.Default.Equals(actual, expected),
+            $"(预期 {expected}，实际 {actual})");
+
     private static async Task<int> Main(string[] args)
     {
         Console.WriteLine("== NexTs v3 自测 ==");
 
         // [0] 契约自检：全部由 proto 注释 @kind / @resp 编译期推导，不是手写常量
-        Console.WriteLine($"[0] ResponseOf(LoginReq)=0x{MsgMeta.ResponseOf(MsgIds.LoginReq):X}" +
-                          $"  KindOf(ChatPush)={MsgMeta.KindOf(MsgIds.ChatPush)}" +
-                          $"  KindOf(BroadcastNotify)={MsgMeta.KindOf(MsgIds.BroadcastNotify)}");
+        CheckEq("[0] ResponseOf(LoginReq)", MsgMeta.ResponseOf(MsgIds.LoginReq), MsgIds.LoginResp);
+        CheckEq("[0] KindOf(ChatPush)", MsgMeta.KindOf(MsgIds.ChatPush), MessageKind.Push);
+        CheckEq("[0] KindOf(BroadcastNotify)", MsgMeta.KindOf(MsgIds.BroadcastNotify), MessageKind.Notify);
 
         string? mongo = null;
         for (int i = 0; i + 1 < args.Length; i++)
@@ -78,10 +94,11 @@ internal static class Program
                 f => f.MsgId == MsgIds.LoginResp && f.RequestId == 1, "LoginResp").ConfigureAwait(false);
             var lr = LoginResp.Parser.ParseFrom(loginResp.Payload.ToArray());
             uid = lr.Uid;
-            Console.WriteLine($"[1] 粘包 LoginResp code={lr.Code} uid={uid}");
+            CheckEq("[1] 粘包 LoginResp.Code", lr.Code, 0);
+            Check("[1] 粘包 LoginResp.Uid 非 0", uid != 0, $"(实际 {uid})");
 
             await c1.WaitForAsync(f => f.IsHeartbeat, "Heartbeat pong").ConfigureAwait(false);
-            Console.WriteLine("[1] 心跳 pong 收到");
+            Check("[1] 心跳 pong 收到", true);
 
             // ── 半包：第二条请求拆成两段发 ──
             var login2 = MakeProto(MsgIds.LoginReq, 2,
@@ -91,14 +108,15 @@ internal static class Program
             await c1.SendAsync(login2.AsMemory(5).ToArray()).ConfigureAwait(false);
             await c1.WaitForAsync(
                 f => f.MsgId == MsgIds.LoginResp && f.RequestId == 2, "半包 LoginResp").ConfigureAwait(false);
-            Console.WriteLine("[2] 半包拆帧正常");
+            Check("[2] 半包拆帧正常", true);
 
             // ── 推送：@kind notify 不回包，服务端按 uid 推 @kind push 消息 ──
             await c1.SendAsync(MakeProto(MsgIds.BroadcastNotify, 0,
                 new BroadcastNotify { Text = "hello" })).ConfigureAwait(false);
             var push = await c1.WaitForAsync(f => f.MsgId == MsgIds.ChatPush, "ChatPush").ConfigureAwait(false);
             var chat = ChatPush.Parser.ParseFrom(push.Payload.ToArray());
-            Console.WriteLine($"[3] 推送 text={chat.Text} fromUid={chat.FromUid}");
+            CheckEq("[3] 推送 text", chat.Text, "hello");
+            CheckEq("[3] 推送 fromUid", chat.FromUid, uid);
         } // c1 断开 -> OnDisconnected 按引用解绑
 
         // ── 3 条连接并发写同一 uid，共 10 次 +1 ──
@@ -130,7 +148,7 @@ internal static class Program
                 collectTasks.Add(CollectMaxCoinsAsync(burstClients[k], counts[k]));
             }
             long maxCoins = (await Task.WhenAll(collectTasks).ConfigureAwait(false)).Max();
-            Console.WriteLine($"[4] 3 连接并发 10 次 +1 => coins={maxCoins} (预期 10，证明 Actor 串行)");
+            CheckEq("[4] 3 连接并发 10 次 +1 => coins", maxCoins, 10L);
         }
         finally
         {
@@ -147,12 +165,12 @@ internal static class Program
             await c2.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 3, "重连 LoginResp")
                 .ConfigureAwait(false);
             var after = await QueryCoinsAsync(c2, uid, 201).ConfigureAwait(false);
-            Console.WriteLine($"[5] 重连后 coins={after} (预期 10)");
+            CheckEq("[5] 重连后 coins", after, 10L);
 
             // ── 强制回收全部 Actor：flush -> 移除 -> 再查时从仓储重新加载 ──
             await server.Actors!.StopAllAsync().ConfigureAwait(false);
             var reloaded = await QueryCoinsAsync(c2, uid, 202).ConfigureAwait(false);
-            Console.WriteLine($"[6] Actor 回收重建后 coins={reloaded} (预期 10，证明状态已落库)");
+            CheckEq("[6] Actor 回收重建后 coins", reloaded, 10L);
 
             // ── 热更模块（Json 序列化，与 proto 消息共存于同一张路由表）──
             var hot = FrameCodec.ToArray(new Frame(
@@ -160,7 +178,8 @@ internal static class Program
                 JsonSerializer.SerializeToUtf8Bytes(new HotPing { Value = 5 })));
             await c2.SendAsync(hot).ConfigureAwait(false);
             var hotPong = await c2.WaitForAsync(f => f.MsgId == MsgIds.HotPong, "HotPong").ConfigureAwait(false);
-            Console.WriteLine($"[7] 热更模块响应 reqId={hotPong.RequestId}");
+            CheckEq("[7] 热更模块响应 reqId", hotPong.RequestId, 9);
+            CheckEq("[7] 热更模块响应 MsgId", hotPong.MsgId, MsgIds.HotPong);
             server.HotReload.Unload("demo.battle.v1");
         }
 
@@ -172,13 +191,14 @@ internal static class Program
             bool timedOut = false;
             try { await waiting.ConfigureAwait(false); }
             catch (TimeoutException) { timedOut = true; }
-            Console.WriteLine($"[8] RPC 超时生效 = {timedOut}");
+            Check("[8] RPC 超时生效", timedOut, "(等待超时却拿到了正常结果)");
         }
 
         if (mongo is null)
         {
             var saved = await repository.LoadAsync($"player:{uid}", CancellationToken.None).ConfigureAwait(false);
-            Console.WriteLine($"[9] 仓储快照 coins={saved?.Coins} loginCount={saved?.LoginCount}");
+            CheckEq("[9] 仓储快照 coins", saved?.Coins, 10L);
+            Check("[9] 仓储快照 loginCount > 0", saved?.LoginCount > 0, $"(实际 {saved?.LoginCount})");
         }
         else
         {
@@ -186,8 +206,8 @@ internal static class Program
         }
 
         await server.DisposeAsync().ConfigureAwait(false);
-        Console.WriteLine("== 自测结束 ==");
-        return 0;
+        Console.WriteLine(_failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{_failures} 项 ==");
+        return _failures == 0 ? 0 : 1;
     }
 
     private static async Task<long> CollectMaxCoinsAsync(FrameClient client, int count)
