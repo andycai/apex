@@ -70,13 +70,16 @@ message ChatPush  { string text = 1; }
 | 诊断 | 含义 |
 |---|---|
 | NXT000 | csproj 没配 `<AdditionalFiles>`，契约文件没喂给生成器 |
-| NXT001/002/003 | proto 缺 `@kind` / 缺编号 / json 里的名字在 proto 不存在 |
+| NXT001 | proto 消息缺 `@kind` 注释（或取值不在 `rpc_req/rpc_resp/notify/push/internal` 内） |
+| NXT002 | proto 消息缺 MsgId（`msg_ids.json` 里没登记） |
+| NXT003 | `msg_ids.json` 里的名字在 proto 中不存在 |
 | NXT004 | MsgId 重复 |
-| NXT005 | `rpc_req` 缺 `@resp` 或响应不是 `rpc_resp` |
-| NXT006/010 | handler 的 MsgId 未登记 / 同一 MsgId 被两个 handler 标注 |
+| NXT005 | `rpc_req` 缺 `@resp`，或 `@resp` 指向 proto 里不存在的消息（不校验目标的 `@kind`） |
+| NXT006 | handler 的 MsgId 未登记在契约里 |
 | NXT007 | handler 没继承 `MessageHandlerBase<...>` |
 | **NXT008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
 | **NXT009** | **手写 `ResponseMsgId` 与 `@resp` 不一致** ← 逼你删掉手写值 |
+| NXT010 | 同一 MsgId 被两个 handler 标注 |
 | NXT011 | handler 未 `sealed`（warning） |
 | NXT012 | 热更模块缺无参构造 |
 
