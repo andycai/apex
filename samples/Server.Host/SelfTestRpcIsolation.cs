@@ -55,6 +55,90 @@ internal static partial class Program
         if (disconnected.IsCompleted) { try { await disconnected; } catch (Exception) { } }
     }
 
+    private static async Task RpcNestedCallAsync()
+    {
+        var transport = new RpcProbeTransport();
+        await using var host = new ServerHost(transport, new ServerOptions { RequireAuthentication = false });
+        host.Serializers.Register<string>(71, System.Text.Encoding.UTF8.GetBytes,
+            p => System.Text.Encoding.UTF8.GetString(p.Span));
+        host.Serializers.Register<string>(72, System.Text.Encoding.UTF8.GetBytes,
+            p => System.Text.Encoding.UTF8.GetString(p.Span));
+        var order = new List<string>();
+        host.Router.Register(71, new RpcProbeHandler(async (session, message) =>
+        {
+            order.Add((string)message);
+            if ((string)message == "first")
+            {
+                string reply = await session.CallAsync<string>(71, "callback", TimeSpan.FromMilliseconds(300),
+                    expectedResponseMsgId: 72);
+                order.Add(reply);
+            }
+            return message;
+        }), 72);
+        await host.StartAsync();
+        var connection = transport.Connect(1);
+        connection.Input(new Frame(FrameFlags.RpcRequest, 71, 100, "first"u8.ToArray()));
+        var callback = await connection.ReadAsync();
+        connection.Input(new Frame(FrameFlags.RpcRequest, 71, 101, "second"u8.ToArray()));
+        connection.Input(new Frame(FrameFlags.RpcResponse, 72, callback.RequestId, "answered"u8.ToArray()));
+        var first = await connection.ReadAsync();
+        var second = await connection.ReadAsync();
+        Check("[R11] handler 等同会话 RPC 在超时前完成", first.RequestId == 100 && !first.IsError);
+        Check("[R11] 响应快通路保持业务处理有序", string.Join(",", order) == "first,answered,second"
+            && second.RequestId == 101 && !second.IsError, string.Join(",", order));
+    }
+
+    private static async Task RpcResponseBoundariesAsync()
+    {
+        var transport = new RpcProbeTransport();
+        await using var host = new ServerHost(transport, new ServerOptions
+        {
+            AnonymousMsgIds = new[] { 71 }, MessagesPerSecondPerConnection = 0.001, MessageBurst = 6,
+        });
+        host.Serializers.Register<string>(71, System.Text.Encoding.UTF8.GetBytes,
+            p => System.Text.Encoding.UTF8.GetString(p.Span));
+        host.Serializers.Register<string>(72, System.Text.Encoding.UTF8.GetBytes,
+            p => p.Span.SequenceEqual("bad"u8) ? throw new InvalidDataException("bad response")
+                : System.Text.Encoding.UTF8.GetString(p.Span));
+        var captured = new TaskCompletionSource<Session>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Router.Register(71, new RpcProbeHandler((session, _) =>
+        {
+            captured.TrySetResult(session);
+            return ValueTask.FromResult<object?>(null);
+        }));
+        int errors = 0;
+        host.Error += _ => Interlocked.Increment(ref errors);
+        await host.StartAsync();
+        var connection = transport.Connect(1);
+        connection.Input(new Frame(FrameFlags.Notify, 71, 0, "capture"u8.ToArray()));
+        var session = await captured.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var waiting = session.CallAsync<string>(71, "question", TimeSpan.FromSeconds(2), expectedResponseMsgId: 72).AsTask();
+        var request = await connection.ReadAsync();
+        connection.Input(new Frame(FrameFlags.RpcResponse, 72, request.RequestId, "unauthenticated"u8.ToArray()));
+        Check("[R11] 响应快通路仍受认证闸门", !waiting.IsCompleted);
+        host.CompleteLogin(session, 1);
+        connection.Input(new Frame(FrameFlags.RpcResponse | FrameFlags.RpcRequest, 72, request.RequestId, "wrong flags"u8.ToArray()));
+        connection.Input(new Frame(FrameFlags.RpcResponse, 72, request.RequestId, "bad"u8.ToArray()));
+        Check("[R11] 非法标记与反序列化错误隔离且保留等待", errors == 2 && !waiting.IsCompleted);
+        connection.Input(new Frame(FrameFlags.RpcResponse, 72, request.RequestId, "valid"u8.ToArray()));
+        CheckEq("[R11] 错误响应之后合法响应仍可完成", await waiting, "valid");
+
+        using var cancel = new CancellationTokenSource();
+        var canceled = session.CallAsync<string>(71, "question", ct: cancel.Token).AsTask();
+        var canceledRequest = await connection.ReadAsync();
+        cancel.Cancel();
+        connection.Input(new Frame(FrameFlags.RpcResponse, 72, canceledRequest.RequestId, "late"u8.ToArray()));
+        Exception? cancellation = null;
+        try { await canceled; } catch (Exception ex) { cancellation = ex; }
+        Check("[R11] 取消后迟到响应不能复活等待", cancellation is OperationCanceledException);
+        var limited = session.CallAsync<string>(71, "question", TimeSpan.FromMilliseconds(60)).AsTask();
+        var limitedRequest = await connection.ReadAsync();
+        connection.Input(new Frame(FrameFlags.RpcResponse, 72, limitedRequest.RequestId, "over budget"u8.ToArray()));
+        Exception? limitError = null;
+        try { await limited; } catch (Exception ex) { limitError = ex; }
+        Check("[R11] 响应快通路占用相同限流额度", limitError is TimeoutException && session.ThrottledCount == 1);
+    }
+
     private sealed class RpcProbeHandler(Func<Session, object, ValueTask<object?>> action) : IMessageHandler
     {
         public ValueTask<object?> HandleAsync(Session session, object message, CancellationToken ct)

@@ -259,6 +259,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         if (_sessions.TryGetValue(connection.Id, out var session)) session.OnData(data);
     }
 
+    // 传输的单读循环只处理应答；不执行中间件或业务 handler，业务仍由 Session 队列串行。
+    internal void ProcessRpcResponse(Session session, InboundFrame inbound)
+    {
+        try
+        {
+            if (!session.TryConsumeMessage()) return;
+            if (_options.RequireAuthentication && !session.IsAuthenticated && !_anonymousMsgIds.Contains(inbound.MsgId))
+                return;
+            if (inbound.Flags != FrameFlags.RpcResponse && inbound.Flags != (FrameFlags.RpcResponse | FrameFlags.Error))
+                throw new RpcProtocolException("RPC 响应标记非法");
+            session.CompleteRpc(inbound);
+        }
+        catch (Exception ex) { Error?.Invoke(ex); }
+    }
+
     /// <summary>异常类型 -> 契约错误码。只有这几种是「客户端可以据此行动」的。</summary>
     private static int CodeOf(Exception ex) => ex switch
     {
@@ -321,12 +336,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.Unauthorized,
                         "未认证：请先完成登录").ConfigureAwait(false);
-                return;
-            }
-
-            if ((flags & FrameFlags.RpcResponse) != 0)
-            {
-                session.CompleteRpc(inbound);
                 return;
             }
 
