@@ -8,7 +8,7 @@
 
 它多管两件生成器管不到的事：
   1. 编号必须落在 msg_ids.json 声明的号段内，且号段之间不重叠。
-  2. 登录契约的字段形状与游戏端（`next` 仓库）逐字段比对。两仓并列检出时它是硬校验，
+  2. 登录契约的字段形状、号值、角色与应答号与游戏端（`next` 仓库）逐项比对。两仓并列检出时它是硬校验，
      单独检出 `nexts` 时明确 skip 并打印原因——跳过必须是可见的。
 """
 from __future__ import annotations
@@ -28,6 +28,9 @@ VALID_KINDS = {"rpc_req", "rpc_resp", "notify", "push", "internal"}
 # 契约所有权在游戏端：这些消息的形状以那份 proto 为准，这里只是对端副本。
 # 键是双方共用的消息名，值不重要（只为可读）。
 GAME_OWNED_MESSAGES = ("LoginReq", "LoginRes")
+# 号表侧的归属：号值、角色、应答号同样以游戏端为准。LoginPush 只出现在号表里，
+# 不在上面那张 message 名单里，得单独列。
+GAME_OWNED_IDS = GAME_OWNED_MESSAGES + ("LoginPush",)
 GAME_OWNED_ENUMS = ("ErrorCode",)
 
 # 两仓并列检出的默认位置；不在这个布局下用环境变量指过去。
@@ -183,6 +186,60 @@ def compare_shape(errors: list[str], notes: list[str]) -> None:
                      f" + {'/'.join(GAME_OWNED_ENUMS)}）")
 
 
+def compare_ids(errors: list[str], notes: list[str], ids: dict[str, int],
+                proto: dict[str, dict[str, str | None]]) -> None:
+    """与游戏端 msg_id.json 比对号值、角色与应答号。缺那仓时明确 skip。
+
+    只比形状是不够的：两侧的 `LoginReq` 字段一致、号值却差一位，症状是「请求没人应」，
+    既不报错也不会让任何东西变红。角色与应答号同理——`rpc_req` 被改成 `push` 之后，
+    服务端会等一个永远不来的应答。
+    """
+    game_table = GAME_PROTO_ROOT / "msg_id.json"
+    if not game_table.exists():
+        notes.append(f"[skip] 跨仓号表比对：{game_table} 不存在"
+                     "（单独检出 nexts 时的正常情况；设 NEXT_PROTO_ROOT 可启用）")
+        return
+
+    try:
+        game = json.loads(game_table.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"游戏端 msg_id.json 不是合法 JSON：{exc}")
+        return
+
+    game_ids = {name: parse_id(str(raw)) for name, raw in game.get("ids", {}).items()}
+    game_kinds = game.get("kinds", {})
+    compared = 0
+    for name in GAME_OWNED_IDS:
+        if name not in game_ids:
+            errors.append(f"{name}: 游戏端 msg_id.json 里没有这个协议号，契约所有权已分叉")
+            continue
+        if name not in ids:
+            errors.append(f"{name}: 本地 msg_ids.json 缺这个协议号")
+            continue
+        if ids[name] != game_ids[name]:
+            errors.append(f"{name}: 协议号与游戏端不一致（本地 {ids[name]}，游戏端 {game_ids[name]}）")
+            continue
+
+        declared = game_kinds.get(name)
+        if not declared:
+            errors.append(f"{name}: 游戏端 msg_id.json 的 kinds 里没有声明")
+            continue
+
+        mine = proto.get(name, {})
+        if mine.get("kind") != declared.get("kind"):
+            errors.append(f"{name}: 角色与游戏端不一致（本地 {mine.get('kind')}，"
+                          f"游戏端 {declared.get('kind')}）")
+            continue
+        if (mine.get("resp") or None) != (declared.get("resp") or None):
+            errors.append(f"{name}: 应答号与游戏端不一致（本地 {mine.get('resp')}，"
+                          f"游戏端 {declared.get('resp')}）")
+            continue
+        compared += 1
+
+    if compared:
+        notes.append(f"跨仓号表比对通过：{compared} 项（{', '.join(GAME_OWNED_IDS)}）")
+
+
 def check_ranges(errors: list[str], ids: dict[str, int], spec: dict,
                  proto: dict[str, dict[str, str | None]]) -> None:
     ranges = spec.get("ranges")
@@ -287,6 +344,7 @@ def main() -> int:
 
     check_ranges(errors, ids, spec, proto)
     compare_shape(errors, notes)
+    compare_ids(errors, notes, ids, proto)
 
     # 模拟生成结果：@resp 配对表
     pairs = {n: m["resp"] for n, m in proto.items() if m["kind"] == "rpc_req" and m["resp"]}

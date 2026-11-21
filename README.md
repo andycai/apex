@@ -89,7 +89,7 @@ message ChatPush { string text = 1; }
 
 ### 登录契约的所有权在游戏端
 
-`LoginReq` / `LoginRes` / `ErrorCode` 是游戏（`next` 仓库）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 会逐字段比对形状与枚举值；单独检出 `nexts` 时它明确打印 skip 并给原因。这是「配错不会让任何东西变红，只会让请求超时」的对策。
+`LoginReq` / `LoginRes` / `ErrorCode` 是游戏（`next` 仓库）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 会逐项比对：消息字段形状、枚举值，以及号表里的号值、角色（`kind`）与应答号（`resp`）；单独检出 `nexts` 时它明确打印 skip 并给原因。这是「配错不会让任何东西变红，只会让请求超时」的对策。
 
 | 诊断 | 含义 |
 |---|---|
