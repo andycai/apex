@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 被取代：[停机失败保留原消费链与最终落库重试](2026-11-22-retry-host-shutdown-until-persisted.md) — 停服超时后的处置由此记录持有；队列有界、背压和连接上限仍有效。
+
 ## 问题
 
 三条队列全是 `Channel.CreateUnbounded`：连接入站队列、Actor 邮箱、以及 `Session.OnData` 到 handler 之间的缓冲。刷包的客户端能被容忍到把进程内存吃光，而框架本身没有任何旋钮。同时 `ServerHost.StopAsync` 只 `session.Complete()` 就 `DisposeAsync` 掉 `ActorSystem`：handler 正在 `Ask` Actor 或正在落库时停服，写入直接丢，服务端还把随后的 `ObjectDisposedException` 当成普通 handler 错误报出来。
@@ -16,7 +18,7 @@ Status: implemented
 - Actor 邮箱：`ActorBase.DefaultMailboxCapacity`（默认 4096）+ 构造参数；`TellAsync` / `AskAsync` 改用 `WriteAsync`，写满时调用方（session 的消费链）等待，背压因此从 Actor 回压到该连接。
 - 同时在线连接上限：`ServerOptions.MaxConnections`（默认 1024），超限在 `ITransportSink.OnConnected` 当场关连接，不建 session、不进字典。
 
-**停服先排空再拆。** `StopAsync` 在 transport 停止后收集每条 session 的 `Consumption` 一起 `await`，上限由 `ServerOptions.ShutdownDrainTimeout`（默认 5s）约束；超时经 `ServerHost.Error` 报出仍有几条连接未排空，然后照常拆 `ActorSystem`。排空完成后才执行 Actor 的最终落库。
+**停服先排空再拆。** `StopAsync` 保留首次停止时全部未结束的 `Consumption`，停止 transport 后等待原消费链，上限由 `ServerOptions.ShutdownDrainTimeout`（默认 5s）约束；超时抛错并保留 Actor，重试继续等待原消费链。排空完成后才执行 Actor 的最终落库，完整停止与重试语义见上方关联记录。
 
 ## 曾考虑的替代方案
 
@@ -28,7 +30,7 @@ Status: implemented
 
 **为什么连接上限不放在传输层？** 传输层只负责 accept/读写，拒连是策略；放在 `ServerHost.OnConnected` 才能同时拿到 session 字典与错误上报通道，且换传输实现（KCP/WebSocket）时策略不用重写。
 
-**为什么排空要有超时？** 没有上限的话，一个卡在外部 IO 的 handler 能让进程停不下来（容器里最终被 SIGKILL，反而丢掉更多）。带上限意味着上限内保证不丢、超出则明确报出剩余数量而不是静默截断。
+**为什么排空要有超时？** 没有上限的话，一个卡在外部 IO 的 handler 会让调用方一直无法获知停止结果。带上限让调用方得到明确失败，并决定重试或终止进程；超时本身不截断原消费链。
 
 ## 后果
 
