@@ -5,6 +5,7 @@ using NexTs.Protocol;
 using NexTs.Routing;
 using NexTs.Rpc;
 using NexTs.Sessions;
+using NexTs.Time;
 using NexTs.Transport;
 
 namespace NexTs.Server;
@@ -57,6 +58,12 @@ public sealed class ServerOptions
 
     /// <summary>去重表上限；重放窗口有限，不追全历史。</summary>
     public int RequestDeduplicationCapacity { get; init; } = 8192;
+
+    /// <summary>
+    /// 框架内所有时间读取的唯一入口（限速窗口、去重窗口、Actor 空闲回收）。
+    /// 不传用系统时钟；传 <see cref="ManualClock"/> 就能把"过了两分钟"变成一次函数调用。
+    /// </summary>
+    public IClock Clock { get; init; } = SystemClock.Instance;
 }
 
 /// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
@@ -104,13 +111,14 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout 必须为正数");
         _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
         _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
-            ? new RequestDeduplicator(_options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow)
+            ? new RequestDeduplicator(
+                _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
             : null;
         Router = new MessageRouter();
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
             ? null
-            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout);
+            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock);
         _transport.Attach(this);
         RebuildPipeline();
     }
@@ -188,7 +196,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         }
 
         var session = new Session(
-            this, connection, Serializers, Rpc, ProcessAsync,
+            this, connection, Serializers, Rpc, _options.Clock, ProcessAsync,
             _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
             _options.MessagesPerSecondPerConnection, _options.MessageBurst);
         session.HandlerError += (_, ex) => Error?.Invoke(ex);

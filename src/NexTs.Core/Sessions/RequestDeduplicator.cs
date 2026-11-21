@@ -1,3 +1,5 @@
+using NexTs.Time;
+
 namespace NexTs.Sessions;
 
 /// <summary>
@@ -25,6 +27,7 @@ public sealed class RequestDeduplicator
 
     private readonly int _capacity;
     private readonly TimeSpan _window;
+    private readonly IClock _clock;
     private readonly Dictionary<Key, Entry> _entries = new();
     private readonly Queue<Key> _order = new();
     private readonly object _gate = new();
@@ -37,11 +40,13 @@ public sealed class RequestDeduplicator
 
     /// <param name="capacity">最多记多少条；超出后淘汰最旧的（重放窗口有限，不追求全历史）。</param>
     /// <param name="window">同一条请求多久内算重放。</param>
-    public RequestDeduplicator(int capacity = 8192, TimeSpan? window = null)
+    /// <param name="clock">时间源；不传用进程时钟。窗口到期与「过了多久」都从这里读。</param>
+    public RequestDeduplicator(int capacity = 8192, TimeSpan? window = null, IClock? clock = null)
     {
         if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity), "容量必须为正数");
         _capacity = capacity;
         _window = window ?? TimeSpan.FromMinutes(2);
+        _clock = clock ?? SystemClock.Instance;
         if (_window <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(window), "窗口必须为正数");
     }
 
@@ -68,7 +73,7 @@ public sealed class RequestDeduplicator
                 return false;
             }
 
-            _entries[key] = new Entry { ExpiresAtTicks = Environment.TickCount64 + (long)_window.TotalMilliseconds };
+            _entries[key] = new Entry { ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds };
             _order.Enqueue(key);
             // 超限时淘汰最旧的一条。执行中的条目跳过而不是停下——停一次，
             // 后面每条新请求都会再停一次，容量限制等于不存在。
@@ -92,7 +97,7 @@ public sealed class RequestDeduplicator
         {
             if (!_entries.TryGetValue(key, out var entry)) return;
             entry.Frame = frame;
-            entry.ExpiresAtTicks = Environment.TickCount64 + (long)_window.TotalMilliseconds;
+            entry.ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds;
         }
     }
 
@@ -115,7 +120,7 @@ public sealed class RequestDeduplicator
 
     private void Sweep()
     {
-        var now = Environment.TickCount64;
+        var now = _clock.TimestampMs;
         while (_order.Count > 0)
         {
             var oldest = _order.Peek();

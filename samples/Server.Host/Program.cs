@@ -12,6 +12,7 @@ using NexTs.Security;
 using NexTs.Rpc;
 using NexTs.Server;
 using NexTs.Sessions;
+using NexTs.Time;
 using NexTs.Transport.Tcp;
 
 namespace NexTs.Demo;
@@ -981,6 +982,42 @@ internal static class Program
         else
         {
             Console.WriteLine("[9] Mongo 模式：请查看 actor_state_playerstate 集合");
+        }
+
+        // ── [26] 时钟注入：窗口、宽限、空闲都从同一个 IClock 读，时间可整段推进 ──
+        {
+            var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+
+            // ① 去重窗口：同一键在窗口内回放原帧，推进过窗口后是全新请求
+            var dedupe = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
+            var dupKey = new RequestDeduplicator.Key(Uid: 1, ConnectionId: 1, MsgId: MsgIds.AddCoinsReq, RequestId: 7);
+            Check("[26] 首次请求进入执行", dedupe.TryBegin(dupKey, out _));
+            dedupe.Complete(dupKey, new byte[] { 1 });
+            Check("[26] 窗口内重放命中原帧",
+                !dedupe.TryBegin(dupKey, out var cached) && cached is { Length: 1 },
+                $"(cached={(cached is null ? "null" : cached.Length.ToString())})");
+            clock.Advance(TimeSpan.FromSeconds(31));
+            Check("[26] 窗口过期后重新执行",
+                dedupe.TryBegin(dupKey, out var afterWindow) && afterWindow is null);
+
+            // ② 令牌：过期后仍有 clockSkew 宽限，超过宽限才失效
+            var token = new SignedToken(new byte[32], clockSkew: TimeSpan.FromSeconds(10), clock: clock);
+            var issued = token.Issue(42, clock.UtcNow.AddSeconds(30));
+            CheckEq("[26] 令牌未到期可验", token.Verify(issued), 42L);
+            clock.Advance(TimeSpan.FromSeconds(25));
+            CheckEq("[26] 过期但在宽限内仍可验", token.Verify(issued), 42L);
+            clock.Advance(TimeSpan.FromSeconds(16));
+            CheckEq("[26] 超过宽限后失效", token.Verify(issued), 0L);
+
+            // ③ Actor 的时间戳来自注入的时钟，而不是进程时钟
+            var actorClock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+            var actor = new PlayerActor(
+                ActorId.Player(7101), new InMemoryStateRepository<PlayerState>(), clock: actorClock);
+            CheckEq("[26] Actor 时间戳来自注入时钟", actor.LastActiveUtc, actorClock.UtcNow.UtcDateTime);
+            actorClock.Advance(TimeSpan.FromMinutes(5));
+            Check("[26] 推进时钟不影响已记录的时间戳",
+                actor.LastActiveUtc < actorClock.UtcNow.UtcDateTime);
+            await actor.StopAsync().ConfigureAwait(false);
         }
 
         await server.DisposeAsync().ConfigureAwait(false);

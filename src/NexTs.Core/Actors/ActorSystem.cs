@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using NexTs.Time;
 
 namespace NexTs.Actors;
 
@@ -11,6 +12,7 @@ public sealed class ActorSystem : IAsyncDisposable
     private readonly Func<ActorId, IActor> _factory;
     private readonly ConcurrentDictionary<ActorId, Lazy<IActor>> _actors = new();
     private readonly TimeSpan _idleTimeout;
+    private readonly IClock _clock;
     private readonly Task _sweeper;
     private readonly CancellationTokenSource _stopCts = new();
     private int _disposed;
@@ -19,10 +21,13 @@ public sealed class ActorSystem : IAsyncDisposable
 
     public int Count => _actors.Count;
 
-    public ActorSystem(Func<ActorId, IActor> factory, TimeSpan? idleTimeout = null)
+    public ActorSystem(Func<ActorId, IActor> factory, TimeSpan? idleTimeout = null, IClock? clock = null)
     {
         _factory = factory;
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
+        // 空闲判定用注入的时钟：sweeper 拿它算「多久没动」，Actor 拿它盖 LastActiveUtc，
+        // 两边必须是同一个源，否则手工推进的假时钟会被 sweeper 当成没到点。
+        _clock = clock ?? SystemClock.Instance;
         _sweeper = SweepLoopAsync(_stopCts.Token);
     }
 
@@ -92,7 +97,7 @@ public sealed class ActorSystem : IAsyncDisposable
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                var now = DateTime.UtcNow;
+                var now = _clock.UtcNow.UtcDateTime;
                 foreach (var kv in _actors)
                 {
                     if (!kv.Value.IsValueCreated) continue;

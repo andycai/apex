@@ -1,5 +1,6 @@
 using NexTs.Actors;
 using NexTs.Persistence;
+using NexTs.Time;
 
 namespace NexTs.Demo;
 
@@ -11,8 +12,9 @@ public sealed class PlayerActor : ActorBase<PlayerState>
         ActorId id,
         IStateRepository<PlayerState> repository,
         TimeSpan? persistInterval = null,
-        int mailboxCapacity = DefaultMailboxCapacity)
-        : base(id, repository, persistInterval, mailboxCapacity: mailboxCapacity)
+        int mailboxCapacity = DefaultMailboxCapacity,
+        IClock? clock = null)
+        : base(id, repository, persistInterval, mailboxCapacity: mailboxCapacity, clock: clock)
         => _uid = long.Parse(id.Key);
 
     protected override async ValueTask OnActivateAsync(CancellationToken ct)

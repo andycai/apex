@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using NexTs.Protocol;
 using NexTs.Rpc;
 using NexTs.Server;
+using NexTs.Time;
 using NexTs.Transport;
 
 namespace NexTs.Sessions;
@@ -18,6 +19,7 @@ public sealed class Session
     private readonly IConnection _connection;
     private readonly IMessageSerializer _serializer;
     private readonly RpcManager _rpc;
+    private readonly IClock _clock;
     private readonly TimeSpan _defaultRpcTimeout;
     private readonly Func<Session, InboundFrame, ValueTask> _onFrame;
     private readonly Channel<InboundFrame> _inbound;
@@ -28,7 +30,7 @@ public sealed class Session
     private readonly double _ratePerSecond;
     private readonly double _burst;
     private double _tokens;
-    private long _lastRefillTicks = Environment.TickCount64;
+    private long _lastRefillTicks;
     private long _throttledCount;
 
     /// <summary>handler 通过它拿 ActorSystem / PlayerSessionRegistry，不引入 DI 容器。</summary>
@@ -39,7 +41,7 @@ public sealed class Session
     public int InboundCapacity => _inboundCapacity;
     public IConnection Connection => _connection;
     public ConcurrentDictionary<string, object> State => _state;
-    public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
+    public DateTime LastActiveUtc { get; private set; }
 
     /// <summary>认证后的玩家 uid；0 = 未认证。由框架持有，handler 只读。</summary>
     public long UserId { get; private set; }
@@ -60,6 +62,7 @@ public sealed class Session
         IConnection connection,
         IMessageSerializer serializer,
         RpcManager rpc,
+        IClock clock,
         Func<Session, InboundFrame, ValueTask> onFrame,
         int maxFrameSize,
         TimeSpan defaultRpcTimeout,
@@ -71,12 +74,15 @@ public sealed class Session
         _connection = connection;
         _serializer = serializer;
         _rpc = rpc;
+        _clock = clock;
+        LastActiveUtc = clock.UtcNow.UtcDateTime;
         _onFrame = onFrame;
         _defaultRpcTimeout = defaultRpcTimeout;
         _assembler = new FrameAssembler(maxFrameSize);
         _ratePerSecond = messagesPerSecond;
         _burst = messageBurst > 0 ? messageBurst : Math.Max(1, (int)messagesPerSecond);
         _tokens = _burst;
+        _lastRefillTicks = clock.TimestampMs;
         if (inboundCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(inboundCapacity), "入站队列容量必须为正数");
         _inboundCapacity = inboundCapacity;
@@ -105,7 +111,7 @@ public sealed class Session
     /// </summary>
     internal void OnData(ReadOnlyMemory<byte> data)
     {
-        LastActiveUtc = DateTime.UtcNow;
+        LastActiveUtc = _clock.UtcNow.UtcDateTime;
         _assembler.Append(data.Span);
         while (_assembler.TryRead(out var frame))
         {
@@ -130,7 +136,7 @@ public sealed class Session
     internal bool TryConsumeMessage()
     {
         if (_ratePerSecond <= 0) return true;
-        var now = Environment.TickCount64;
+        var now = _clock.TimestampMs;
         var elapsedSeconds = (now - _lastRefillTicks) / 1000.0;
         if (elapsedSeconds > 0)
         {
@@ -159,7 +165,7 @@ public sealed class Session
             throw new InvalidOperationException($"连接 {Id} 已认证为 uid={UserId}，不能再改成 {uid}");
         UserId = uid;
         State["uid"] = uid;
-        LastActiveUtc = DateTime.UtcNow;
+        LastActiveUtc = _clock.UtcNow.UtcDateTime;
     }
 
     public async ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)

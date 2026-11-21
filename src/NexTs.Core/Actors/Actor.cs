@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using NexTs.Persistence;
+using NexTs.Time;
 
 namespace NexTs.Actors;
 
@@ -36,6 +37,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private sealed record FlushItem : WorkItem;
 
     private readonly IStateRepository<TState> _repository;
+    private readonly IClock _clock;
     private readonly Channel<WorkItem> _mailbox;
     private readonly Task _runTask;
     private readonly CancellationTokenSource _stopCts = new();
@@ -47,7 +49,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private Exception? _activationError;
 
     public ActorId Id { get; }
-    public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
+    public DateTime LastActiveUtc { get; private set; }
 
     /// <summary>只给子类读；写入必须在 HandleAsync 内完成，避免外部并发改状态。</summary>
     protected TState State { get; private set; } = new();
@@ -62,10 +64,13 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         IStateRepository<TState> repository,
         TimeSpan? persistInterval = null,
         TimeSpan? askTimeout = null,
-        int mailboxCapacity = DefaultMailboxCapacity)
+        int mailboxCapacity = DefaultMailboxCapacity,
+        IClock? clock = null)
     {
         Id = id;
         _repository = repository;
+        _clock = clock ?? SystemClock.Instance;
+        LastActiveUtc = _clock.UtcNow.UtcDateTime;
         _persistInterval = persistInterval ?? TimeSpan.FromSeconds(5);
         _askTimeout = askTimeout ?? TimeSpan.FromSeconds(5);
         if (mailboxCapacity <= 0)
@@ -125,7 +130,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
             await foreach (var item in _mailbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                LastActiveUtc = DateTime.UtcNow;
+                LastActiveUtc = _clock.UtcNow.UtcDateTime;
                 if (item is FlushItem)
                 {
                     await FlushAsync(ct).ConfigureAwait(false);
