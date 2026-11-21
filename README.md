@@ -62,7 +62,7 @@ samples/Server.Host/             完整装配 + 端到端自测
 
 ```proto
 // @kind rpc_req @resp LoginRes @range Login
-message LoginReq { string account = 1; string token = 2; string app_version = 3; }
+message LoginReq { string account = 1; string token = 2; string app_version = 3; int32 protocol_version = 4; }
 // @kind rpc_resp @range Login
 message LoginRes { string session = 1; int64 player_id = 2; ErrorCode error = 3; }
 // @kind push @range Demo

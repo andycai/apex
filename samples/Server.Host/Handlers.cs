@@ -27,10 +27,24 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
     /// </summary>
     public static Func<string, long>? VerifyCredential { get; set; }
 
+    /// <summary>
+    /// 会话票签发器，由宿主注入。重连时客户端拿它静默重登，不必让用户再授权一次。
+    /// 和登录票同一个签名器签 —— 所以在有效期内它等价于一张能登录的票，这是当前取舍。
+    /// </summary>
+    public static Func<long, string>? IssueSession { get; set; }
+
     public override async ValueTask<LoginRes> HandleAsync(Session session, LoginReq req, CancellationToken ct)
     {
         var verify = VerifyCredential
             ?? throw new InvalidOperationException("宿主未配置凭据校验器（LoginHandler.VerifyCredential）");
+
+        // 帧头不带版本号，握手是唯一能对齐版本的地方：对不上就别让后面每条请求各自超时一次。
+        if (req.ProtocolVersion != MsgIds.ContractVersion)
+        {
+            Console.WriteLine(
+                $"[handler] 拒绝登录：protocol_version={req.ProtocolVersion}，本端 {MsgIds.ContractVersion}，account={req.Account}");
+            return new LoginRes { Error = ErrorCode.InvalidRequest };
+        }
 
         long uid = verify(req.Token);
         // 失败走业务错误字段（ErrorCode.TokenExpired），不是框架 401：
@@ -45,9 +59,11 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
 
         // 重连时覆盖旧绑定；旧连接断开事件会比引用，不会误踢这个新连接
         session.Server.CompleteLogin(session, uid);
-        Console.WriteLine($"[handler] login account={req.Account} uid={uid}");
-        // session 票与 protocol_version 校验属后续切片（契约字段已在，服务端暂不发）。
-        return new LoginRes { PlayerId = uid };
+        var issue = IssueSession
+            ?? throw new InvalidOperationException("宿主未配置会话票签发器（LoginHandler.IssueSession）");
+        Console.WriteLine(
+            $"[handler] login account={req.Account} uid={uid} app_version={req.AppVersion} protocol_version={req.ProtocolVersion}");
+        return new LoginRes { PlayerId = uid, Session = issue(uid) };
     }
 }
 

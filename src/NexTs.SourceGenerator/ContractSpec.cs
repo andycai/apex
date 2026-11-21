@@ -44,6 +44,9 @@ internal sealed class ContractSpec
     public Dictionary<string, MsgEntry> ByName { get; } = new(StringComparer.Ordinal);
     public string CSharpNamespace { get; private set; } = "NexTs.Demo.Proto";
     public string ConstantsNamespace { get; private set; } = "NexTs.Demo";
+
+    /// <summary>号表的 contract_version —— 登录握手时两端拿它对齐协议版本。</summary>
+    public int ContractVersion { get; private set; }
     public List<DiagItem> Diagnostics { get; } = new();
     public bool FilesFound { get; private set; }
     public TopologySpec? Topology { get; private set; }
@@ -217,6 +220,10 @@ internal sealed class ContractSpec
         if (ns.Success) spec.CSharpNamespace = ns.Groups[1].Value;
         var cs = Regex.Match(text, @"""constants_namespace""\s*:\s*""([\w.]+)""");
         if (cs.Success) spec.ConstantsNamespace = cs.Groups[1].Value;
+        // 缺这个字段就不知道本端认哪一版号表，登录握手会一致地拒绝所有客户端；
+        // 与其静默按 0 处理，不如要求号表里写清楚。
+        var cv = Regex.Match(text, @"""contract_version""\s*:\s*([0-9]+)");
+        if (cv.Success) spec.ContractVersion = int.Parse(cv.Groups[1].Value, CultureInfo.InvariantCulture);
 
         foreach (Match block in BlockRegex.Matches(text))
         {

@@ -31,6 +31,8 @@ internal static partial class Program
         {
             Account = account,
             Token = Tokens.Issue(DemoUids.Of(account), DateTimeOffset.UtcNow.Add(ttl ?? TimeSpan.FromMinutes(10))),
+            // 协议版本对齐是登录的一部分：缺了就回 INVALID_REQUEST，所以每个造登录请求的地方都要带上
+            ProtocolVersion = MsgIds.ContractVersion,
         };
 
     /// <summary>
@@ -108,6 +110,8 @@ internal static partial class Program
         var server = new ServerHost(transport, options);
         // 凭据校验器由宿主注入：handler 只认「令牌里的 uid」，不认客户端自报的账号
         LoginHandler.VerifyCredential = Tokens.Verify;
+        // 会话票比登录票活得久：重连要能静默重登，不能让用户每隔十分钟重新授权一次
+        LoginHandler.IssueSession = uid => Tokens.Issue(uid, DateTimeOffset.UtcNow.AddDays(7));
 
         server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
         if (server.Actors is not null)
@@ -576,7 +580,7 @@ internal static partial class Program
 
                 // ② 伪造令牌：签名不对，登录本身被拒
                 await anon.SendAsync(MakeProto(MsgIds.LoginReq, 42,
-                    new LoginReq { Account = account, Token = "22473.9999999999.AAAA" })).ConfigureAwait(false);
+                    new LoginReq { Account = account, Token = "22473.9999999999.AAAA", ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var forged = await TryWaitForAsync(anon,
                     f => f.MsgId == MsgIds.LoginRes && f.RequestId == 42).ConfigureAwait(false);
                 CheckEq("[17] 伪造令牌登录被拒",
@@ -587,7 +591,7 @@ internal static partial class Program
                 //    身份只认令牌里的 uid，账号字段不参与鉴权。
                 var mine = Tokens.Issue(9001, DateTimeOffset.UtcNow.AddMinutes(5));
                 await anon.SendAsync(MakeProto(MsgIds.LoginReq, 43,
-                    new LoginReq { Account = account, Token = mine })).ConfigureAwait(false);
+                    new LoginReq { Account = account, Token = mine, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var spoof = await TryWaitForAsync(anon,
                     f => f.MsgId == MsgIds.LoginRes && f.RequestId == 43).ConfigureAwait(false);
                 authUid = spoof is null ? 0 : LoginRes.Parser.ParseFrom(spoof.Value.Payload.ToArray()).PlayerId;
@@ -595,7 +599,7 @@ internal static partial class Program
 
                 // ④ 已认证的连接不能换成另一个 uid
                 await anon.SendAsync(MakeProto(MsgIds.LoginReq, 44,
-                    new LoginReq { Account = account, Token = Cred(account).Token })).ConfigureAwait(false);
+                    new LoginReq { Account = account, Token = Cred(account).Token, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var swap = await TryWaitForAsync(anon,
                     f => f.RequestId == 44 && (f.Flags & FrameFlags.Error) != 0).ConfigureAwait(false);
                 Check("[17] 已认证连接不能换 uid", swap is not null,

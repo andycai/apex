@@ -67,6 +67,7 @@ internal static class Soak
         server.Error += ex => errors.Enqueue($"{ex.GetType().Name}: {ex.Message}");
         server.Notice += n => errors.Enqueue($"notice: {n}");
         LoginHandler.VerifyCredential = Program.Tokens.Verify;
+        LoginHandler.IssueSession = uid => Program.Tokens.Issue(uid, DateTimeOffset.UtcNow.AddDays(7));
         server.Serializers.RegisterAll();
         server.Router.RegisterGenerated();
 

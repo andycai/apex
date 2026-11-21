@@ -53,6 +53,11 @@ message LoginReq {
 
   // 客户端版本，用于服务器判断是否需要强更。
   string app_version = 3;
+
+  // 客户端认识的协议版本，取号表的 contract_version。
+  // 帧头不再带版本号（每帧付两个字节换一个只在启动时有意义的值不划算），
+  // 版本只能在握手时对齐一次；服务端不认这个值就回 INVALID_REQUEST。
+  int32 protocol_version = 4;
 }
 
 // @kind rpc_resp @range Login

@@ -69,6 +69,10 @@ internal static class CodeEmitter
         foreach (var m in spec.Messages)
             b.Append("    public const int ").Append(m.Name.PadRight(width))
              .Append(" = ").Append(Hex(m.Id)).AppendLine(";");
+        b.AppendLine();
+        b.AppendLine("    /// <summary>号表版本，登录握手时与对端对齐；帧头不带版本号。</summary>");
+        b.Append("    public const int ContractVersion = ")
+         .Append(spec.ContractVersion.ToString(CultureInfo.InvariantCulture)).AppendLine(";");
         b.AppendLine("}\n");
         return b.ToString();
     }
