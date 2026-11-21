@@ -37,9 +37,10 @@ RULES = [
     ),
     (
         "禁止 using static System.DateTime（裸 UtcNow 会绕过时间源规则）",
-        r"using static System\.DateTime\b",
+        r"using static System\.DateTime(?:Offset)?\s*;",
         lambda p: True,
-        "`using static System.DateTime` 之后写 UtcNow 不会被上面的模式命中，等于开后门。",
+        "`using static System.DateTime` / `.DateTimeOffset` 之后写 UtcNow 不会被上面的模式命中，等于开后门。"
+        "（别名写法 `using Dt = System.DateTime;` 仍然绕得过：那是给 reviewer 的信号，不是给规则的。）",
     ),
     (
         "零反射（禁止 Assembly.GetTypes / Activator.CreateInstance）",
@@ -55,7 +56,7 @@ RULES = [
     ),
     (
         "落库键参数必须是 StateKey.Of(...)（禁止插值/字面量手拼）",
-        r"(?:LoadAsync|SaveAsync)\(\s*(?!StateKey\.Of\()[^),]",
+        r"\b(?:LoadAsync|SaveAsync)\(\s*(?!StateKey\.Of\()[^),]",
         lambda p: p.startswith(CORE) and not p.endswith("/Persistence/IStateRepository.cs"),
         "上一条规则只看得到 `Id.ToString()`；插值写法 `SaveAsync($\"{Id.Kind}:{Id.Key}\")` 会先被剥空字符串再漏过。"
         "这里反过来要求第一个参数就是 StateKey.Of(——仓储接口自身定义当然除外。",
@@ -98,16 +99,24 @@ def strip_comments_and_strings(line: str) -> str:
 
 
 def find(pattern: str, files: list[Path], in_scope) -> list[str]:
-    rx = re.compile(pattern)
+    r"""跨行匹配，但仍报真实行号。
+
+    逐行扫会漏掉把参数换行写开的违规（`SaveAsync(` 换行后接 `\"…\"`）——
+    而那正是人躲避一条行长规则时最自然的写法。把剥完的行用 `\n` 拼回去再匹配，
+    `\s*` 就能跨行；匹配起点换算回行号，报告位置不变。
+    """
+    rx = re.compile(pattern, re.M)
     offenders: list[str] = []
     for f in files:
         path = f.relative_to(ROOT).as_posix()
         if not in_scope(path):
             continue
         text = strip_block_comments(f.read_text(encoding="utf-8"))
-        for no, raw in enumerate(text.splitlines(), 1):
-            if rx.search(strip_comments_and_strings(raw)):
-                offenders.append(f"{path}:{no}: {raw.strip()}")
+        lines = [strip_comments_and_strings(line) for line in text.splitlines()]
+        joined = "\n".join(lines)
+        for m in rx.finditer(joined):
+            no = joined.count("\n", 0, m.start()) + 1
+            offenders.append(f"{path}:{no}: {text.splitlines()[no - 1].strip()}")
     return offenders
 
 
