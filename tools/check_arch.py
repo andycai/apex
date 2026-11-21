@@ -13,7 +13,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
+SAMPLES = ROOT / "samples"
 CORE = "src/NexTs.Core/"
+
+# 扫描范围有两层，别把两者混成一个 True：
+#   lambda p: True          -> src/ 与 samples/ 都查（纯行为约束，宿主里违规一样是违规）
+#   p.startswith(CORE)      -> 只查 Core（分层约束，只对基底库有意义）
+#   p.startswith("src/")    -> 跳过 samples（示范代码有意偏离框架纪律的地方，见各自 why）
 
 RULES = [
     (
@@ -31,9 +37,10 @@ RULES = [
     (
         "时间源收敛（只允许 Time/ 与 Persistence.Mongo 读墙钟）",
         r"DateTime(?:Offset)?\.(?:Utc)?Now|DateTime\.Today|Environment\.TickCount|Stopwatch\.GetTimestamp|\bTimeProvider\b",
-        lambda p: not p.startswith((CORE + "Time/", "src/NexTs.Persistence.Mongo/")),
+        lambda p: p.startswith("src/") and not p.startswith((CORE + "Time/", "src/NexTs.Persistence.Mongo/")),
         "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。本地时间比 UTC 更禁；"
-        "Stopwatch/TimeProvider 一并禁——同时存在两套时间抽象，就是下一次不一致的种子。",
+        "Stopwatch/TimeProvider 一并禁——同时存在两套时间抽象，就是下一次不一致的种子。"
+        "（不管 samples：宿主里的超时判定与演示令牌过期用的是真墙钟，那是测试自己的时钟，不是框架的判断。）",
     ),
     (
         "禁止 using static System.DateTime（裸 UtcNow 会绕过时间源规则）",
@@ -49,17 +56,26 @@ RULES = [
         "AOT 侧依赖生成器产出的显式注册表。",
     ),
     (
-        "落库键单点（禁止用 Id.ToString() 当仓储键）",
-        r"(LoadAsync|SaveAsync)\(\s*Id\.ToString\(|=\s*Id\.ToString\(\)",
+        "落库键单点（禁止用 x.ToString() / Id.ToString() 当仓储键）",
+        r"\b(?:LoadAsync|SaveAsync)\(\s*[\w.]*\.ToString\(|=\s*Id\.ToString\(\)",
         lambda p: True,
-        "键格式只有一个生成点 StateKey.Of；手拼等于绕开格式契约。两步写法（先 var k = Id.ToString() 再传入）同样禁止。",
+        "键格式只有一个生成点 StateKey.Of；手拼等于绕开格式契约。两步写法（先 var k = Id.ToString() 再传入）同样禁止；"
+        "接收者不限于 `Id`——`key.ToString()`（key 是 ActorId）同样是手拼，放过它就等于放过了一半。",
     ),
     (
         "落库键参数必须是 StateKey.Of(...)（禁止插值/字面量手拼）",
         r"\b(?:LoadAsync|SaveAsync)\(\s*(?!StateKey\.Of\()[^),]",
         lambda p: p.startswith(CORE) and not p.endswith("/Persistence/IStateRepository.cs"),
         "上一条规则只看得到 `Id.ToString()`；插值写法 `SaveAsync($\"{Id.Kind}:{Id.Key}\")` 会先被剥空字符串再漏过。"
-        "这里反过来要求第一个参数就是 StateKey.Of(——仓储接口自身定义当然除外。",
+        "这里反过来要求第一个参数就是 StateKey.Of(——仓储接口自身定义当然除外。"
+        "（不管 samples：探针要反复传同一个键，把它提成局部变量是正常写法，那条规则只适合查 Core。）",
+    ),
+    (
+        "落库键不得是字面量/插值（字符串在扫描前已被剥成 \"\"）",
+        r'\b(?:LoadAsync|SaveAsync)\(\s*[$@]{0,2}""',
+        lambda p: True,
+        "`SaveAsync(\"k\")` 与 `SaveAsync($\"{kind}:{key}\")` 都是把键格式复制了一份；后者在实时库里会和 StateKey.Of 静默分叉。"
+        "注意本规则只能看见「字面量/插值」这一种形态，裸标识符（可能是正确的 StateKey.Of 结果）必须放行，否则探针里提键成局部变量的写法会全红。",
     ),
     (
         "注册表唯一写者（uid→连接 只由连接生命周期改）",
@@ -72,8 +88,10 @@ RULES = [
 
 def source_files() -> list[Path]:
     # obj/ 与 bin/ 放的是生成器产物，不是人写的边界。
+    # samples/ 一定在里面：宿主与探针是新增代码最容易被写下 `Assembly.GetTypes()`
+    # 或手拼落库键的地方，只扫 src/ 等于把最没纪律的那一半关在门外。
     return [
-        p for p in SRC.rglob("*.cs")
+        p for root in (SRC, SAMPLES) for p in root.rglob("*.cs")
         if "obj" not in p.parts and "bin" not in p.parts
     ]
 

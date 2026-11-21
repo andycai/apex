@@ -128,7 +128,7 @@ internal static class MongoProbe
         var dead = new MongoStateRepository<PlayerState>(
             new MongoClient(deadSettings).GetDatabase(db), "dead_probe", TimeSpan.FromSeconds(1));
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var deadError = await ExpectAnyErrorAsync(() => dead.LoadAsync("player:1", ct)).ConfigureAwait(false);
+        var deadError = await ExpectAnyErrorAsync(() => dead.LoadAsync(StateKey.Of(ActorId.Player(1)), ct)).ConfigureAwait(false);
         sw.Stop();
         Program.Check("死端口读失败而不是挂住", deadError is not null);
         Program.Check($"死端口在 1s 超时附近放弃（实际 {sw.ElapsedMilliseconds}ms）", sw.ElapsedMilliseconds < 4000);

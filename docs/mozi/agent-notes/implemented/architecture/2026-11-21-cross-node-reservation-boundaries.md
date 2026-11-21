@@ -14,7 +14,7 @@ Status: implemented
 
 1. **时间源收敛到 `IClock`**（`src/NexTs.Core/Time/IClock.cs`）。墙钟 `UtcNow` 与单调间隔 `TimestampMs` 是两个成员，一处配置（`ServerOptions.Clock`）。理由：12 处散落调用且随 handler 增长；跨节点时钟对齐、令牌宽限、去重窗口、空闲回收全依赖它，不注入就只能靠真实等待或手搓时间戳测。
 2. **落库键收敛到 `StateKey.Of`**（`src/NexTs.Core/Persistence/StateKey.cs`）。这是全仓唯一一处「改晚了必须迁数据」的地方，格式由自测 `[27]` 钉住。
-3. **所有权表 + 会变红的检查**（`docs/mozi/local/ARCHITECTURE.md` 的「数据所有权」+ `tools/check_arch.py`）。边界原来只是文字，`PlayerSessionRegistry` 这种全进程共享字典没有任何机制阻止第二个模块直接写。9 条检查里 7 条是所有权与稳定性事实的机械形式。
+3. **所有权表 + 会变红的检查**（`docs/mozi/local/ARCHITECTURE.md` 的「数据所有权」+ `tools/check_arch.py`）。边界原来只是文字，`PlayerSessionRegistry` 这种全进程共享字典没有任何机制阻止第二个模块直接写。9 条检查里 7 条是所有权与稳定性事实的机械形式（现已扩到 10 条，并把 `samples/` 纳入扫描——宿主才是最容易不守纪律的那半边）。
 4. **拓扑固化到编译期常量**（`proto/topology.json` → 生成的 `Topology`）。定下的是**格式**不是**集群**：`kind → zone/node` 的扁平归属表 + `local {zone,node}`，生成 `ZoneOfKind` / `NodeOfKind` / `IsLocalKind`。这样「新加一个 ActorKind 却忘了让它可路由」在自测 `[28]` 与 NXT013 里变红，而不是等到第一个跨服调用才发现。
 
 推迟的三项与它们的触发条件：
@@ -39,7 +39,7 @@ Status: implemented
 
 收益：三处钉子都是零行为变化（`SystemClock` 与原调用点逐一同源、键格式与 `ActorId.ToString()` 相等），却把「跨节点时钟」「键格式」「谁能写共享状态」从隐式约定变成可注入、可断言、可失败的契约。`[26]` 让「过了两分钟」变成一次 `ManualClock.Advance`。
 
-代价：`ActorBase` 的构造函数多了一个**必填**参数 `IClock`（第三个位置，没有回落）、`SignedToken` 多了一个可选参数，`ServerOptions` 多一个 `Clock` 属性，`ServerOptions.ActorFactory` 从 `Func<ActorId, IActor>` 变成 `Func<ActorId, IClock, IActor>`——这是对外可见的签名变化，第三方实现 `ActorBase` 的派生类需要重新编译，第三方工厂需要多接一个参数（源码兼容性破坏，二进制不兼容，本仓库没有发布包所以无实际代价）。工厂带 `IClock` 而不是让 Actor 自己回落到 `SystemClock`，是因为可选参数把「忘了传」变成静默降级：`ActorSystem` 用注入钟读「现在」，Actor 却用系统钟盖戳，`ManualClock` 下会被当成「一直活跃」而永不回收（默认 `SystemClock` 下永远看不出来）。必填参数把这个错变成编译错误；`[26]` 的第四条断言走一遍容器，把这条缝钉住。`check_arch.py` 的 9 条规则有维护成本：规则太松就没信号，太紧就会有人加白名单——所以每条都用「当前离线 0 处命中」校准过，且规则本身剥掉了行注释、块注释与字符串字面量，避免被自己的说明文字判红。
+代价：`ActorBase` 的构造函数多了一个**必填**参数 `IClock`（第三个位置，没有回落）、`SignedToken` 多了一个可选参数，`ServerOptions` 多一个 `Clock` 属性，`ServerOptions.ActorFactory` 从 `Func<ActorId, IActor>` 变成 `Func<ActorId, IClock, IActor>`——这是对外可见的签名变化，第三方实现 `ActorBase` 的派生类需要重新编译，第三方工厂需要多接一个参数（源码兼容性破坏，二进制不兼容，本仓库没有发布包所以无实际代价）。工厂带 `IClock` 而不是让 Actor 自己回落到 `SystemClock`，是因为可选参数把「忘了传」变成静默降级：`ActorSystem` 用注入钟读「现在」，Actor 却用系统钟盖戳，`ManualClock` 下会被当成「一直活跃」而永不回收（默认 `SystemClock` 下永远看不出来）。必填参数把这个错变成编译错误；`[26]` 的第四条断言走一遍容器，把这条缝钉住。`check_arch.py` 的规则有维护成本：规则太松就没信号，太紧就会有人加白名单——所以每条都用「当前离线 0 处命中」校准过，且规则本身剥掉了行注释、块注释与字符串字面量，避免被自己的说明文字判红。
 
 `ManualClock` 的 `Advance` 只向前推进（单调时间不能倒流），所以「NTP 回拨」这个场景目前**没有**测试覆盖——它是收益的动机之一，但验证它需要能伪造回拨的时钟，属于后续切片。
 
@@ -52,6 +52,6 @@ Status: implemented
 - `src/NexTs.Core/Persistence/StateKey.cs`：唯一落库键生成点。
 - `proto/topology.json` + `src/NexTs.SourceGenerator/TopologySpec.cs` + `CodeEmitter.EmitTopology`：归属表 → `Topology.g.cs`；歧义 / 缺 `local` / `local.zone` 不存在报 NXT013。
 - `samples/Server.Host/Server.Host.csproj`：`topology.json` 作为 `AdditionalFiles` 喂给生成器。
-- `tools/check_arch.py` + `scripts/verify.sh` 第 2 步：9 条架构检查。
+- `tools/check_arch.py` + `scripts/verify.sh` 第 2 步：10 条架构检查，扫 `src/` 与 `samples/`。
 - `docs/mozi/local/ARCHITECTURE.md`：「数据所有权」表（6 行可变状态）与三条稳定事实（时间源唯一入口、落库键是契约、拓扑是编译期常量）。
 - 自测：`samples/Server.Host/Program.cs` 的 `[26]`（去重窗口到期 / 令牌宽限 / Actor 时间戳）、`[27]`（键格式）、`[28]`（拓扑归属：已用 kind 全部有归属、未登记 kind 返回 null 而非「当本地」）。

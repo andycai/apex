@@ -872,7 +872,7 @@ internal static class Program
             Check("[18] 首次落库拿到版本 1", conflictActor.Version == 1, $"(version={conflictActor.Version})");
 
             // 另一个进程抢先写了同一条状态：版本被推到 2
-            conflictRepo.InterfereWith(key.ToString(), 1, new PlayerState { Uid = 7001, Coins = 999 });
+            conflictRepo.InterfereWith(StateKey.Of(key), 1, new PlayerState { Uid = 7001, Coins = 999 });
 
             // 本 Actor 再改一次，下一次落库必须撞冲突而不是把 999 覆盖成 3
             await conflictActor.TellAsync(new AddCoins(4), CancellationToken.None).ConfigureAwait(false);
@@ -888,19 +888,20 @@ internal static class Program
                 $"({string.Join(" | ", persistErrors.Select(e => e.GetType().Name))})");
 
             // 库里必须还是别人写的那份，没被覆盖
-            var afterConflict = await conflictRepo.LoadAsync(key.ToString(), CancellationToken.None)
+            var afterConflict = await conflictRepo.LoadAsync(StateKey.Of(key), CancellationToken.None)
                 .ConfigureAwait(false);
             CheckEq("[18] 冲突时没有覆盖别人的数据", afterConflict?.State.Coins, 999L);
             await conflictActor.StopAsync().ConfigureAwait(false);
 
             // 版本号自身也要能挡住并发写：直接对仓储做两次同版本写入
             var rawRepo = new InMemoryStateRepository<PlayerState>();
-            await rawRepo.SaveAsync("k", new PlayerState { Coins = 1 }, 0, CancellationToken.None)
+            var rawKey = StateKey.Of(ActorId.Player(7002));
+            await rawRepo.SaveAsync(rawKey, new PlayerState { Coins = 1 }, 0, CancellationToken.None)
                 .ConfigureAwait(false);
             Exception? directConflict = null;
             try
             {
-                await rawRepo.SaveAsync("k", new PlayerState { Coins = 2 }, 0, CancellationToken.None)
+                await rawRepo.SaveAsync(rawKey, new PlayerState { Coins = 2 }, 0, CancellationToken.None)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) { directConflict = ex; }

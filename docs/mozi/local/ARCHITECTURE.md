@@ -17,10 +17,10 @@
 - **一键入口：** `./scripts/verify.sh`。串起契约校验 → 架构边界 → `dotnet build NexTs.sln`（六工程）→ 端到端自测 → 仓储实测（第 5 步无 mongod 时打印 `skip:`），任一步失败即以 exit 1 退出。日常只说「验过了」时跑这条。
 - **构建：** `dotnet build NexTs.sln`。判定标准是 `Build succeeded` 且 0 error / 0 warning。
 - **测试：** 本项目没有独立测试工程，端到端自测内嵌在宿主里；每条检查都经「改错期望值 → 必须红」验证过，因此「全绿」是有信号的结果。
-- **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测通过 ==`，且 `[0]`–`[14]` 每条检查都是 `PASS`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
+- **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测通过 ==`，且 `[0]`–`[28]` 每条检查都是 `PASS`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
 - **单一断言出口：** 自测里只允许用 `Check(...)` / `CheckEq(...)`，禁止裸 `Console.WriteLine` 断言——它不会让进程失败。
 - **契约校验（无 .NET SDK 时）：** `python3 tools/check_contract.py`。判定标准：输出 `=== 契约校验通过（proto 注释 / MsgId / @resp 三者一致） ===`。
-- **架构边界：** `python3 tools/check_arch.py`。判定标准：输出 `=== 架构检查通过（9 项 …） ===`。它已接进 `verify.sh` 的第 2 步；下面「稳定事实」里能机械判定的那几条都在这里，改坏了会红而不是靠人记。
+- **架构边界：** `python3 tools/check_arch.py`。判定标准：输出 `=== 架构检查通过（10 项 / 35 个源文件） ===`。它已接进 `verify.sh` 的第 2 步；下面「稳定事实」里能机械判定的那几条都在这里，改坏了会红而不是靠人记。扫描范围是 `src/` **加** `samples/`：宿主和探针才是新增代码最容易写下 `Assembly.GetTypes()` 或手拼落库键的地方，只扫 `src/` 等于把最没纪律的那一半关在门外。三条规则明知地只管 `src/`，理由写在规则自己的 `why` 里。
 - **仓储实测（需真 mongod）：** `./scripts/verify_mongo.sh`（连接串可用 `NEXTS_MONGO_URL` 或首个参数覆盖）。判定标准：输出 `== 仓储实测通过 ==` 且 exit 0。它只读写自己的 `nexts_probe` 库，开跑前 drop、跑完再 drop，可以反复执行。自测里的 `--mongo` 跑的是整套内存用例换仓储，与它互补：那一条验证的是「用 Mongo 也能跑完」，这一条验证的是「乐观锁在真库上真的挡住了并发写」。
 - **生成器产物查看：** `dotnet build` 后读 `samples/Server.Host/obj/generated/`。不入库，`.gitignore` 已忽略。
 

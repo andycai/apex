@@ -49,3 +49,7 @@ tmp/
 # 环境本地链接（publish 产出，不入库）
 .agents/
 .claude/
+
+# Python 工具副产物（tools/*.py 被 import 时生成）
+__pycache__/
+*.pyc
