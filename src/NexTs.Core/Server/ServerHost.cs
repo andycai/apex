@@ -26,7 +26,7 @@ public sealed class ServerOptions
     /// <summary>空闲 Actor 回收时间；到期会先 flush 再移除。</summary>
     public TimeSpan ActorIdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
 
-    /// <summary>停服时等各连接把已收到的消息处理完的上限；超时后强制拆 Actor。</summary>
+    /// <summary>每轮停服等待原消费链的上限；超时抛错并保留 Actor，调用方可重试。</summary>
     public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>每条连接的入站队列上限；写满说明对端发得比处理快，断链而不是无限缓冲。</summary>
@@ -84,8 +84,14 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private readonly ServerOptions _options;
     private readonly ConcurrentDictionary<long, Session> _sessions = new();
     private int _connectionCount;
-    private int _stopped;
-    private int _disposed;
+    private readonly object _stopGate = new();
+    private readonly HashSet<Task> _consumptions = new();
+    private bool _stopping;
+    private bool _inputClosed;
+    private Session[]? _stoppingSessions;
+    private Task? _draining;
+    private Task? _stopTask;
+    private Task? _disposeTask;
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
     private readonly RequestDeduplicator? _dedupe;
@@ -148,80 +154,88 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         return _transport.StartAsync(ct);
     }
 
-    public async Task StopAsync()
+    public Task StopAsync()
     {
-        if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
-
-        // 必须在停传输之前拍照：停传输会关掉连接，OnDisconnected 随即把会话从字典里摘掉，
-        // 之后再读 _sessions 就看不到那些正在跑 handler 的会话了——它们既不会被 Complete，
-        // 也不会被排空，写入直接丢（自测 [12] 曾因此 3 次里红 2 次）。
-        var stopping = _sessions.Values.ToList();
-
-        // 先断输入再排空：transport 停了之后不会再有新帧，但每条连接的消费链
-        // 可能还有已收到的消息在跑（handler 正在 Ask Actor / 正在落库）。
-        await _transport.StopAsync().ConfigureAwait(false);
-
-        var draining = new List<Task>(stopping.Count);
-        foreach (var session in stopping)
+        lock (_stopGate)
         {
-            session.Complete();
-            draining.Add(session.Consumption);
-        }
-
-        var drainTimedOut = false;
-        if (draining.Count > 0)
-        {
-            var drained = Task.WhenAll(draining);
-            // 排空不设上限会让一个卡死的 handler 把进程停不下来；超时后带着未完成项继续关
-            if (await Task.WhenAny(drained, Task.Delay(_options.ShutdownDrainTimeout)).ConfigureAwait(false) != drained)
+            if (_stopTask is { IsCompleted: false } or { IsCompletedSuccessfully: true }) return _stopTask;
+            _stopping = true;
+            if (_draining is null)
             {
-                drainTimedOut = true;
-                Error?.Invoke(new TimeoutException(
-                    $"停服排空超时（{_options.ShutdownDrainTimeout.TotalSeconds:0.#}s），{draining.Count} 条连接的消费链未结束；" +
-                    "跳过 Actor 最终落库，避免出现「已停服」与「仍在写库」并存的窗口"));
+                // 断链会从在线表摘除 Session，但它的消费链可能仍在写状态。
+                // 只拍一次原消费链；超时后重试仍等待它们，不从已空的在线表重建。
+                _stoppingSessions = _sessions.Values.ToArray();
+                _draining = Task.WhenAll(_consumptions);
             }
-            else
-                try { await drained.ConfigureAwait(false); }
-                catch (Exception ex) { Error?.Invoke(ex); }
+            return _stopTask = StopCoreAsync();
         }
-
-        // Complete 后每个 Actor 的邮箱会排空剩余消息，再执行最终一次落库。
-        // 排空超时则不拆：此刻 handler 仍可能持有 Actor 引用在写状态，
-        // 拆掉只会让它在关闭途中抛 ObjectDisposedException，而落库本来就是脏读。
-        if (Actors is not null && !drainTimedOut) await Actors.DisposeAsync().ConfigureAwait(false);
     }
 
-    public async ValueTask DisposeAsync()
+    private async Task StopCoreAsync()
+    {
+        if (!_inputClosed)
+        {
+            await _transport.StopAsync().ConfigureAwait(false);
+            foreach (var session in _stoppingSessions!) session.Complete();
+            _stoppingSessions = null;
+            _inputClosed = true;
+        }
+
+        // WaitAsync 超时只终止本轮等待，不取消原消费链；更不能提前关闭 Actor。
+        await _draining!.WaitAsync(_options.ShutdownDrainTimeout).ConfigureAwait(false);
+        if (Actors is not null) await Actors.DisposeAsync().ConfigureAwait(false);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_stopGate)
+        {
+            if (_disposeTask is { IsCompleted: false } or { IsCompletedSuccessfully: true }) return new(_disposeTask);
+            return new(_disposeTask = DisposeCoreAsync());
+        }
+    }
+
+    private async Task DisposeCoreAsync()
     {
         await StopAsync().ConfigureAwait(false);
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await _transport.DisposeAsync().ConfigureAwait(false);
     }
 
     void ITransportSink.OnConnected(IConnection connection)
     {
-        // 连接数是这里唯一能拦的地方：超限就当场关，不建 session、不入字典。
-        // 用 Interlocked 而不是 Count：读 Count 到真正赋值之间，多条连接可以同时通过检查。
-        if (Interlocked.Increment(ref _connectionCount) > _options.MaxConnections)
+        lock (_stopGate)
         {
-            Interlocked.Decrement(ref _connectionCount);
-            Notice?.Invoke($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
-            connection.Close();
-            return;
-        }
+            if (_stopping) { connection.Close(); return; }
+            // 连接数是这里唯一能拦的地方：超限就当场关，不建 session、不入字典。
+            // 用 Interlocked 而不是 Count：读 Count 到真正赋值之间，多条连接可以同时通过检查。
+            if (Interlocked.Increment(ref _connectionCount) > _options.MaxConnections)
+            {
+                Interlocked.Decrement(ref _connectionCount);
+                Notice?.Invoke($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
+                connection.Close();
+                return;
+            }
 
-        var session = new Session(
-            this, connection, Serializers, _options.Clock, ProcessAsync,
-            _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
-            _options.MessagesPerSecondPerConnection, _options.MessageBurst);
-        session.HandlerError += (_, ex) => Error?.Invoke(ex);
-        session.Overflow += s =>
-        {
-            // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
-            Detach(s);
-            Notice?.Invoke($"连接 {s.Id} 入站队列已满（{s.InboundCapacity}），判定为慢消费者并断开");
-        };
-        _sessions[connection.Id] = session;
+            var session = new Session(
+                this, connection, Serializers, _options.Clock, ProcessAsync,
+                _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
+                _options.MessagesPerSecondPerConnection, _options.MessageBurst);
+            session.HandlerError += (_, ex) => Error?.Invoke(ex);
+            session.Overflow += s =>
+            {
+                // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
+                Detach(s);
+                Notice?.Invoke($"连接 {s.Id} 入站队列已满（{s.InboundCapacity}），判定为慢消费者并断开");
+            };
+            _sessions[connection.Id] = session;
+            _consumptions.Add(session.Consumption);
+            _ = session.Consumption.ContinueWith(task =>
+            {
+                // 失败消费链留到 Stop 报错；成功项可移除，避免随连接总数增长。
+                if (task.IsCompletedSuccessfully)
+                    lock (_stopGate) _consumptions.Remove(task);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 
     void ITransportSink.OnDisconnected(IConnection connection)
