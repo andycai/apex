@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using NexTs.Time;
 
 namespace NexTs.Sessions;
 
@@ -14,8 +15,11 @@ public sealed class PlayerSessionRegistry
 
     private readonly ConcurrentDictionary<long, Session> _byUid = new();
     private readonly ConcurrentDictionary<long, SessionTicket> _tickets = new();
+    private readonly IClock _clock;
     private long _nextTicketId;
     private int _writes;
+
+    public PlayerSessionRegistry(IClock? clock = null) => _clock = clock ?? SystemClock.Instance;
 
     /// <summary>某一代会话票：<see cref="Id"/> 是账号级的「第几次登录」，不是连接 id。</summary>
     private readonly record struct SessionTicket(long Id, DateTimeOffset ExpiresAt);
@@ -29,7 +33,7 @@ public sealed class PlayerSessionRegistry
         if (uid == 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 不能为 0");
         long id = Interlocked.Increment(ref _nextTicketId);
         _tickets[uid] = new SessionTicket(id, expiresAt);
-        SweepIfCrowded(expiresAt);
+        SweepIfCrowded(_clock.UtcNow);
         return id;
     }
 

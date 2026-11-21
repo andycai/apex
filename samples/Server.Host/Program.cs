@@ -759,6 +759,10 @@ internal static partial class Program
                 viaContainer!.LastActiveUtc, containerClock.UtcNow.UtcDateTime);
         }
 
+        await RpcIsolationAsync();
+        await RpcNestedCallAsync();
+        await RpcResponseBoundariesAsync();
+        await TicketSweepAsync();
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(_failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{_failures} 项 ==");
         return _failures == 0 ? 0 : 1;

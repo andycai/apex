@@ -18,7 +18,7 @@ public sealed class Session
 {
     private readonly IConnection _connection;
     private readonly IMessageSerializer _serializer;
-    private readonly RpcManager _rpc;
+    private readonly RpcManager _rpc = new();
     private readonly IClock _clock;
     private readonly TimeSpan _defaultRpcTimeout;
     private readonly Func<Session, InboundFrame, ValueTask> _onFrame;
@@ -29,6 +29,7 @@ public sealed class Session
     private readonly ConcurrentDictionary<string, object> _state = new();
     private readonly double _ratePerSecond;
     private readonly double _burst;
+    private readonly object _rateGate = new();
     private double _tokens;
     private long _lastRefillTicks;
     private long _throttledCount;
@@ -44,12 +45,13 @@ public sealed class Session
     public DateTime LastActiveUtc { get; private set; }
 
     /// <summary>认证后的玩家 uid；0 = 未认证。由框架持有，handler 只读。</summary>
-    public long UserId { get; private set; }
+    private long _userId;
+    public long UserId => Volatile.Read(ref _userId);
 
     public bool IsAuthenticated => UserId != 0;
 
     /// <summary>被限速丢弃的消息数；运维看这个值判断是不是有人在刷。</summary>
-    public long ThrottledCount => _throttledCount;
+    public long ThrottledCount => Interlocked.Read(ref _throttledCount);
     public Task Consumption { get; }
 
     public event Action<Session, Exception>? HandlerError;
@@ -61,7 +63,6 @@ public sealed class Session
         ServerHost server,
         IConnection connection,
         IMessageSerializer serializer,
-        RpcManager rpc,
         IClock clock,
         Func<Session, InboundFrame, ValueTask> onFrame,
         int maxFrameSize,
@@ -73,7 +74,6 @@ public sealed class Session
         Server = server;
         _connection = connection;
         _serializer = serializer;
-        _rpc = rpc;
         _clock = clock;
         LastActiveUtc = clock.UtcNow.UtcDateTime;
         _onFrame = onFrame;
@@ -115,8 +115,14 @@ public sealed class Session
         _assembler.Append(data.Span);
         while (_assembler.TryRead(out var frame))
         {
-            if (!_inbound.Writer.TryWrite(new InboundFrame(
-                    frame.Flags, frame.MsgId, frame.RequestId, frame.Payload.ToArray())))
+            var inbound = new InboundFrame(frame.Flags, frame.MsgId, frame.RequestId, frame.Payload.ToArray());
+            // 只完成等待，不执行 handler：否则 handler await CallAsync 会阻塞自己的应答。
+            if ((frame.Flags & FrameFlags.RpcResponse) != 0)
+            {
+                Server.ProcessRpcResponse(this, inbound);
+                continue;
+            }
+            if (!_inbound.Writer.TryWrite(inbound))
             {
                 // 满了就是慢消费者：断链让它自己重连，而不是把内存交给对端控制。
                 // 注意不能改成丢包——丢一帧会让后续请求永远等不到响应。
@@ -127,29 +133,48 @@ public sealed class Session
         }
     }
 
-    internal void Complete() => _inbound.Writer.TryComplete();
+    internal void Complete()
+    {
+        _inbound.Writer.TryComplete();
+        _rpc.Dispose();
+    }
+
+    internal void CompleteRpc(InboundFrame inbound)
+    {
+        if ((inbound.Flags & FrameFlags.Error) != 0)
+        {
+            var error = ErrorPayload.Decode(inbound.Payload);
+            _rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
+        }
+        else
+            _rpc.TryComplete(inbound.RequestId, inbound.MsgId,
+                _serializer.Deserialize(inbound.MsgId, inbound.Payload));
+    }
 
     /// <summary>
-    /// 令牌桶限速（0 = 不限）。只在这个连接的消费循环里调用，所以不需要锁。
+    /// 令牌桶限速（0 = 不限）。业务消费和响应快通路共享同一额度，锁保护补充与扣除。
     /// 没有它，一条连接就能用最便宜的请求把 Actor 邮箱和数据库打满。
     /// </summary>
     internal bool TryConsumeMessage()
     {
-        if (_ratePerSecond <= 0) return true;
-        var now = _clock.TimestampMs;
-        var elapsedSeconds = (now - _lastRefillTicks) / 1000.0;
-        if (elapsedSeconds > 0)
+        lock (_rateGate)
         {
-            _tokens = Math.Min(_burst, _tokens + elapsedSeconds * _ratePerSecond);
-            _lastRefillTicks = now;
+            if (_ratePerSecond <= 0) return true;
+            var now = _clock.TimestampMs;
+            var elapsedSeconds = (now - _lastRefillTicks) / 1000.0;
+            if (elapsedSeconds > 0)
+            {
+                _tokens = Math.Min(_burst, _tokens + elapsedSeconds * _ratePerSecond);
+                _lastRefillTicks = now;
+            }
+            if (_tokens >= 1)
+            {
+                _tokens -= 1;
+                return true;
+            }
+            _throttledCount++;
+            return false;
         }
-        if (_tokens >= 1)
-        {
-            _tokens -= 1;
-            return true;
-        }
-        _throttledCount++;
-        return false;
     }
 
     /// <summary>
@@ -163,7 +188,7 @@ public sealed class Session
         if (UserId == uid) return;
         if (UserId != 0)
             throw new InvalidOperationException($"连接 {Id} 已认证为 uid={UserId}，不能再改成 {uid}");
-        UserId = uid;
+        Volatile.Write(ref _userId, uid);
         State["uid"] = uid;
         LastActiveUtc = _clock.UtcNow.UtcDateTime;
     }

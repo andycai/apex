@@ -95,7 +95,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     public SerializerRegistry Serializers { get; } = new();
     public MessageRouter Router { get; }
-    public RpcManager Rpc { get; } = new();
     public List<IMessageMiddleware> Middlewares { get; } = new();
     public HotReloadHost HotReload { get; }
 
@@ -103,7 +102,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     public ActorSystem? Actors { get; }
 
     /// <summary>uid -> 当前连接，用于推送与断线重连。</summary>
-    public PlayerSessionRegistry Players { get; } = new();
+    public PlayerSessionRegistry Players { get; }
 
     public event Action<Exception>? Error;
 
@@ -117,6 +116,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     {
         _transport = transport;
         _options = options ?? new ServerOptions();
+        Players = new PlayerSessionRegistry(_options.Clock);
         if (_options.InboundQueueCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "InboundQueueCapacity 必须为正数");
         if (_options.MaxConnections <= 0)
@@ -196,7 +196,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         await StopAsync().ConfigureAwait(false);
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await _transport.DisposeAsync().ConfigureAwait(false);
-        Rpc.Dispose();
     }
 
     void ITransportSink.OnConnected(IConnection connection)
@@ -212,7 +211,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         }
 
         var session = new Session(
-            this, connection, Serializers, Rpc, _options.Clock, ProcessAsync,
+            this, connection, Serializers, _options.Clock, ProcessAsync,
             _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
             _options.MessagesPerSecondPerConnection, _options.MessageBurst);
         session.HandlerError += (_, ex) => Error?.Invoke(ex);
@@ -259,6 +258,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     void ITransportSink.OnData(IConnection connection, ReadOnlyMemory<byte> data)
     {
         if (_sessions.TryGetValue(connection.Id, out var session)) session.OnData(data);
+    }
+
+    // 传输的单读循环只处理应答；不执行中间件或业务 handler，业务仍由 Session 队列串行。
+    internal void ProcessRpcResponse(Session session, InboundFrame inbound)
+    {
+        try
+        {
+            if (!session.TryConsumeMessage()) return;
+            if (_options.RequireAuthentication && !session.IsAuthenticated && !_anonymousMsgIds.Contains(inbound.MsgId))
+                return;
+            if (inbound.Flags != FrameFlags.RpcResponse && inbound.Flags != (FrameFlags.RpcResponse | FrameFlags.Error))
+                throw new RpcProtocolException("RPC 响应标记非法");
+            session.CompleteRpc(inbound);
+        }
+        catch (Exception ex) { Error?.Invoke(ex); }
     }
 
     /// <summary>异常类型 -> 契约错误码。只有这几种是「客户端可以据此行动」的。</summary>
@@ -323,18 +337,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.Unauthorized,
                         "未认证：请先完成登录").ConfigureAwait(false);
-                return;
-            }
-
-            if ((flags & FrameFlags.RpcResponse) != 0)
-            {
-                if ((flags & FrameFlags.Error) != 0)
-                {
-                    var error = ErrorPayload.Decode(inbound.Payload);
-                    Rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
-                }
-                else
-                    Rpc.TryComplete(inbound.RequestId, inbound.MsgId, Serializers.Deserialize(inbound.MsgId, inbound.Payload));
                 return;
             }
 
