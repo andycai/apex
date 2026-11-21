@@ -50,7 +50,10 @@ internal static partial class Program
         var afterConflict = await conflictRepo.LoadAsync(StateKey.Of(key), CancellationToken.None)
             .ConfigureAwait(false);
         CheckEq("[18] 冲突时没有覆盖别人的数据", afterConflict?.State.Coins, 999L);
-        await conflictActor.StopAsync().ConfigureAwait(false);
+        Exception? finalConflict = null;
+        try { await conflictActor.StopAsync().ConfigureAwait(false); }
+        catch (StateConflictException ex) { finalConflict = ex; }
+        Check("[18] 最终落库冲突阻止停止成功", finalConflict is StateConflictException);
 
         // 版本号自身也要能挡住并发写：直接对仓储做两次同版本写入
         var rawRepo = new InMemoryStateRepository<PlayerState>();

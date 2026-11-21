@@ -3,47 +3,39 @@ using NexTs.Time;
 
 namespace NexTs.Actors;
 
-/// <summary>
-/// Actor 容器：按 ActorId 保证「一个 Id 一个邮箱」。用 Lazy 避免并发 GetOrAdd 造出多个实例。
-/// 空闲超时会 flush 后回收；进程退出 / StopAsync 会把所有 Actor 完整落库。
-/// </summary>
+/// <summary>按 ActorId 持有唯一实例，直到停止和最终落库成功后才释放所有权。</summary>
 public sealed class ActorSystem : IAsyncDisposable
 {
+    private sealed class Slot
+    {
+        public readonly Lazy<IActor> Actor;
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public int Users;
+        public TaskCompletionSource Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Slot(Func<IActor> factory) { Actor = new Lazy<IActor>(factory); Idle.SetResult(); }
+    }
+
     private readonly Func<ActorId, IClock, IActor> _factory;
-    private readonly ConcurrentDictionary<ActorId, Lazy<IActor>> _actors = new();
+    private readonly ConcurrentDictionary<ActorId, Slot> _actors = new();
     private readonly TimeSpan _idleTimeout;
     private readonly IClock _clock;
     private readonly Task _sweeper;
     private readonly CancellationTokenSource _stopCts = new();
-    private int _disposed;
+    private readonly SemaphoreSlim _stopGate = new(1, 1);
+    private readonly object _admission = new();
+    private bool _stopping;
+    private bool _disposed;
+    private bool _disposeComplete;
 
     public event Action<ActorId, Exception>? ActorError;
-
     public int Count => _actors.Count;
 
     public ActorSystem(Func<ActorId, IClock, IActor> factory, TimeSpan? idleTimeout = null, IClock? clock = null)
     {
         _factory = factory;
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
-        // 空闲判定用注入的时钟：sweeper 拿它算「多久没动」，Actor 拿它盖 LastActiveUtc。
-        // 两边同源不是靠注释维持的：时钟是工厂的必填参数（见 GetOrCreate），
-        // 宿主拿不到它就构造不出 Actor，所以不存在「忘了传，静默回落系统钟」这条路径。
         _clock = clock ?? SystemClock.Instance;
         _sweeper = SweepLoopAsync(_stopCts.Token);
-    }
-
-    private IActor GetOrCreate(ActorId id)
-    {
-        // 停服后不能再造新 Actor：否则排空完成后到进程退出之间进来的请求会凭空造出
-        // 一个永远不会被落库的实例，把状态写入黑洞。
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-        var lazy = _actors.GetOrAdd(
-            id,
-            key => new Lazy<IActor>(
-                () => _factory(key, _clock),
-                LazyThreadSafetyMode.ExecutionAndPublication));
-        return lazy.Value;
     }
 
     public async ValueTask TellAsync(ActorId id, object message, CancellationToken ct = default)
@@ -51,61 +43,77 @@ public sealed class ActorSystem : IAsyncDisposable
         {
             await actor.TellAsync(message, ct).ConfigureAwait(false);
             return true;
-        }).ConfigureAwait(false);
+        }, ct).ConfigureAwait(false);
 
     public ValueTask<TResp> AskAsync<TResp>(
         ActorId id, object message, TimeSpan? timeout = null, CancellationToken ct = default)
-        => RunAsync(id, actor => actor.AskAsync<TResp>(message, timeout, ct));
+        => RunAsync(id, actor => actor.AskAsync<TResp>(message, timeout, ct), ct);
 
-    /// <summary>
-    /// 跑一次并检查实例是否已废：激活失败的 Actor 会永久失败，留在字典里就是「这个 uid 再也用不了」，
-    /// 所以一旦确认为废就当场移出去，下一个请求重新构造、重新尝试加载状态。
-    /// </summary>
     private async ValueTask<TResult> RunAsync<TResult>(
-        ActorId id, Func<IActor, ValueTask<TResult>> operation)
+        ActorId id, Func<IActor, ValueTask<TResult>> operation, CancellationToken ct)
     {
-        var actor = GetOrCreate(id);
-        try
+        while (true)
         {
-            return await operation(actor).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            if (actor.ActivationError is not null) Evict(id, actor);
-            throw;
-        }
-    }
+            Slot slot;
+            lock (_admission)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_stopping) throw new InvalidOperationException("Actor 容器正在停止");
+                slot = _actors.GetOrAdd(id, key => new Slot(() => _factory(key, _clock)));
+            }
+            await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+            IActor actor;
+            TaskCompletionSource idle;
+            try
+            {
+                lock (_admission)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    if (_stopping) throw new InvalidOperationException("Actor 容器正在停止");
+                    if (!_actors.TryGetValue(id, out var current) || !ReferenceEquals(current, slot)) continue;
+                    actor = slot.Actor.Value;
+                    if (Interlocked.Increment(ref slot.Users) == 1)
+                        slot.Idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    idle = slot.Idle;
+                }
+            }
+            finally { slot.Gate.Release(); }
 
-    /// <summary>只踢掉「字典里那个实例正好是它」的条目；并发下可能已经被别人换掉了。</summary>
-    private void Evict(ActorId id, IActor actor)
-    {
-        if (!_actors.TryGetValue(id, out var lazy)) return;
-        try
-        {
-            if (!lazy.IsValueCreated || !ReferenceEquals(lazy.Value, actor)) return;
+            // 生命周期门只保护准入；业务等待期间不持锁，跨 Actor 调用仍可前进。
+            try { return await operation(actor).ConfigureAwait(false); }
+            finally
+            {
+                if (Interlocked.Decrement(ref slot.Users) == 0)
+                {
+                    idle.TrySetResult();
+                    if (actor.ActivationError is not null)
+                        _actors.TryRemove(new KeyValuePair<ActorId, Slot>(id, slot));
+                }
+            }
         }
-        catch (Exception) { return; }
-        // 必须拿字典里那个 lazy 实例去比：TryRemove 用引用相等，new 一个一模一样的也删不掉
-        _actors.TryRemove(new KeyValuePair<ActorId, Lazy<IActor>>(id, lazy));
     }
 
     private async Task SweepLoopAsync(CancellationToken ct)
     {
-        var interval = TimeSpan.FromTicks(Math.Max(
-            TimeSpan.FromSeconds(5).Ticks, _idleTimeout.Ticks / 2));
+        var interval = TimeSpan.FromTicks(Math.Max(TimeSpan.FromSeconds(5).Ticks, _idleTimeout.Ticks / 2));
         using var timer = new PeriodicTimer(interval);
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                var now = _clock.UtcNow.UtcDateTime;
                 foreach (var kv in _actors)
                 {
-                    if (!kv.Value.IsValueCreated) continue;
-                    if (now - kv.Value.Value.LastActiveUtc < _idleTimeout) continue;
-                    if (!_actors.TryRemove(kv.Key, out var removed)) continue;
-                    try { await removed.Value.StopAsync().ConfigureAwait(false); }
+                    var slot = kv.Value;
+                    if (!slot.Actor.IsValueCreated || !await slot.Gate.WaitAsync(0, ct).ConfigureAwait(false)) continue;
+                    try
+                    {
+                        if (Volatile.Read(ref slot.Users) != 0) continue;
+                        if (_clock.UtcNow.UtcDateTime - slot.Actor.Value.LastActiveUtc < _idleTimeout) continue;
+                        await slot.Actor.Value.StopAsync().ConfigureAwait(false);
+                        _actors.TryRemove(new KeyValuePair<ActorId, Slot>(kv.Key, slot));
+                    }
                     catch (Exception ex) { ActorError?.Invoke(kv.Key, ex); }
+                    finally { slot.Gate.Release(); }
                 }
             }
         }
@@ -114,23 +122,44 @@ public sealed class ActorSystem : IAsyncDisposable
 
     public async Task StopAllAsync()
     {
-        _stopCts.Cancel();
-        try { await _sweeper.ConfigureAwait(false); }
-        catch (OperationCanceledException) { }
-
-        foreach (var kv in _actors)
+        await _stopGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            if (!kv.Value.IsValueCreated) continue;
-            try { await kv.Value.Value.StopAsync().ConfigureAwait(false); }
-            catch (Exception ex) { ActorError?.Invoke(kv.Key, ex); }
+            lock (_admission) _stopping = true;
+            _stopCts.Cancel();
+            await _sweeper.ConfigureAwait(false);
+            var errors = new List<Exception>();
+            foreach (var kv in _actors)
+            {
+                var slot = kv.Value;
+                await slot.Gate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    await slot.Idle.Task.ConfigureAwait(false);
+                    if (slot.Actor.IsValueCreated) await slot.Actor.Value.StopAsync().ConfigureAwait(false);
+                    _actors.TryRemove(new KeyValuePair<ActorId, Slot>(kv.Key, slot));
+                }
+                catch (Exception ex) { errors.Add(ex); ActorError?.Invoke(kv.Key, ex); }
+                finally { slot.Gate.Release(); }
+            }
+            if (errors.Count != 0) throw new AggregateException("Actor 最终落库失败，保留实例以便重试", errors);
         }
-        _actors.Clear();
+        finally
+        {
+            lock (_admission) _stopping = false;
+            _stopGate.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_admission)
+        {
+            if (_disposeComplete) return;
+            _disposed = true;
+        }
+        // 失败不会标成完成；调用方修复仓储后可再次 Dispose/StopAll 重试。
         await StopAllAsync().ConfigureAwait(false);
-        _stopCts.Dispose();
+        lock (_admission) _disposeComplete = true;
     }
 }
