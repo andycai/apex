@@ -33,7 +33,7 @@ proto/
   topology.json                   kind -> zone/node 归属 + 本地身份（唯一拓扑源）
 tools/
   check_contract.py               离线严格校验 proto/msg_ids 一致性（无 .NET SDK 时的兜底）
-  check_arch.py                   架构边界：依赖方向 / 队列 / 时间源 / 落库键 / 所有权
+  check_arch.py                   架构边界：依赖方向 / 队列 / 时间源 / 零反射 / 落库键 / 所有权（9 条）
   gen_msgid.py                    给 TS / Go 客户端出常量（不再生成 .cs）
   gen_proto.sh                    多端 descriptor / csharp 生成
 src/NexTs.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator

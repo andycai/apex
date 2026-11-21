@@ -18,7 +18,7 @@ CORE = "src/NexTs.Core/"
 RULES = [
     (
         "依赖方向（Core 不 using 外部实现）",
-        r"^using (MongoDB|Google\.Protobuf)",
+        r"^\s*(?:global\s+)?using (?:static\s+)?(MongoDB|Google\.Protobuf)",
         lambda p: p.startswith(CORE),
         "只允许 Core 之外的工程引用具体实现；Core 是零依赖基底。",
     ),
@@ -30,9 +30,16 @@ RULES = [
     ),
     (
         "时间源收敛（只允许 Time/ 与 Persistence.Mongo 读墙钟）",
-        r"DateTime(?:Offset)?\.(?:Utc)?Now|DateTime\.Today|Environment\.TickCount",
+        r"DateTime(?:Offset)?\.(?:Utc)?Now|DateTime\.Today|Environment\.TickCount|Stopwatch\.GetTimestamp|\bTimeProvider\b",
         lambda p: not p.startswith((CORE + "Time/", "src/NexTs.Persistence.Mongo/")),
-        "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。本地时间比 UTC 更禁：同一份状态在两台机器上会因为时区差出小时级。",
+        "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。本地时间比 UTC 更禁；"
+        "Stopwatch/TimeProvider 一并禁——同时存在两套时间抽象，就是下一次不一致的种子。",
+    ),
+    (
+        "禁止 using static System.DateTime（裸 UtcNow 会绕过时间源规则）",
+        r"using static System\.DateTime\b",
+        lambda p: True,
+        "`using static System.DateTime` 之后写 UtcNow 不会被上面的模式命中，等于开后门。",
     ),
     (
         "零反射（禁止 Assembly.GetTypes / Activator.CreateInstance）",
@@ -45,6 +52,13 @@ RULES = [
         r"(LoadAsync|SaveAsync)\(\s*Id\.ToString\(|=\s*Id\.ToString\(\)",
         lambda p: True,
         "键格式只有一个生成点 StateKey.Of；手拼等于绕开格式契约。两步写法（先 var k = Id.ToString() 再传入）同样禁止。",
+    ),
+    (
+        "落库键参数必须是 StateKey.Of(...)（禁止插值/字面量手拼）",
+        r"(?:LoadAsync|SaveAsync)\(\s*(?!StateKey\.Of\()[^),]",
+        lambda p: p.startswith(CORE) and not p.endswith("/Persistence/IStateRepository.cs"),
+        "上一条规则只看得到 `Id.ToString()`；插值写法 `SaveAsync($\"{Id.Kind}:{Id.Key}\")` 会先被剥空字符串再漏过。"
+        "这里反过来要求第一个参数就是 StateKey.Of(——仓储接口自身定义当然除外。",
     ),
     (
         "注册表唯一写者（uid→连接 只由连接生命周期改）",
