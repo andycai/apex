@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 step() { printf '\n== %s ==\n' "$1"; }
 
 step "1/5 契约校验（proto 注释 / msg_ids.json 双向一致）"
+python3 tools/test_check_contract.py
 python3 tools/check_contract.py
 
 step "2/5 架构边界（依赖方向 / 队列 / 时间源 / 零反射 / 落库键 / 所有权）"

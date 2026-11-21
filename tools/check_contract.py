@@ -39,7 +39,7 @@ GAME_PROTO_ROOT = Path(os.environ.get(
 
 MESSAGE_RE = re.compile(r"^message\s+(\w+)\s*\{")
 ENUM_RE = re.compile(r"^enum\s+(\w+)\s*\{")
-FIELD_RE = re.compile(r"^(?:repeated\s+)?([\w.]+)\s+(\w+)\s*=\s*(\d+)\s*;")
+FIELD_RE = re.compile(r"^(?:(repeated|optional|required)\s+)?([\w.]+)\s+(\w+)\s*=\s*(\d+)\s*(?:\[[^\]]*\]\s*)?;")
 ENUM_VALUE_RE = re.compile(r"^([A-Z][A-Z0-9_]*)\s*=\s*(\d+)\s*;")
 
 
@@ -112,9 +112,9 @@ def parse_proto(path: Path = PROTO) -> tuple[dict[str, dict[str, str | None]], d
     return messages, enums
 
 
-def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str]]]:
-    """message -> [(编号, 字段名, 归一化类型)]。类型名取最后一段，跨包引用才可比。"""
-    out: dict[str, list[tuple[int, str, str]]] = {}
+def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str, str]]]:
+    """message -> [(编号, 字段名, 归一化类型, 基数/存在性)]。"""
+    out: dict[str, list[tuple[int, str, str, str]]] = {}
     current: str | None = None
     depth = 0
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -131,8 +131,8 @@ def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str]]]:
         if depth == 1:
             matched = FIELD_RE.match(line)
             if matched:
-                out[current].append((int(matched.group(3)), matched.group(2),
-                                     matched.group(1).split(".")[-1]))
+                out[current].append((int(matched.group(4)), matched.group(3),
+                                     matched.group(2).split(".")[-1], matched.group(1) or "implicit"))
         depth += line.count("{") - line.count("}")
         if depth <= 0:
             current = None
