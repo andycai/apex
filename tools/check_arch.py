@@ -30,9 +30,9 @@ RULES = [
     ),
     (
         "时间源收敛（只允许 Time/ 与 Persistence.Mongo 读墙钟）",
-        r"DateTime(Offset)?\.UtcNow|Environment\.TickCount",
+        r"DateTime(?:Offset)?\.(?:Utc)?Now|DateTime\.Today|Environment\.TickCount",
         lambda p: not p.startswith((CORE + "Time/", "src/NexTs.Persistence.Mongo/")),
-        "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。",
+        "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。本地时间比 UTC 更禁：同一份状态在两台机器上会因为时区差出小时级。",
     ),
     (
         "零反射（禁止 Assembly.GetTypes / Activator.CreateInstance）",
@@ -42,9 +42,9 @@ RULES = [
     ),
     (
         "落库键单点（禁止用 Id.ToString() 当仓储键）",
-        r"(LoadAsync|SaveAsync)\(\s*Id\.ToString\(",
+        r"(LoadAsync|SaveAsync)\(\s*Id\.ToString\(|=\s*Id\.ToString\(\)",
         lambda p: True,
-        "键格式只有一个生成点 StateKey.Of；手拼等于绕开格式契约。",
+        "键格式只有一个生成点 StateKey.Of；手拼等于绕开格式契约。两步写法（先 var k = Id.ToString() 再传入）同样禁止。",
     ),
     (
         "注册表唯一写者（uid→连接 只由连接生命周期改）",
@@ -61,6 +61,16 @@ def source_files() -> list[Path]:
         p for p in SRC.rglob("*.cs")
         if "obj" not in p.parts and "bin" not in p.parts
     ]
+
+
+def strip_block_comments(text: str) -> str:
+    """把 /* ... */ 换成同数量的换行，保留行号。
+
+    只按行剥 `//` 是不够的：块注释里的示例代码会被当成真代码判红，
+    然后人就会去把整条规则关掉。代价是「字符串里写了 /* 的行」会被误剥，
+    本仓库当前 0 处，出现时按字符串规则改写即可。
+    """
+    return re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
 
 
 def strip_comments_and_strings(line: str) -> str:
@@ -80,7 +90,8 @@ def find(pattern: str, files: list[Path], in_scope) -> list[str]:
         path = f.relative_to(ROOT).as_posix()
         if not in_scope(path):
             continue
-        for no, raw in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+        text = strip_block_comments(f.read_text(encoding="utf-8"))
+        for no, raw in enumerate(text.splitlines(), 1):
             if rx.search(strip_comments_and_strings(raw)):
                 offenders.append(f"{path}:{no}: {raw.strip()}")
     return offenders
