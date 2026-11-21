@@ -71,7 +71,7 @@ internal static class Program
         var options = new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            ActorFactory = id => new PlayerActor(id, repository, TimeSpan.FromMilliseconds(200)),
+            ActorFactory = (id, clock) => new PlayerActor(id, repository, TimeSpan.FromMilliseconds(200), clock: clock),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             AnonymousMsgIds = new[] { MsgIds.LoginReq },
         };
@@ -237,7 +237,7 @@ internal static class Program
             // 容器必须把这个废实例换掉，否则这个 uid 从此再也用不了
             var retryRepo = new BrokenRepository();
             await using var retryActors = new ActorSystem(
-                id => new PlayerActor(id, retryRepo, TimeSpan.FromSeconds(30)),
+                (id, clock) => new PlayerActor(id, retryRepo, TimeSpan.FromSeconds(30), clock: clock),
                 TimeSpan.FromSeconds(30));
             var key = ActorId.Player(-2);
             try { await retryActors.AskAsync<ProfileDto>(key, new GetProfile(), TimeSpan.FromSeconds(2),
@@ -276,7 +276,7 @@ internal static class Program
             {
                 RpcTimeout = TimeSpan.FromSeconds(5),
                 AnonymousMsgIds = new[] { MsgIds.LoginReq },
-                ActorFactory = id => new PlayerActor(id, drainRepo, TimeSpan.FromMilliseconds(100)),
+                ActorFactory = (id, clock) => new PlayerActor(id, drainRepo, TimeSpan.FromMilliseconds(100), clock: clock),
             });
             drainServer.Serializers.RegisterAll();
             drainServer.Router.RegisterGenerated();
@@ -318,7 +318,7 @@ internal static class Program
                 InboundQueueCapacity = 1,
                 RpcTimeout = TimeSpan.FromSeconds(2),
                 AnonymousMsgIds = new[] { MsgIds.LoginReq },
-                ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
+                ActorFactory = (id2, clock) => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>(), clock: clock),
             });
             slowServer.Error += ex => { lock (slowErrors) slowErrors.Add(ex.Message); };
             // 慢消费者是预期内的拒绝，走 Notice 通道（Error 只留内部异常）
@@ -405,7 +405,7 @@ internal static class Program
             var bpRepo = new InMemoryStateRepository<PlayerState>();
             await using var actors = new ActorSystem(
                 // 容量 2 是自测的重点：默认 4096 的话这条检查永远碰不到边界
-                id => new SlowActor(id, bpRepo, TimeSpan.FromMilliseconds(100), mailboxCapacity: 2),
+                (id, clock) => new SlowActor(id, bpRepo, TimeSpan.FromMilliseconds(100), mailboxCapacity: 2, clock: clock),
                 TimeSpan.FromSeconds(30));
             var id = ActorId.Player(DemoUids.Of("mailbox"));
             var tells = Enumerable.Range(0, 8)
@@ -430,7 +430,7 @@ internal static class Program
                 MaxConnections = 1,
                 RpcTimeout = TimeSpan.FromSeconds(2),
                 AnonymousMsgIds = new[] { MsgIds.LoginReq },
-                ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
+                ActorFactory = (id2, clock) => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>(), clock: clock),
             });
             capServer.Error += ex => { lock (capErrors) capErrors.Add(ex.Message); };
             capServer.Notice += text => { lock (capErrors) capErrors.Add(text); };
@@ -481,7 +481,7 @@ internal static class Program
                 AnonymousMsgIds = new[] { MsgIds.LoginReq },
                 MessagesPerSecondPerConnection = 2,
                 MessageBurst = 2,
-                ActorFactory = id2 => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>()),
+                ActorFactory = (id2, clock) => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>(), clock: clock),
             });
             rateServer.Serializers.RegisterAll();
             rateServer.Router.RegisterGenerated();
@@ -536,7 +536,7 @@ internal static class Program
                     RpcTimeout = TimeSpan.FromSeconds(2),
                     AnonymousMsgIds = new[] { MsgIds.LoginReq },
                     RequestDeduplicationWindow = window,
-                    ActorFactory = id3 => new PlayerActor(id3, dupRepo, persistInterval: TimeSpan.FromMilliseconds(60)),
+                    ActorFactory = (id3, clock) => new PlayerActor(id3, dupRepo, persistInterval: TimeSpan.FromMilliseconds(60), clock: clock),
                 });
                 dupServer.Serializers.RegisterAll();
                 dupServer.Router.RegisterGenerated();
@@ -618,7 +618,7 @@ internal static class Program
                 MaxConnections = 1,
                 InboundQueueCapacity = 2,
                 MessagesPerSecondPerConnection = 0, // 也别让限速抢先把它断掉
-                ActorFactory = id5 => new PlayerActor(id5, new InMemoryStateRepository<PlayerState>()),
+                ActorFactory = (id5, clock) => new PlayerActor(id5, new InMemoryStateRepository<PlayerState>(), clock: clock),
             });
             cap2Server.Error += ex => { lock (cap2Errors) cap2Errors.Add(ex); };
             cap2Server.Notice += text => { lock (cap2Notices) cap2Notices.Add(text); };
@@ -703,7 +703,7 @@ internal static class Program
             {
                 RpcTimeout = TimeSpan.FromSeconds(2),
                 AnonymousMsgIds = new[] { MsgIds.LoginReq },
-                ActorFactory = id7 => new PlayerActor(id7, new InMemoryStateRepository<PlayerState>()),
+                ActorFactory = (id7, clock) => new PlayerActor(id7, new InMemoryStateRepository<PlayerState>(), clock: clock),
             });
             exServer.Error += _ => { };
             exServer.Serializers.RegisterAll();
@@ -745,7 +745,7 @@ internal static class Program
                 RequireAuthentication = false,
                 MessagesPerSecondPerConnection = 2,
                 MessageBurst = 2,
-                ActorFactory = id6 => new PlayerActor(id6, new InMemoryStateRepository<PlayerState>()),
+                ActorFactory = (id6, clock) => new PlayerActor(id6, new InMemoryStateRepository<PlayerState>(), clock: clock),
             });
             hbServer.Serializers.RegisterAll();
             hbServer.Router.RegisterGenerated();
@@ -797,7 +797,7 @@ internal static class Program
             {
                 RpcTimeout = TimeSpan.FromSeconds(2),
                 AnonymousMsgIds = new[] { MsgIds.LoginReq },
-                ActorFactory = id4 => new PlayerActor(id4, rcRepo, persistInterval: TimeSpan.FromMilliseconds(60)),
+                ActorFactory = (id4, clock) => new PlayerActor(id4, rcRepo, persistInterval: TimeSpan.FromMilliseconds(60), clock: clock),
             });
             rcServer.Serializers.RegisterAll();
             rcServer.Router.RegisterGenerated();
@@ -989,14 +989,15 @@ internal static class Program
         CheckEq("[27] 落库键与其他 kind", StateKey.Of(ActorId.Room(7)), "room:7");
 
         // ── [28] 拓扑常量：kind 的归属与本地身份来自 proto/topology.json，编译期固定 ──
-        // 真正会咬人的是最后两条：代码里用了新的 ActorKind 却忘了写归属时，
-        // 路由会把 IsLocalKind 当假、ZoneOfKind 当 null——不检查就变成静默落错节点。
+        // 这两条检查钉的是「已登记 kind 的归属被删掉/改错」：那时它们变红，
+        // 而不是让 ZoneOfKind 静默返回 null（路由会把它当「不归我管」而丢掉消息）。
+        // 新增 ActorKind 仍需手工把它加进这两条——未登记的 kind 编译期无法枚举。
         CheckEq("[28] 拓扑：player 归属的 zone", Topology.ZoneOfKind(ActorId.Player(1).Kind), Topology.LocalZone);
         CheckEq("[28] 拓扑：room 归属的 node", Topology.NodeOfKind(ActorId.Room(1).Kind), Topology.LocalNode);
         Check("[28] 拓扑：未登记的 kind 不静默当本地",
             Topology.ZoneOfKind("battle") is null && !Topology.IsLocalKind("battle"),
             $"(zone={Topology.ZoneOfKind("battle") ?? "null"})");
-        Check("[28] 拓扑：已用 ActorKind 全部有归属",
+        Check("[28] 拓扑：已登记 ActorKind 且归属正确",
             Topology.Kinds.Contains(ActorId.Player(1).Kind) && Topology.Kinds.Contains(ActorId.Room(1).Kind),
             $"(kinds={string.Join(",", Topology.Kinds)})");
 
@@ -1034,6 +1035,25 @@ internal static class Program
             Check("[26] 推进时钟不影响已记录的时间戳",
                 actor.LastActiveUtc < actorClock.UtcNow.UtcDateTime);
             await actor.StopAsync().ConfigureAwait(false);
+
+            // ④ 容器 → Actor 这条缝。sweeper 用注入钟读「现在」，Actor 用注入钟盖戳；
+            // 两边不同源时，ManualClock 落后的那几个小时会让空闲回收永远不到点——
+            // 而默认 SystemClock 下完全看不出来。现在时钟是工厂的必填参数，宿主无从「忘了传」。
+            var containerClock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+            PlayerActor? viaContainer = null;
+            await using (var sys = new ActorSystem(
+                (id, clock) =>
+                {
+                    viaContainer = new PlayerActor(
+                        id, new InMemoryStateRepository<PlayerState>(), clock: clock);
+                    return viaContainer;
+                },
+                clock: containerClock))
+            {
+                await sys.AskAsync<ProfileDto>(ActorId.Player(7201), new GetProfile()).ConfigureAwait(false);
+            }
+            CheckEq("[26] 容器建出的 Actor 时间戳来自同一个注入时钟",
+                viaContainer!.LastActiveUtc, containerClock.UtcNow.UtcDateTime);
         }
 
         await server.DisposeAsync().ConfigureAwait(false);
@@ -1088,8 +1108,8 @@ internal static class Program
         private readonly TimeSpan _delay;
 
         public SlowActor(ActorId id, IStateRepository<PlayerState> repository, TimeSpan delay,
-            int mailboxCapacity = DefaultMailboxCapacity)
-            : base(id, repository, mailboxCapacity: mailboxCapacity) => _delay = delay;
+            int mailboxCapacity = DefaultMailboxCapacity, IClock? clock = null)
+            : base(id, repository, mailboxCapacity: mailboxCapacity, clock: clock) => _delay = delay;
 
         protected override async ValueTask<object?> HandleAsync(object message, CancellationToken ct)
         {

@@ -16,8 +16,12 @@ public sealed class ServerOptions
     public int MaxFrameSize { get; init; } = FrameCodec.DefaultMaxFrameSize;
     public bool AutoPong { get; init; } = true;
 
-    /// <summary>不传则服务端不带 Actor 层（纯无状态转发也能用）。</summary>
-    public Func<ActorId, IActor>? ActorFactory { get; init; }
+    /// <summary>
+    /// 不传则服务端不带 Actor 层（纯无状态转发也能用）。
+    /// 第二个参数就是 <see cref="Clock"/>：容器把时钟递给工厂，而不是让工厂自己去取——
+    /// 忘了传就是「Actor 盖的时间戳来自另一个钟」，空闲回收会静默失效或提前开火。
+    /// </summary>
+    public Func<ActorId, IClock, IActor>? ActorFactory { get; init; }
 
     /// <summary>空闲 Actor 回收时间；到期会先 flush 再移除。</summary>
     public TimeSpan ActorIdleTimeout { get; init; } = TimeSpan.FromMinutes(10);

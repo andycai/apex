@@ -9,7 +9,7 @@ namespace NexTs.Actors;
 /// </summary>
 public sealed class ActorSystem : IAsyncDisposable
 {
-    private readonly Func<ActorId, IActor> _factory;
+    private readonly Func<ActorId, IClock, IActor> _factory;
     private readonly ConcurrentDictionary<ActorId, Lazy<IActor>> _actors = new();
     private readonly TimeSpan _idleTimeout;
     private readonly IClock _clock;
@@ -21,12 +21,13 @@ public sealed class ActorSystem : IAsyncDisposable
 
     public int Count => _actors.Count;
 
-    public ActorSystem(Func<ActorId, IActor> factory, TimeSpan? idleTimeout = null, IClock? clock = null)
+    public ActorSystem(Func<ActorId, IClock, IActor> factory, TimeSpan? idleTimeout = null, IClock? clock = null)
     {
         _factory = factory;
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
-        // 空闲判定用注入的时钟：sweeper 拿它算「多久没动」，Actor 拿它盖 LastActiveUtc，
-        // 两边必须是同一个源，否则手工推进的假时钟会被 sweeper 当成没到点。
+        // 空闲判定用注入的时钟：sweeper 拿它算「多久没动」，Actor 拿它盖 LastActiveUtc。
+        // 两边同源不是靠注释维持的：时钟是工厂的必填参数（见 GetOrCreate），
+        // 宿主拿不到它就构造不出 Actor，所以不存在「忘了传，静默回落系统钟」这条路径。
         _clock = clock ?? SystemClock.Instance;
         _sweeper = SweepLoopAsync(_stopCts.Token);
     }
@@ -40,7 +41,7 @@ public sealed class ActorSystem : IAsyncDisposable
         var lazy = _actors.GetOrAdd(
             id,
             key => new Lazy<IActor>(
-                () => _factory(key),
+                () => _factory(key, _clock),
                 LazyThreadSafetyMode.ExecutionAndPublication));
         return lazy.Value;
     }

@@ -39,14 +39,15 @@ Status: implemented
 
 收益：三处钉子都是零行为变化（`SystemClock` 与原调用点逐一同源、键格式与 `ActorId.ToString()` 相等），却把「跨节点时钟」「键格式」「谁能写共享状态」从隐式约定变成可注入、可断言、可失败的契约。`[26]` 让「过了两分钟」变成一次 `ManualClock.Advance`。
 
-代价：`ActorBase` / `SignedToken` 的构造函数多了一个可选参数，`ServerOptions` 多一个 `Clock` 属性——这是对外可见的签名变化，第三方实现 `ActorBase` 的派生类需要重新编译（源码兼容，二进制不兼容，本仓库没有发布包所以无实际代价）。`check_arch.py` 的 7 条规则有维护成本：规则太松就没信号，太紧就会有人加白名单——所以每条都用「当前离线 0 处命中」校准过，且规则本身剥掉了注释与字符串字面量，避免被自己的说明文字判红。
+代价：`ActorBase` / `SignedToken` 的构造函数多了一个可选参数，`ServerOptions` 多一个 `Clock` 属性，`ServerOptions.ActorFactory` 从 `Func<ActorId, IActor>` 变成 `Func<ActorId, IClock, IActor>`——这是对外可见的签名变化，第三方实现 `ActorBase` 的派生类需要重新编译，第三方工厂需要多接一个参数（源码兼容性破坏，二进制不兼容，本仓库没有发布包所以无实际代价）。工厂带 `IClock` 而不是让 Actor 自己回落到 `SystemClock`，是因为可选参数把「忘了传」变成静默降级：`ActorSystem` 用注入钟读「现在」，Actor 却用系统钟盖戳，`ManualClock` 下会被当成「一直活跃」而永不回收（默认 `SystemClock` 下永远看不出来）。必填参数把这个错变成编译错误；`[26]` 的第四条断言走一遍容器，把这条缝钉住。`check_arch.py` 的 7 条规则有维护成本：规则太松就没信号，太紧就会有人加白名单——所以每条都用「当前离线 0 处命中」校准过，且规则本身剥掉了行注释、块注释与字符串字面量，避免被自己的说明文字判红。
 
 `ManualClock` 的 `Advance` 只向前推进（单调时间不能倒流），所以「NTP 回拨」这个场景目前**没有**测试覆盖——它是收益的动机之一，但验证它需要能伪造回拨的时钟，属于后续切片。
 
 ## 落点
 
 - `src/NexTs.Core/Time/IClock.cs`：`IClock` / `SystemClock` / `ManualClock`。
-- `src/NexTs.Core/Server/ServerHost.cs`：`ServerOptions.Clock`，传给 `Session`、`RequestDeduplicator`、`ActorSystem`。
+- `src/NexTs.Core/Server/ServerHost.cs`：`ServerOptions.Clock`，传给 `Session`、`RequestDeduplicator`、`ActorSystem`；`ServerOptions.ActorFactory` 是 `Func<ActorId, IClock, IActor>`。
+- `src/NexTs.Core/Actors/ActorSystem.cs`：`GetOrCreate` 把 `_clock` 递给工厂——时钟从容器到 Actor 的最后一跳也是显式参数。
 - `src/NexTs.Core/Actors/Actor.cs`、`src/NexTs.Core/Security/SignedToken.cs`：构造接受可选 `IClock`。
 - `src/NexTs.Core/Persistence/StateKey.cs`：唯一落库键生成点。
 - `proto/topology.json` + `src/NexTs.SourceGenerator/TopologySpec.cs` + `CodeEmitter.EmitTopology`：归属表 → `Topology.g.cs`；歧义 / 缺 `local` / `local.zone` 不存在报 NXT013。

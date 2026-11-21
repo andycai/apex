@@ -47,7 +47,7 @@
 - **重发去重的边界：** 框架只保证「同 uid + 同 MsgId + 同 RequestId」执行一次（`ServerOptions.RequestDeduplicationWindow`，默认 2 分钟，`TimeSpan.Zero` 关闭）。客户端换 RequestId 重发，框架无从判断那是重试还是新请求——那是业务幂等键，属于 handler。只缓存成功响应：失败可能是瞬时的，缓存两分钟等于让玩家反复撞同一堵墙。
 - **令牌边界：** `SignedToken` 默认宽限 10 秒（只覆盖时钟漂移，别开大——宽限期就是「已过期令牌仍可用」的时长）、最长有效期 7 天、密钥至少 32 字节。签名比对用 `FixedTimeEquals`，失败统一返回 0（不区分签名错/过期，对端不需要知道）。
 - **零反射约束：** 启动期不使用 `Assembly.GetTypes()` / `Activator`；Handler 与热更模块都由生成器产出显式 `new`，这是 Native AOT 安全的前提，不要为了少写注册代码而恢复反射扫描。
-- **时间源唯一入口：** 框架内所有「现在几点 / 过了多久」都走 `IClock`（`ServerOptions.Clock`），墙上时间与单调间隔是两个成员，不要用 `UtcNow` 代替间隔——NTP 回拨会让去重窗口与限速额度倒流。唯一例外是 `Persistence.Mongo` 的 `UpdatedAtUtc`（落库时间戳由驱动侧产生）。
+- **时间源唯一入口：** 框架内所有「现在几点 / 过了多久」都走 `IClock`（`ServerOptions.Clock`），墙上时间与单调间隔是两个成员，不要用 `UtcNow` 代替间隔——NTP 回拨会让去重窗口与限速额度倒流。时钟从容器向下的每一跳都是显式参数：`ServerOptions.ActorFactory` 的签名是 `Func<ActorId, IClock, IActor>`，`ActorSystem` 把同一个 `_clock` 递给工厂，所以 Actor 盖的 `LastActiveUtc` 与 sweeper 读的「现在」不可能异源（手工钟下这一条尤其致命：两边差出几个小时会让空闲回收静默失效）。唯一例外是 `Persistence.Mongo` 的 `UpdatedAtUtc`——它是 `MongoStateRepository` 写库时自己盖的墙钟戳，只供运维观察，不参与任何判定；改成注入会强迫每次写库都多一次时区依赖，收益为零。
 - **落库键是契约：** `StateKey.Of(ActorId)` = `kind:key`，是目前唯一的生成点，自测 `[27]` 钉住格式。`ActorId` 是领域身份，不是拓扑地址：**zone/节点不进 `ActorId`、也不是持久化分片键**（否则已落库的 `_id` 要全量迁移）。真要做跨节点路由时加只在路由层用的 `ActorAddress(ZoneId, ActorId)`，「迁服」是搬库不是改 id。
 - **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。
 - **拓扑也是编译期常量：** `proto/topology.json` 是 kind 归属（`kind → zone/node`）与「本机是谁」（`local`）的唯一数据源，生成器产出 `Topology.ZoneOfKind/NodeOfKind/IsLocalKind` 与 `LocalZone/LocalNode`。字段顺序无关，但**块不能嵌套**；一个 kind 只能归属一处（重复即 NXT013）——路由上的静默歧义比编译错误贵得多。未登记的 kind 一律 `null` / `false`，不要写成「没登记就当本地」。
