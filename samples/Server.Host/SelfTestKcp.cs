@@ -11,6 +11,16 @@ internal static partial class Program
 {
     private static async Task KcpLifecycleAsync()
     {
+        foreach (bool disposeFirst in new[] { false, true })
+        {
+            await using var terminal = new KcpServerTransport(IPAddress.Loopback, 0);
+            if (disposeFirst) await terminal.DisposeAsync(); else await terminal.StopAsync();
+            Exception? restarted = null;
+            try { await terminal.StartAsync(CancellationToken.None); }
+            catch (Exception ex) { restarted = ex; }
+            Check($"[32] {(disposeFirst ? "释放" : "停止")}未启动实例后拒绝启动且不绑定端口",
+                restarted is InvalidOperationException && terminal.BoundPort == 0);
+        }
         var budgetProbe = new KcpBudgetServer();
         bool receiveEscaped = false;
         try { budgetProbe.TickIncoming(); } catch (InvalidOperationException) { receiveEscaped = true; }
@@ -26,7 +36,13 @@ internal static partial class Program
         CheckEq("[32] KCP 尊重指定监听地址", ((IPEndPoint)underlying.LocalEndPoint).Address, IPAddress.Loopback);
 
         var received = new ConcurrentDictionary<int, byte>();
-        var client = new KcpClient(() => { }, (data, _) => received.TryAdd(BitConverter.ToInt32(data), 0),
+        int probeReceived = 0;
+        var client = new KcpClient(() => { }, (data, _) =>
+            {
+                int value = BitConverter.ToInt32(data);
+                received.TryAdd(value, 0);
+                if (value == -1) Interlocked.Increment(ref probeReceived);
+            },
             () => { }, (_, _) => { }, KcpServerTransport.DefaultConfig);
         client.Connect("127.0.0.1", (ushort)transport.BoundPort);
         using var cancel = new CancellationTokenSource();
@@ -36,7 +52,11 @@ internal static partial class Program
         });
         var connection = await sink.Connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
         // OnConnected is deliberately held on the pump thread. Send must queue instead of touching KCP here.
-        var held = connection.SendAsync(BitConverter.GetBytes(-1), CancellationToken.None).AsTask();
+        // Freeze client ACKs during saturation so the per-peer budget is exercised deterministically.
+        cancel.Cancel(); await pumping;
+        var firstPayload = new byte[1200];
+        BitConverter.GetBytes(-1).CopyTo(firstPayload, 0);
+        var held = connection.SendAsync(firstPayload, CancellationToken.None).AsTask();
         await Task.Delay(30);
         Check("[32] 发送等待泵线程消费", !held.IsCompleted);
         var queued = Enumerable.Range(0, 1023).Select(_ => connection.SendAsync(BitConverter.GetBytes(-1), CancellationToken.None).AsTask()).ToArray();
@@ -44,8 +64,24 @@ internal static partial class Program
         try { await connection.SendAsync(new byte[4], CancellationToken.None); } catch (Exception ex) { overflow = ex; }
         Check("[32] 发送命令队列满时明确失败", overflow is IOException);
         sink.Release.Set();
-        await Task.WhenAll(queued.Append(held)).WaitAsync(TimeSpan.FromSeconds(5));
-        // Let the deliberately saturated probe backlog be acknowledged before the throughput check.
+        var saturated = queued.Append(held).ToArray();
+        try { await Task.WhenAll(saturated).WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (IOException) { /* The bounded KCP backlog must reject excess commands explicitly. */ }
+        int accepted = saturated.Count(task => task.IsCompletedSuccessfully);
+        int rejected = saturated.Count(task => task.IsFaulted && task.Exception!.InnerExceptions.Count == 1
+            && task.Exception.InnerException is IOException { Message: "KCP 对端发送积压超过分片预算" });
+        Check("[32] 饱和发送全部终结且只允许明确的分片预算拒绝",
+            held.IsCompletedSuccessfully && accepted > 0 && rejected > 0 && accepted + rejected == saturated.Length);
+        using var backlogCancel = new CancellationTokenSource();
+        pumping = Task.Run(async () =>
+        {
+            while (!backlogCancel.IsCancellationRequested) { client.Tick(); await Task.Delay(1); }
+        });
+        // Let every accepted probe message reach the peer before the throughput check.
+        var backlogDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (Volatile.Read(ref probeReceived) != accepted && DateTime.UtcNow < backlogDeadline) await Task.Delay(5);
+        CheckEq("[32] 饱和阶段已接受消息全部到达", Volatile.Read(ref probeReceived), accepted);
+        // A received message precedes its ACK arriving back at the server by another pump tick.
         await Task.Delay(500);
         var sends = Enumerable.Range(0, 200).Select(i => Task.Run(async () =>
             await connection.SendAsync(BitConverter.GetBytes(i), CancellationToken.None))).ToArray();
@@ -56,13 +92,16 @@ internal static partial class Program
         connection.Close();
         await Task.WhenAll(transport.StopAsync(), transport.StopAsync()).WaitAsync(TimeSpan.FromSeconds(5));
         CheckEq("[32] 并发停止归还连接", transport.ConnectionCount, 0);
-        cancel.Cancel(); await pumping; client.Disconnect();
+        backlogCancel.Cancel(); await pumping; client.Disconnect();
         Exception? closed = null;
         try { await connection.SendAsync(new byte[4], CancellationToken.None); } catch (Exception ex) { closed = ex; }
         Check("[32] 已关闭发送明确失败", closed is not null);
 
         await using var stopping = new KcpServerTransport(IPAddress.Loopback, 0);
-        var stopSink = new KcpProbeSink();
+        var stopSink = new KcpProbeSink { ThrowOnDisconnected = true };
+        int reported = 0;
+        stopping.TransportError += _ => throw new IOException("injected error subscriber failure");
+        stopping.TransportError += _ => Interlocked.Increment(ref reported);
         stopping.Attach(stopSink); await stopping.StartAsync(CancellationToken.None);
         var stopClient = new KcpClient(() => { }, (_, _) => { }, () => { }, (_, _) => { }, KcpServerTransport.DefaultConfig);
         stopClient.Connect("127.0.0.1", (ushort)stopping.BoundPort);
@@ -74,9 +113,12 @@ internal static partial class Program
         await Task.Delay(30);
         Check("[32] 停止等待泵退出而不并发拆除", !stopped.IsCompleted);
         stopSink.Release.Set();
-        await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        Exception? stopFailure = null;
+        try { await stopped.WaitAsync(TimeSpan.FromSeconds(5)); } catch (Exception ex) { stopFailure = ex; }
+        Check("[32] 断开回调与错误订阅抛错不打断停止清理", stopFailure is null && reported == 1
+            && stopping.ConnectionCount == 0);
         Exception? pendingFailure = null;
-        try { await pending; } catch (Exception ex) { pendingFailure = ex; }
+        try { await pending.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception ex) { pendingFailure = ex; }
         Check("[32] 停止使未消费发送失败", pendingFailure is IOException);
         stopClientCancel.Cancel(); await stopClientPump; stopClient.Disconnect();
     }
@@ -99,12 +141,14 @@ internal static partial class Program
     {
         public readonly TaskCompletionSource<IConnection> Connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly ManualResetEventSlim Release = new();
+        public bool ThrowOnDisconnected;
         public void OnConnected(IConnection connection)
         {
             Connected.TrySetResult(connection);
             if (!Release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("probe release timeout");
         }
-        public void OnDisconnected(IConnection connection) { }
+        public void OnDisconnected(IConnection connection)
+        { if (ThrowOnDisconnected) throw new IOException("injected sink disconnect failure"); }
         public void OnData(IConnection connection, ReadOnlyMemory<byte> data) { }
     }
 }

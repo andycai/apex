@@ -79,7 +79,7 @@ public sealed class KcpServerTransport : ITransport
         lock (_gate)
         {
             if (_server is not null) throw new InvalidOperationException("KCP 传输已启动");
-            if (_stopped is not null) throw new InvalidOperationException("已停止的 KCP 传输不能重新启动");
+            if (_stopping || _stopped is not null) throw new InvalidOperationException("已停止的 KCP 传输不能重新启动");
             _stopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _server = new KcpServer(OnConnected, OnData, OnDisconnected, OnError, _config);
             _server.Start(_endPoint);
@@ -146,15 +146,18 @@ public sealed class KcpServerTransport : ITransport
                         catch (Exception ex) { command.Completion.TrySetException(ex); }
                     }
                 }
-                catch (Exception ex) { TransportError?.Invoke(ex); }
+                catch (Exception ex) { ReportError(ex); }
                 Thread.Sleep(2);
             }
         }
         finally
         {
-            try
+            Exception? cleanupError = null;
+            try { _server?.Stop(); }
+            catch (Exception ex) { cleanupError = ex; ReportError(ex); }
+            finally
             {
-                _server?.Stop();
+                // User callbacks must not prevent other connections or queued sends from settling.
                 foreach (var connection in _connections.Values) OnDisconnected(connection.KcpId);
                 lock (_gate)
                 {
@@ -165,9 +168,9 @@ public sealed class KcpServerTransport : ITransport
                     _stopCts!.Dispose();
                     _stopCts = null;
                 }
-                _stopped!.TrySetResult();
+                if (cleanupError is null) _stopped!.TrySetResult();
+                else _stopped!.TrySetException(cleanupError);
             }
-            catch (Exception ex) { _stopped!.TrySetException(ex); }
         }
     }
 
@@ -207,8 +210,9 @@ public sealed class KcpServerTransport : ITransport
     {
         if (_connections.TryRemove(connectionId, out KcpConnection? connection))
         {
-            connection.Sink.OnDisconnected(connection);
             connection.MarkClosed();
+            try { connection.Sink.OnDisconnected(connection); }
+            catch (Exception ex) { ReportError(ex); }
         }
     }
 
@@ -216,8 +220,18 @@ public sealed class KcpServerTransport : ITransport
     {
         // kcp2k 把协议级错误（握手失败、非法包）送到这里。连接会被它自己关掉，
         // 我们只负责上报：静默吞掉的话，线上只会看到「客户端连不上」而没有任何线索。
-        TransportError?.Invoke(new InvalidOperationException(
+        ReportError(new InvalidOperationException(
             $"KCP 连接 {connectionId} 出错（{code}）：{message}"));
+    }
+
+    private void ReportError(Exception error)
+    {
+        if (TransportError is not { } handlers) return;
+        foreach (Action<Exception> handler in handlers.GetInvocationList())
+        {
+            try { handler(error); }
+            catch { /* Diagnostics cannot take down the transport pump or its cleanup. */ }
+        }
     }
 
     // Completion means the pump copied the frame into KCP, not that the peer acknowledged it.
