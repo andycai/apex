@@ -74,8 +74,10 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
     public async Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);
+        // 先把 Value 取成局部变量再进 lambda：别让驱动去翻译「结构体的属性访问」
+        var id = key.Value;
         using var cursor = await _collection
-            .FindAsync(d => d.Id == key.Value, cancellationToken: timeout.Token)
+            .FindAsync(d => d.Id == id, cancellationToken: timeout.Token)
             .ConfigureAwait(false);
         var doc = await cursor.FirstOrDefaultAsync(timeout.Token).ConfigureAwait(false);
         return doc is null ? null : new StateEnvelope<TState>(doc.State, doc.Version);
@@ -146,7 +148,8 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
     public Task DeleteAsync(StateKey key, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);
-        return _collection.DeleteOneAsync(d => d.Id == key.Value, timeout.Token);
+        var id = key.Value;
+        return _collection.DeleteOneAsync(d => d.Id == id, timeout.Token);
     }
 
     /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>

@@ -67,7 +67,7 @@ RULES = [
 def source_files() -> list[Path]:
     # obj/ 与 bin/ 放的是生成器产物，不是人写的边界。
     # samples/ 一定在里面：宿主与探针是新增代码最容易被写下 `Assembly.GetTypes()`
-    # 或手拼落库键的地方，只扫 src/ 等于把最没纪律的那一半关在门外。
+    # 或绕开数据所有权的地方，只扫 src/ 等于把最没纪律的那一半关在门外。
     return [
         p for root in (SRC, SAMPLES) for p in root.rglob("*.cs")
         if "obj" not in p.parts and "bin" not in p.parts
@@ -98,7 +98,7 @@ def strip_comments_and_strings(line: str) -> str:
 def find(pattern: str, files: list[Path], in_scope) -> list[str]:
     r"""跨行匹配，但仍报真实行号。
 
-    逐行扫会漏掉把参数换行写开的违规（`SaveAsync(` 换行后接 `\"…\"`）——
+    逐行扫会漏掉把参数换行写开的违规（`SaveAsync(` 换行后接 `"…"`）——
     而那正是人躲避一条行长规则时最自然的写法。把剥完的行用 `\n` 拼回去再匹配，
     `\s*` 就能跨行；匹配起点换算回行号，报告位置不变。
     """
