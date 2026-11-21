@@ -13,6 +13,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
     <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
+    <ProjectReference Include="../../src/NexTs.Transport.WebSocket/NexTs.Transport.WebSocket.csproj" />
     <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
     <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
 

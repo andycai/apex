@@ -14,7 +14,9 @@ using NexTs.Rpc;
 using NexTs.Server;
 using NexTs.Sessions;
 using NexTs.Time;
+using NexTs.Transport;
 using NexTs.Transport.Tcp;
+using NexTs.Transport.WebSocket;
 
 namespace NexTs.Demo;
 
@@ -57,6 +59,9 @@ internal static partial class Program
         string? mongo = null;
         string? mongoProbe = null;
         string? probeDb = null;
+        // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket。两者帧格式逐字节相同，
+        // 换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
+        bool ws = Array.IndexOf(args, "--ws") >= 0;
         int soakSeconds = 0;
         int soakClients = 8;
         for (int i = 0; i + 1 < args.Length; i++)
@@ -97,9 +102,14 @@ internal static partial class Program
             : MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo });
         Console.WriteLine($"storage = {(mongo is null ? "InMemory" : "MongoDB")}");
 
-        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        TcpServerTransport? tcpTransport = ws ? null : new TcpServerTransport(IPAddress.Loopback, 0);
+        WebSocketServerTransport? wsTransport = ws ? new WebSocketServerTransport(IPAddress.Loopback, 0) : null;
+        ITransport transport = tcpTransport is not null ? tcpTransport : wsTransport!;
         // accept 失败不是断链：循环会退避重试，但必须留痕，否则端口在听、没人接连接也看不出来
-        transport.AcceptError += ex => Console.WriteLine($"[accept-error] {ex.GetType().Name}: {ex.Message}");
+        if (tcpTransport is not null)
+            tcpTransport.AcceptError += ex => Console.WriteLine($"[accept-error] {ex.GetType().Name}: {ex.Message}");
+        if (wsTransport is not null)
+            wsTransport.AcceptError += ex => Console.WriteLine($"[accept-error] {ex.GetType().Name}: {ex.Message}");
         var options = new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
@@ -126,7 +136,10 @@ internal static partial class Program
         server.HotReload.LoadModules(HotReloadModules.CreateAll());
 
         await server.StartAsync().ConfigureAwait(false);
-        Console.WriteLine($"listening 127.0.0.1:{transport.BoundPort}");
+        int boundPort = tcpTransport is not null ? tcpTransport.BoundPort : wsTransport!.BoundPort;
+        Console.WriteLine($"listening 127.0.0.1:{boundPort}");
+        // 端点前缀单独一行：联调装置按它拼 tcp:// 或 ws://，不用去猜传输。
+        Console.WriteLine(ws ? "transport ws path=/ws/" : "transport tcp");
 
         if (serve)
         {
@@ -157,7 +170,7 @@ internal static partial class Program
 
         const string account = "tom";
         long uid = 0;
-        using (var c1 = new FrameClient(transport.BoundPort))
+        using (var c1 = new FrameClient(boundPort))
         {
             // ── 粘包：LoginReq + Heartbeat 一次写入 ──
             var login = MakeProto(MsgIds.LoginReq, 1,
@@ -202,7 +215,7 @@ internal static partial class Program
         {
             for (int k = 0; k < 3; k++)
             {
-                var client = new FrameClient(transport.BoundPort);
+                var client = new FrameClient(boundPort);
                 await client.SendAsync(MakeProto(MsgIds.LoginReq, 300 + k,
                     Cred(account))).ConfigureAwait(false);
                 await client.WaitForAsync(
@@ -234,7 +247,7 @@ internal static partial class Program
         await Task.Delay(100).ConfigureAwait(false);
 
         // ── 断线重连：新连接登录同账号，Actor 状态还在 ──
-        using (var c2 = new FrameClient(transport.BoundPort))
+        using (var c2 = new FrameClient(boundPort))
         {
             await c2.SendAsync(MakeProto(MsgIds.LoginReq, 3,
                 Cred(account))).ConfigureAwait(false);
@@ -569,7 +582,7 @@ internal static partial class Program
             long authUid;
             // ① 未认证就发业务消息：必须被闸门拦下，handler 一次都不执行
             var before = ServerHostProbe.CoinsOf(server, DemoUids.Of(account));
-            using (var anon = new FrameClient(transport.BoundPort))
+            using (var anon = new FrameClient(boundPort))
             {
                 await anon.SendAsync(MakeProto(MsgIds.AddCoinsReq, 41, new AddCoinsReq { Delta = 99 }))
                     .ConfigureAwait(false);

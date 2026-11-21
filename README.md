@@ -47,7 +47,8 @@ src/NexTs.Core/                  零 NuGet 依赖
   Server/  HotReload/  Actors/  Persistence/
 src/NexTs.Protobuf/              唯一引用 Google.Protobuf
 src/NexTs.Persistence.Mongo/     唯一引用 MongoDB.Driver
-src/NexTs.Transport.Tcp/         最小 TCP 传输
+src/NexTs.Transport.Tcp/         最小 TCP 传输（裸字节流）
+src/NexTs.Transport.WebSocket/   最小 WebSocket 传输（HttpListener 握手，不引 ASP.NET）
 samples/Server.Host/             完整装配 + 端到端自测
   Program.cs                     装配、断言出口与需要主服务器的用例（[0]–[17] [26]）
   SelfTestRateLimit.cs           过载与限速：[19] [22] [24]
@@ -145,6 +146,7 @@ cd samples/Server.Host
 dotnet run                                  # 默认 InMemory 仓储，零外部服务
 dotnet run -- --mongo mongodb://localhost:27017   # 切 MongoDB
 dotnet run -- --serve                             # 联调模式：不跑自测，打印端口与一张演示票后一直服务
+dotnet run -- --serve --ws                        # 同上，但换 WebSocket 传输（端点 ws://127.0.0.1:PORT/ws/）
 ```
 
 `--serve` 是给游戏仓的 `tools/ci/interop.sh` 用的：端口让系统分配、票由进程内随机密钥签出，
@@ -244,5 +246,8 @@ soak（120s × 8 连接，见下）。
 用例在 `next/UnityProject/Assets/Tests/Editor/Core/InteropLoginTests.cs`（`[Explicit]`，
 登录成功 / 令牌被拒 / 跨心跳周期三条）。它证明两端说的是同一种帧，其余自测只证明本端自洽。
 
-尚未验证：TLS/握手认证、KCP/WebSocket 传输、AOT/IL2CPP、多机 / 真实网卡下的压测数字
+两种传输都可以联调：默认裸 TCP，`TRANSPORT=ws bash tools/ci/interop.sh` 走 WebSocket。
+客户端用例一行都不用改 —— 帧格式逐字节相同，换的只是字节怎么搬；这本身就是 `ITransport` 的判据。
+
+尚未验证：TLS/握手认证、KCP 传输、AOT/IL2CPP、多机 / 真实网卡下的压测数字
 （Mongo 真实实例已不在此列：`./scripts/verify_mongo.sh` 在 MongoDB 7.0 上跑过两条写入分支与并发竞争）。
