@@ -20,7 +20,7 @@ namespace NexTs.Demo;
 
 internal static class Program
 {
-    private static int _failures;
+    internal static int _failures;
 
     /// <summary>演示用的签名令牌。真实部署里密钥来自 KMS/环境变量，重启即换。</summary>
     private static readonly SignedToken Tokens = SignedToken.CreateRandom();
@@ -37,28 +37,43 @@ internal static class Program
     /// 自测的判据在这里：每条检查独立打印 PASS/FAIL，末位有失败就返回非 0。
     /// 没有它时脚本永远 exit 0，改坏任何一项都不会变红，"我跑过了"等于没跑。
     /// </summary>
-    private static void Check(string label, bool ok, string detail = "")
+    internal static void Check(string label, bool ok, string detail = "")
     {
         Console.WriteLine(ok ? $"  PASS {label}" : $"  FAIL {label} {detail}");
         if (!ok) _failures++;
     }
 
-    private static void CheckEq<T>(string label, T actual, T expected)
+    internal static void CheckEq<T>(string label, T actual, T expected)
         => Check(label, EqualityComparer<T>.Default.Equals(actual, expected),
             $"(预期 {expected}，实际 {actual})");
 
     private static async Task<int> Main(string[] args)
     {
+        // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
+        string? mongo = null;
+        string? mongoProbe = null;
+        string? probeDb = null;
+        for (int i = 0; i + 1 < args.Length; i++)
+        {
+            if (args[i] == "--mongo") mongo = args[i + 1];
+            if (args[i] == "--mongo-probe") mongoProbe = args[i + 1];
+            if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
+        }
+
+        // 仓储探针要真 mongod，所以与主自测分开跑；这条分支跑完直接返回，不建 transport
+        if (mongoProbe is not null)
+        {
+            await MongoProbe.RunAsync(mongoProbe, probeDb).ConfigureAwait(false);
+            Console.WriteLine(_failures == 0 ? "== 仓储实测通过 ==" : $"== 仓储实测失败：{_failures} 项 ==");
+            return _failures == 0 ? 0 : 1;
+        }
+
         Console.WriteLine("== NexTs v3 自测 ==");
 
         // [0] 契约自检：全部由 proto 注释 @kind / @resp 编译期推导，不是手写常量
         CheckEq("[0] ResponseOf(LoginReq)", MsgMeta.ResponseOf(MsgIds.LoginReq), MsgIds.LoginResp);
         CheckEq("[0] KindOf(ChatPush)", MsgMeta.KindOf(MsgIds.ChatPush), MessageKind.Push);
         CheckEq("[0] KindOf(BroadcastNotify)", MsgMeta.KindOf(MsgIds.BroadcastNotify), MessageKind.Notify);
-
-        string? mongo = null;
-        for (int i = 0; i + 1 < args.Length; i++)
-            if (args[i] == "--mongo") mongo = args[i + 1];
 
         // 默认零外部依赖；传 --mongo mongodb://localhost:27017 切到 MongoDB
         IStateRepository<PlayerState> repository = mongo is null

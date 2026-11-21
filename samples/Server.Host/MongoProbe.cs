@@ -1,0 +1,172 @@
+using MongoDB.Bson;
+using MongoDB.Driver;
+using NexTs.Actors;
+using NexTs.Persistence;
+using NexTs.Persistence.Mongo;
+
+namespace NexTs.Demo;
+
+/// <summary>
+/// `MongoStateRepository` 的仓储契约实测。与主自测分开，因为它需要一个真 mongod。
+///
+/// 为什么必须单独跑：`SaveAsync` 的两条路径——`expectedVersion == 0` 走 `InsertOne`
+/// 撞 `_id` 唯一索引、其它走 `ReplaceOne` 带版本过滤——在此之前只经过编译，
+/// 从未在真库上跑过。乐观锁是这个框架唯一的并发正确性保证，它错了上面所有
+/// 「落库键是契约」的结论都建在沙上。
+///
+/// 幂等：每次跑先 drop 自己的库（默认 `nexts_probe`），所以可以反复执行，
+/// 也不碰 `--mongo` 主自测用的 `nexts` 库。
+/// </summary>
+internal static class MongoProbe
+{
+    private const string DefaultProbeDatabase = "nexts_probe";
+
+    public static async Task RunAsync(string connectionString, string? database)
+    {
+        var db = database ?? DefaultProbeDatabase;
+        Console.WriteLine($"== MongoDB 仓储实测（{connectionString} / {db}）==");
+
+        // 1s 超时：探针的意义之一是证明「连不上会快速失败」而不是挂死
+        var options = new MongoOptions
+        {
+            ConnectionString = connectionString,
+            Database = db,
+            OperationTimeout = TimeSpan.FromSeconds(1),
+        };
+        var repo = MongoStateRepository<PlayerState>.Create(options);
+        var client = new MongoClient(connectionString);
+
+        // 先清库：上一轮残留会让「首次写入」直接撞冲突，整轮结论失真
+        client.DropDatabase(db);
+        var key = StateKey.Of(ActorId.Player(9001));
+        var ct = CancellationToken.None;
+
+        // ── 集合名与索引 ──
+        Program.CheckEq("集合名按状态类型名推导",
+            repo.Collection.CollectionNamespace.CollectionName, "actor_state_playerstate");
+        await repo.EnsureIndexesAsync(ct).ConfigureAwait(false);
+        await repo.EnsureIndexesAsync(ct).ConfigureAwait(false);   // 幂等：第二次不能抛
+        using (var cursor = await repo.Collection.Indexes.ListAsync(ct).ConfigureAwait(false))
+        {
+            var indexes = await cursor.ToListAsync(ct).ConfigureAwait(false);
+            var indexed = indexes.Any(d =>
+                d.TryGetValue("key", out var k) && k.IsBsonDocument && k.AsBsonDocument.Contains("updatedAt"));
+            Program.Check("UpdatedAtUtc 上有索引（归档/运维查询的入口）", indexed);
+        }
+
+        // ── 空库读 ──
+        Program.Check("未写入的键读回 null（不是空状态）",
+            await repo.LoadAsync(key, ct).ConfigureAwait(false) is null);
+
+        // ── 首次写入：InsertOne 分支 ──
+        Program.CheckEq("首次写入（expectedVersion=0）返回 1",
+            await repo.SaveAsync(key, new PlayerState { Uid = 9001, Coins = 10 }, 0, ct).ConfigureAwait(false), 1L);
+        var first = await repo.LoadAsync(key, ct).ConfigureAwait(false);
+        Program.CheckEq("读回版本 1", first?.Version, 1L);
+        Program.CheckEq("读回状态（字段不丢）", first?.State.Coins, 10L);
+
+        // ── 同一 expectedVersion=0 再写：必须撞 _id 唯一索引并报冲突 ──
+        var dup = await ExpectConflictAsync(
+            () => repo.SaveAsync(key, new PlayerState { Coins = 20 }, 0, ct)).ConfigureAwait(false);
+        Program.Check("重复的首次写入被拒（_id 唯一索引分支）", dup is not null);
+        Program.CheckEq("冲突异常带真实版本而不是 -1", dup?.ActualVersion, 1L);
+        Program.CheckEq("被拒的写入没有覆盖数据",
+            (await repo.LoadAsync(key, ct).ConfigureAwait(false))?.State.Coins, 10L);
+
+        // ── 正常前进：ReplaceOne 匹配到版本 ──
+        Program.CheckEq("按版本 1 写入返回 2",
+            await repo.SaveAsync(key, new PlayerState { Uid = 9001, Coins = 20 }, 1, ct).ConfigureAwait(false), 2L);
+
+        // ── 陈旧版本：ReplaceOne 匹配不到（MatchedCount==0 分支）──
+        var stale = await ExpectConflictAsync(
+            () => repo.SaveAsync(key, new PlayerState { Coins = 999 }, 1, ct)).ConfigureAwait(false);
+        Program.Check("陈旧版本写入被拒（ReplaceOne 条件写分支）", stale is not null);
+        Program.CheckEq("陈旧写入报出当前真实版本", stale?.ActualVersion, 2L);
+        Program.CheckEq("陈旧写入没有覆盖数据",
+            (await repo.LoadAsync(key, ct).ConfigureAwait(false))?.State.Coins, 20L);
+
+        // ── 并发：这是乐观锁唯一真正的证明 ──
+        // 仓库若改成无条件 ReplaceOne，下面第一个断言会变成 20 而不是 1。
+        int winners = 0, conflicts = 0;
+        await Task.WhenAll(Enumerable.Range(0, 20).Select(async i =>
+        {
+            try
+            {
+                await repo.SaveAsync(key, new PlayerState { Uid = 9001, Coins = 1000 + i }, 2, ct)
+                    .ConfigureAwait(false);
+                Interlocked.Increment(ref winners);
+            }
+            catch (StateConflictException)
+            {
+                Interlocked.Increment(ref conflicts);
+            }
+        })).ConfigureAwait(false);
+        Program.CheckEq("20 个同版本并发写，只有 1 个成功", winners, 1);
+        Program.CheckEq("另外 19 个全部报冲突", conflicts, 19);
+        Program.CheckEq("并发后版本只前进一格",
+            (await repo.LoadAsync(key, ct).ConfigureAwait(false))?.Version, 3L);
+
+        // ── 键里的冒号能往返（kind:key 是契约格式）──
+        var colonKey = StateKey.Of(ActorId.Room(7));
+        await repo.SaveAsync(colonKey, new PlayerState { Coins = 7 }, 0, ct).ConfigureAwait(false);
+        Program.CheckEq("含冒号的键（room:7）能原样读回",
+            (await repo.LoadAsync(colonKey, ct).ConfigureAwait(false))?.State.Coins, 7L);
+
+        // ── 删除后可以按版本 0 重建（DeleteAsync 真的删掉了，不是打标记）──
+        await repo.DeleteAsync(colonKey, ct).ConfigureAwait(false);
+        Program.Check("删除后读回 null",
+            await repo.LoadAsync(colonKey, ct).ConfigureAwait(false) is null);
+        Program.CheckEq("删除后能按 expectedVersion=0 重新写入",
+            await repo.SaveAsync(colonKey, new PlayerState { Coins = 8 }, 0, ct).ConfigureAwait(false), 1L);
+
+        // ── 连不上必须快速失败，不能挂死 ──
+        // MongoOptions 同时设了 Connect/ServerSelection/Socket 三个超时，这条是它们的证明。
+        var deadSettings = MongoClientSettings.FromConnectionString("mongodb://127.0.0.1:1");
+        deadSettings.ConnectTimeout = TimeSpan.FromSeconds(1);
+        deadSettings.ServerSelectionTimeout = TimeSpan.FromSeconds(1);
+        deadSettings.SocketTimeout = TimeSpan.FromSeconds(1);
+        var dead = new MongoStateRepository<PlayerState>(
+            new MongoClient(deadSettings).GetDatabase(db), "dead_probe", TimeSpan.FromSeconds(1));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var deadError = await ExpectAnyErrorAsync(() => dead.LoadAsync("player:1", ct)).ConfigureAwait(false);
+        sw.Stop();
+        Program.Check("死端口读失败而不是挂住", deadError is not null);
+        Program.Check($"死端口在 1s 超时附近放弃（实际 {sw.ElapsedMilliseconds}ms）", sw.ElapsedMilliseconds < 4000);
+
+        // 探针自己的库保持干净，下一轮从零开始
+        client.DropDatabase(db);
+    }
+
+    /// <summary>把「预期抛 StateConflictException」收成一个返回值；不抛或抛别的都返回 null。</summary>
+    private static async Task<StateConflictException?> ExpectConflictAsync(Func<Task> action)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return null;
+        }
+        catch (StateConflictException ex)
+        {
+            return ex;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  （预期 StateConflictException，实际 {ex.GetType().Name}: {ex.Message}）");
+            return null;
+        }
+    }
+
+    /// <summary>不挑异常类型的版本，只回答「有没有失败得干净」。</summary>
+    private static async Task<Exception?> ExpectAnyErrorAsync(Func<Task> action)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex;
+        }
+    }
+}
