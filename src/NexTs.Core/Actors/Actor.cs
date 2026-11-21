@@ -62,14 +62,16 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     protected ActorBase(
         ActorId id,
         IStateRepository<TState> repository,
+        IClock clock,
         TimeSpan? persistInterval = null,
         TimeSpan? askTimeout = null,
-        int mailboxCapacity = DefaultMailboxCapacity,
-        IClock? clock = null)
+        int mailboxCapacity = DefaultMailboxCapacity)
     {
         Id = id;
         _repository = repository;
-        _clock = clock ?? SystemClock.Instance;
+        // 没有 `?? SystemClock.Instance`：可选参数会把「宿主忘了把时钟传下来」
+        // 变成一次静默降级，而静默降级只在手工钟下暴露——那正是没人测的那条路径。
+        _clock = clock;
         LastActiveUtc = _clock.UtcNow.UtcDateTime;
         _persistInterval = persistInterval ?? TimeSpan.FromSeconds(5);
         _askTimeout = askTimeout ?? TimeSpan.FromSeconds(5);
