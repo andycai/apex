@@ -391,12 +391,14 @@ internal static class Program
                 try
                 {
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    await flooder.ReadAsync(cts.Token).ConfigureAwait(false);
+                    // 必须读到 EOF，不能只读一帧：灌包期间服务端已经回了若干响应，
+                    // 第一帧一定是数据帧——读一帧就下结论会让这条检查假红。
+                    while (true) await flooder.ReadAsync(cts.Token).ConfigureAwait(false);
                 }
                 catch (EndOfStreamException) { closedByServer = true; }
                 catch (IOException) { closedByServer = true; }
                 catch (SocketException) { closedByServer = true; }
-                catch (OperationCanceledException) { }  // 还在被读：没关
+                catch (OperationCanceledException) { }  // 3s 内没读到 EOF：连接还在
             }
             Check("[15] 慢消费者连接被服务端关闭", closedByServer, "(客户端仍可读 = 半死连接)");
             flooder.Dispose();
