@@ -95,7 +95,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     public SerializerRegistry Serializers { get; } = new();
     public MessageRouter Router { get; }
-    public RpcManager Rpc { get; } = new();
     public List<IMessageMiddleware> Middlewares { get; } = new();
     public HotReloadHost HotReload { get; }
 
@@ -196,7 +195,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         await StopAsync().ConfigureAwait(false);
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await _transport.DisposeAsync().ConfigureAwait(false);
-        Rpc.Dispose();
     }
 
     void ITransportSink.OnConnected(IConnection connection)
@@ -212,7 +210,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         }
 
         var session = new Session(
-            this, connection, Serializers, Rpc, _options.Clock, ProcessAsync,
+            this, connection, Serializers, _options.Clock, ProcessAsync,
             _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
             _options.MessagesPerSecondPerConnection, _options.MessageBurst);
         session.HandlerError += (_, ex) => Error?.Invoke(ex);
@@ -328,13 +326,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
             if ((flags & FrameFlags.RpcResponse) != 0)
             {
-                if ((flags & FrameFlags.Error) != 0)
-                {
-                    var error = ErrorPayload.Decode(inbound.Payload);
-                    Rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
-                }
-                else
-                    Rpc.TryComplete(inbound.RequestId, inbound.MsgId, Serializers.Deserialize(inbound.MsgId, inbound.Payload));
+                session.CompleteRpc(inbound);
                 return;
             }
 

@@ -40,6 +40,8 @@ public sealed class RpcManager : IDisposable
 
     private readonly ConcurrentDictionary<int, Pending> _pending = new();
     private int _seq;
+    private readonly object _lifecycle = new();
+    private bool _disposed;
 
     /// <summary>RequestId 跳过 0（0 保留给 Notify / 心跳）。</summary>
     public int NextRequestId()
@@ -52,31 +54,35 @@ public sealed class RpcManager : IDisposable
     public Task<object> Register(
         int requestId, TimeSpan timeout, CancellationToken callerToken, int expectedMsgId = 0)
     {
-        var pending = new Pending { ExpectedMsgId = expectedMsgId };
-        if (!_pending.TryAdd(requestId, pending))
-            throw new InvalidOperationException($"重复的 RequestId: {requestId}");
-
-        pending.Timer = new Timer(
-            static state =>
-            {
-                var (owner, id, _) = ((RpcManager, int, Pending))state!;
-                owner.TryFail(id, new TimeoutException($"RPC 请求 {id} 超时"));
-            },
-            (this, requestId, pending),
-            timeout,
-            Timeout.InfiniteTimeSpan);
-
-        if (callerToken.CanBeCanceled)
+        lock (_lifecycle)
         {
-            pending.CallerReg = callerToken.Register(
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var pending = new Pending { ExpectedMsgId = expectedMsgId };
+            if (!_pending.TryAdd(requestId, pending))
+                throw new InvalidOperationException($"重复的 RequestId: {requestId}");
+
+            pending.Timer = new Timer(
                 static state =>
                 {
                     var (owner, id, _) = ((RpcManager, int, Pending))state!;
-                    owner.TryFail(id, new OperationCanceledException("RPC 被取消"));
+                    owner.TryFail(id, new TimeoutException($"RPC 请求 {id} 超时"));
                 },
-                (this, requestId, pending));
+                (this, requestId, pending),
+                timeout,
+                Timeout.InfiniteTimeSpan);
+
+            if (callerToken.CanBeCanceled)
+            {
+                pending.CallerReg = callerToken.Register(
+                    static state =>
+                    {
+                        var (owner, id, _) = ((RpcManager, int, Pending))state!;
+                        owner.TryFail(id, new OperationCanceledException("RPC 被取消"));
+                    },
+                    (this, requestId, pending));
+            }
+            return pending.Tcs.Task;
         }
-        return pending.Tcs.Task;
     }
 
     /// <summary>
@@ -104,6 +110,11 @@ public sealed class RpcManager : IDisposable
 
     public void Dispose()
     {
+        lock (_lifecycle)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
         foreach (var kv in _pending)
             TryFail(kv.Key, new ObjectDisposedException(nameof(RpcManager)));
     }

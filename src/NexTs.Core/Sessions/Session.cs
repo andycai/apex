@@ -18,7 +18,7 @@ public sealed class Session
 {
     private readonly IConnection _connection;
     private readonly IMessageSerializer _serializer;
-    private readonly RpcManager _rpc;
+    private readonly RpcManager _rpc = new();
     private readonly IClock _clock;
     private readonly TimeSpan _defaultRpcTimeout;
     private readonly Func<Session, InboundFrame, ValueTask> _onFrame;
@@ -61,7 +61,6 @@ public sealed class Session
         ServerHost server,
         IConnection connection,
         IMessageSerializer serializer,
-        RpcManager rpc,
         IClock clock,
         Func<Session, InboundFrame, ValueTask> onFrame,
         int maxFrameSize,
@@ -73,7 +72,6 @@ public sealed class Session
         Server = server;
         _connection = connection;
         _serializer = serializer;
-        _rpc = rpc;
         _clock = clock;
         LastActiveUtc = clock.UtcNow.UtcDateTime;
         _onFrame = onFrame;
@@ -127,7 +125,23 @@ public sealed class Session
         }
     }
 
-    internal void Complete() => _inbound.Writer.TryComplete();
+    internal void Complete()
+    {
+        _inbound.Writer.TryComplete();
+        _rpc.Dispose();
+    }
+
+    internal void CompleteRpc(InboundFrame inbound)
+    {
+        if ((inbound.Flags & FrameFlags.Error) != 0)
+        {
+            var error = ErrorPayload.Decode(inbound.Payload);
+            _rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
+        }
+        else
+            _rpc.TryComplete(inbound.RequestId, inbound.MsgId,
+                _serializer.Deserialize(inbound.MsgId, inbound.Payload));
+    }
 
     /// <summary>
     /// 令牌桶限速（0 = 不限）。只在这个连接的消费循环里调用，所以不需要锁。
