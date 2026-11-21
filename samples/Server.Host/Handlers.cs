@@ -16,10 +16,10 @@ internal static class ActorsOf
 }
 
 // v3：attribute 只写 MsgId。ResponseMsgId 由生成器从 proto 注释 @resp 推导（MsgMeta.ResponseOf），
-//     返回类型 LoginResp 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
+//     返回类型 LoginRes 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
 //     写错 MsgId / 泛型 / 响应配对，生成器直接报 NXT006~NXT008，编译不过。
 [MessageHandler(MsgIds.LoginReq)]
-public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginResp>
+public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
 {
     /// <summary>
     /// 凭据由宿主注入（示例用 SignedToken）。这里绝不拿 req.Account 直接当 uid：
@@ -27,13 +27,16 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginResp>
     /// </summary>
     public static Func<string, long>? VerifyCredential { get; set; }
 
-    public override async ValueTask<LoginResp> HandleAsync(Session session, LoginReq req, CancellationToken ct)
+    public override async ValueTask<LoginRes> HandleAsync(Session session, LoginReq req, CancellationToken ct)
     {
         var verify = VerifyCredential
             ?? throw new InvalidOperationException("宿主未配置凭据校验器（LoginHandler.VerifyCredential）");
 
         long uid = verify(req.Token);
-        if (uid == 0) return new LoginResp { Code = ErrorCodes.Unauthorized };
+        // 失败走业务错误字段（ErrorCode.TokenExpired），不是框架 401：
+        // 「令牌被拒」是登录业务能表达的状态，客户端据此提示重新授权；
+        // 框架层 401 留给「没登录就发业务消息」那种闸门拒绝。
+        if (uid == 0) return new LoginRes { Error = ErrorCode.TokenExpired };
 
         // 登录也走 Actor：串行累加 LoginCount，避免同一账号并发登录计数错乱
         await ActorsOf.Get(session)
@@ -43,20 +46,21 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginResp>
         // 重连时覆盖旧绑定；旧连接断开事件会比引用，不会误踢这个新连接
         session.Server.CompleteLogin(session, uid);
         Console.WriteLine($"[handler] login account={req.Account} uid={uid}");
-        return new LoginResp { Code = 0, Uid = uid };
+        // session 票与 protocol_version 校验属后续切片（契约字段已在，服务端暂不发）。
+        return new LoginRes { PlayerId = uid };
     }
 }
 
 [MessageHandler(MsgIds.GetProfileReq)]
-public sealed class GetProfileHandler : MessageHandlerBase<GetProfileReq, GetProfileResp>
+public sealed class GetProfileHandler : MessageHandlerBase<GetProfileReq, GetProfileRes>
 {
-    public override async ValueTask<GetProfileResp> HandleAsync(
+    public override async ValueTask<GetProfileRes> HandleAsync(
         Session session, GetProfileReq req, CancellationToken ct)
     {
         var profile = await ActorsOf.Get(session)
             .AskAsync<ProfileDto>(ActorId.Player(req.Uid), new GetProfile(), ct: ct)
             .ConfigureAwait(false);
-        return new GetProfileResp
+        return new GetProfileRes
         {
             Code = 0,
             Nickname = profile.Nickname,
@@ -67,18 +71,18 @@ public sealed class GetProfileHandler : MessageHandlerBase<GetProfileReq, GetPro
 }
 
 [MessageHandler(MsgIds.AddCoinsReq)]
-public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsResp>
+public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsRes>
 {
-    public override async ValueTask<AddCoinsResp> HandleAsync(
+    public override async ValueTask<AddCoinsRes> HandleAsync(
         Session session, AddCoinsReq req, CancellationToken ct)
     {
         long uid = ActorsOf.UidOf(session);
-        if (uid == 0) return new AddCoinsResp { Code = 401 }; // 未登录
+        if (uid == 0) return new AddCoinsRes { Code = 401 }; // 未登录
 
         var result = await ActorsOf.Get(session)
             .AskAsync<CoinsDto>(ActorId.Player(uid), new AddCoins(req.Delta), ct: ct)
             .ConfigureAwait(false);
-        return new AddCoinsResp { Code = 0, Coins = result.Coins };
+        return new AddCoinsRes { Code = 0, Coins = result.Coins };
     }
 }
 

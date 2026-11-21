@@ -34,7 +34,7 @@ proto/
 tools/
   check_contract.py               离线严格校验 proto/msg_ids 一致性（无 .NET SDK 时的兜底）
   check_arch.py                   架构边界：依赖方向 / 队列 / 时间源 / 零反射 / 所有权（7 条，src + samples）
-  gen_msgid.py                    给 TS / Go 客户端出常量（不再生成 .cs）
+  gen_msgid.py                    给 TS / Go 出常量，`--csharp DIR` 给 Unity 客户端出 MsgIds.cs / MsgMeta.cs
   gen_proto.sh                    多端 descriptor / csharp 生成
 src/NexTs.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator
   NexTsGenerator.cs              符号采集 + 诊断编排
@@ -61,19 +61,35 @@ samples/Server.Host/             完整装配 + 端到端自测
 ## 契约写法
 
 ```proto
-// @kind rpc_req @resp LoginResp
-message LoginReq  { string account = 1; }
-// @kind rpc_resp
-message LoginResp { int32 code = 1; }
-// @kind push
-message ChatPush  { string text = 1; }
+// @kind rpc_req @resp LoginRes @range Login
+message LoginReq { string account = 1; string token = 2; string app_version = 3; }
+// @kind rpc_resp @range Login
+message LoginRes { string session = 1; int64 player_id = 2; ErrorCode error = 3; }
+// @kind push @range Demo
+message ChatPush { string text = 1; }
 ```
 
 ```json
-{ "proto_messages": [ { "id": "0x1001", "name": "LoginReq" }, ... ] }
+{
+  "contract_version": 1,
+  "ranges": { "System": [10000, 10999], "Login": [11000, 11999], "Demo": [18000, 18999] },
+  "proto_messages": [ { "id": "11001", "name": "LoginReq" }, ... ]
+}
 ```
 
 `.proto` 管语义、json 管编号，**两边都不重复对方的信息**。生成器会把它们交叉校验，任何一处漏改都会变成编译错误：
+
+### 号段与契约版本
+
+编号按十进制写，且必须落在 `ranges` 声明的号段内——`check_contract.py` 会拒绝越段编号与重叠号段，「新消息随手用个没人用过的号」这种漂移当场变红。号段是**跨仓共用**的：`Login 11000-11999` 在游戏端与这里指同一批号，`Demo 18000-18999` 是服务端示范消息的私有段。
+
+单看「编号落在某段里」还不够：把 `LoginReq` 塞进 Quest 段不会撞重号，语义却已经错位。所以每条 message 还要用 `@range <段名>` 声明归属，校验器会比对「声明的段」与「编号实际落进去的段」。
+
+`contract_version` 进登录握手：客户端带上它，服务端版本不符就拒绝并说明双方版本，避免「连得上但字段全错」。
+
+### 登录契约的所有权在游戏端
+
+`LoginReq` / `LoginRes` / `ErrorCode` 是游戏（`next` 仓库）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 会逐字段比对形状与枚举值；单独检出 `nexts` 时它明确打印 skip 并给原因。这是「配错不会让任何东西变红，只会让请求超时」的对策。
 
 | 诊断 | 含义 |
 |---|---|
@@ -94,8 +110,10 @@ message ChatPush  { string text = 1; }
 只有 Python 的环境先跑契约校验（构建需要 .NET 8+ SDK）：
 
 ```bash
-python3 tools/check_contract.py          # 严格校验 + 打印 @resp 配对与 kind 分布
+python3 tools/check_contract.py          # 严格校验 + 号段 + 跨仓登录契约比对
 python3 tools/gen_msgid.py               # 生成 generated/msg_ids.ts / .go
+python3 tools/gen_msgid.py --csharp ../next/UnityProject/Assets/Game.HotUpdate/Proto/Gen \
+        --namespace Game.HotUpdate.Proto # 给 Unity 客户端出常量（产物入库）
 ```
 
 ## 装配（Program.cs）
@@ -108,10 +126,10 @@ server.HotReload.LoadModules(HotReloadModules.CreateAll()); // 生成：显式 n
 
 // handler 只需写 MsgId，响应类型与配对全自动
 [MessageHandler(MsgIds.LoginReq)]
-public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginResp>
+public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
 {
-    public override async ValueTask<LoginResp> HandleAsync(Session s, LoginReq req, CancellationToken ct)
-        => new LoginResp { Code = 0, Uid = 42 };
+    public override async ValueTask<LoginRes> HandleAsync(Session s, LoginReq req, CancellationToken ct)
+        => new LoginRes { PlayerId = 42 };
 }
 
 // 发消息不再手写 MsgId + FrameFlags

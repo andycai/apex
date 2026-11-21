@@ -195,8 +195,10 @@ internal sealed class ContractSpec
         return line.Substring(start, i - start);
     }
 
+    // 编号接受十进制与 0x 十六进制两种写法：业务号段是十进制语义（11001 = Login 段的 1 号），
+    // 强逼所有人把 11001 写成 0x2AF9 只会让人用计算器去改号表。
     private static readonly Regex EntryRegex = new(
-        @"\{\s*""id""\s*:\s*""(0x[0-9A-Fa-f]+)""\s*,\s*""name""\s*:\s*""(\w+)""(?:\s*,\s*""kind""\s*:\s*""(\w+)"")?(?:\s*,\s*""resp""\s*:\s*""(\w+)"")?\s*\}",
+        @"\{\s*""id""\s*:\s*""(0x[0-9A-Fa-f]+|[0-9]+)""\s*,\s*""name""\s*:\s*""(\w+)""(?:\s*,\s*""kind""\s*:\s*""(\w+)"")?(?:\s*,\s*""resp""\s*:\s*""(\w+)"")?\s*\}",
         RegexOptions.Compiled);
 
     private static readonly Regex BlockRegex = new(
@@ -222,7 +224,10 @@ internal sealed class ContractSpec
             foreach (Match m in EntryRegex.Matches(block.Groups[2].Value))
             {
                 var name = m.Groups[2].Value;
-                int id = int.Parse(m.Groups[1].Value.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                var rawId = m.Groups[1].Value;
+                int id = rawId.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? int.Parse(rawId.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
+                    : int.Parse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture);
                 result[name] = new MsgEntry
                 {
                     Name = name,

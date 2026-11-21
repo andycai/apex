@@ -40,8 +40,8 @@ internal static partial class Program
             {
                 await dup.SendAsync(MakeProto(MsgIds.LoginReq, 70, Cred("replay"))).ConfigureAwait(false);
                 var login = await dup.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 70, "replay login").ConfigureAwait(false);
-                replayUid = LoginResp.Parser.ParseFrom(login.Payload.ToArray()).Uid;
+                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 70, "replay login").ConfigureAwait(false);
+                replayUid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
                 var payload = new AddCoinsReq { Delta = 1 };
                 await dup.SendAsync(MakeProto(MsgIds.AddCoinsReq, 71, payload)).ConfigureAwait(false);
@@ -51,14 +51,14 @@ internal static partial class Program
                 int secondReqId = sameRequestId ? 71 : 72;
                 await dup.SendAsync(MakeProto(MsgIds.AddCoinsReq, secondReqId, payload)).ConfigureAwait(false);
                 var second = await dup.WaitForAsync(
-                    f => f.RequestId == secondReqId && f.MsgId == MsgIds.AddCoinsResp, "second add").ConfigureAwait(false);
+                    f => f.RequestId == secondReqId && f.MsgId == MsgIds.AddCoinsRes, "second add").ConfigureAwait(false);
 
                 // 只有去重开着时「两次响应相同」才成立；关掉去重那条是负向对照
                 if (sameRequestId && window > TimeSpan.Zero)
                     Check("[20] 重发拿到的是第一次的响应字节",
                         first.Payload.Span.SequenceEqual(second.Payload.Span),
-                        $"(first={AddCoinsResp.Parser.ParseFrom(first.Payload.ToArray()).Coins}, " +
-                        $"second={AddCoinsResp.Parser.ParseFrom(second.Payload.ToArray()).Coins})");
+                        $"(first={AddCoinsRes.Parser.ParseFrom(first.Payload.ToArray()).Coins}, " +
+                        $"second={AddCoinsRes.Parser.ParseFrom(second.Payload.ToArray()).Coins})");
             }
             await dupServer.DisposeAsync().ConfigureAwait(false);
             await Task.Delay(150).ConfigureAwait(false); // 等最后一次落库
@@ -97,12 +97,12 @@ internal static partial class Program
             using var rc = new FrameClient(rcTransport.BoundPort);
             await rc.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("reconnect"))).ConfigureAwait(false);
             var login = await rc.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginResp && f.RequestId == 1, "rc login").ConfigureAwait(false);
-            rcUid = LoginResp.Parser.ParseFrom(login.Payload.ToArray()).Uid;
+                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "rc login").ConfigureAwait(false);
+            rcUid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
             // 两条连接都用 RequestId = 2 发同一条 +1：这是两次真实的加币
             await rc.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
-            await rc.WaitForAsync(f => f.RequestId == 2 && f.MsgId == MsgIds.AddCoinsResp, "rc add").ConfigureAwait(false);
+            await rc.WaitForAsync(f => f.RequestId == 2 && f.MsgId == MsgIds.AddCoinsRes, "rc add").ConfigureAwait(false);
         }
 
         await rcServer.DisposeAsync().ConfigureAwait(false);
@@ -125,14 +125,14 @@ internal static partial class Program
         exServer.Serializers.RegisterAll();
         exServer.Router.RegisterGenerated();
         // 在生成注册之后覆盖：AddCoinsReq 必定炸
-        exServer.Router.Register(MsgIds.AddCoinsReq, new ExplodingHandler(), MsgIds.AddCoinsResp);
+        exServer.Router.Register(MsgIds.AddCoinsReq, new ExplodingHandler(), MsgIds.AddCoinsRes);
         await exServer.StartAsync().ConfigureAwait(false);
 
         using (var exClient = new FrameClient(exTransport.BoundPort))
         {
             await exClient.SendAsync(MakeProto(MsgIds.LoginReq, 80, Cred("explode"))).ConfigureAwait(false);
             await exClient.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginResp && f.RequestId == 80, "ex login").ConfigureAwait(false);
+                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 80, "ex login").ConfigureAwait(false);
 
             await exClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 81, new AddCoinsReq { Delta = 1 }))
                 .ConfigureAwait(false);

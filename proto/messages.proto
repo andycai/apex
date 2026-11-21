@@ -6,67 +6,108 @@ option csharp_namespace = "NexTs.Demo.Proto";
 
 // ─────────────────────────────────────────────────────────────
 // 注释即路由语义（由 Roslyn Source Generator 在编译期解析）。
-// 标记写法：紧邻 message 的注释行里写 kind=... 与 resp=... 的真实标记（见下方各消息）。
-//   kind=rpc_req  + resp=XxxResp  → 生成 CallXxxAsync()，自动带 RpcRequest + 配对响应
-//   kind=rpc_resp                 → 注册响应解析器，不能单独发请求
-//   kind=notify                   → 客户端 → 服务端单向，生成 SendXxxAsync()
-//   kind=push                     → 服务端 → 客户端单向，生成 PushXxxAsync()
-//   kind=internal                 → 不走 MsgId 路由（如心跳帧），仅注册解析器
+// 标记写法：紧邻 message 的注释行里写 @kind 与 @resp 的真实标记（见下方各消息）。
+//   @kind rpc_req  + @resp XxxRes  → 客户端可 Call，服务端按 @resp 自动组回包
+//   @kind rpc_resp                 → 注册响应解析器，不能单独发请求
+//   @kind notify                   → 客户端 → 服务端单向
+//   @kind push                     → 服务端 → 客户端单向
+//   @kind internal                 → 不走 MsgId 路由，仅注册解析器
 // 严禁只改注释不改 msg_ids.json / 只改编号不改注释：check_contract.py 与生成器都会校验。
 // 字段编号一旦发布只增不改；废弃字段用 reserved，别复用编号。
 // proto 类只做网络 DTO，不要当 MongoDB 文档 / Actor 状态用。
+//
+// 号段（与 msg_ids.json 的 ranges 一致，业务号统一十进制）：
+//   System 10000-10999  会话内部（心跳走 FrameFlags.Heartbeat，不占号）
+//   Login  11000-11999  登录，与游戏端同名同号同形状
+//   Demo   18000-18999  本仓库示范用的其余消息，游戏端不会用到
+//
+// 登录契约的所有权归游戏（`next` 仓库）：LoginReq / LoginRes 的字段名、编号、类型
+// 以游戏端 `UnityProject/Assets/Proto/login/login.proto` 为准，本文件是它的对端副本。
+// `tools/check_contract.py` 会在两仓并列检出时逐字段比对，形状漂移当场变红。
 // ─────────────────────────────────────────────────────────────
 
-// @kind rpc_req @resp LoginResp
+// 错误码。与游戏端 next.common.ErrorCode 逐值对齐（线上是 varint，类型名不参与编码，
+// 但值一旦分叉，客户端就会把「登录已过期」显示成「请求无效」）。
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+
+  // 通用
+  ERROR_CODE_INVALID_REQUEST = 1;
+  ERROR_CODE_SERVER_BUSY = 2;
+
+  // 会话
+  ERROR_CODE_NOT_LOGGED_IN = 1001;
+  ERROR_CODE_TOKEN_EXPIRED = 1002;
+  ERROR_CODE_KICKED = 1003;
+}
+
+// ── 登录（契约归游戏端，字段只增不改） ──
+
+// @kind rpc_req @resp LoginRes @range Login
 message LoginReq {
+  // 账号标识。渠道登录时是渠道返回的 open id。
   string account = 1;
-  string token   = 2;
+
+  // 渠道令牌。服务器用它向渠道校验，客户端不做任何解释。
+  string token = 2;
+
+  // 客户端版本，用于服务器判断是否需要强更。
+  string app_version = 3;
 }
 
-// @kind rpc_resp
-message LoginResp {
-  int32 code = 1;
-  int64 uid  = 2;
+// @kind rpc_resp @range Login
+message LoginRes {
+  // 会话令牌。后续请求的鉴权凭据。
+  string session = 1;
+
+  // 服务器分配的玩家 id。
+  int64 player_id = 2;
+
+  // 失败时的错误码；成功时为 ERROR_CODE_UNSPECIFIED。
+  ErrorCode error = 3;
 }
 
-// @kind push
+// @kind push @range Login
+message LoginPush {
+  // 服务端主动下发的登录态变化（顶号 / 过期踢下线）。
+  ErrorCode error = 1;
+}
+
+// ── 本仓库示范用的消息（Demo 段，游戏端不参与） ──
+
+// @kind push @range Demo
 message ChatPush {
   string text     = 1;
   int64  from_uid = 2;
 }
 
-// @kind internal
-message Heartbeat {
-  int64 client_time_ms = 1;
-}
-
 // ── 玩家 Actor 的网络契约 ──
 
-// @kind rpc_req @resp GetProfileResp
+// @kind rpc_req @resp GetProfileRes @range Demo
 message GetProfileReq {
   int64 uid = 1;
 }
 
-// @kind rpc_resp
-message GetProfileResp {
+// @kind rpc_resp @range Demo
+message GetProfileRes {
   int32  code     = 1;
   string nickname = 2;
   int32  level    = 3;
   int64  coins    = 4;
 }
 
-// @kind rpc_req @resp AddCoinsResp
+// @kind rpc_req @resp AddCoinsRes @range Demo
 message AddCoinsReq {
   int64 delta = 1;
 }
 
-// @kind rpc_resp
-message AddCoinsResp {
+// @kind rpc_resp @range Demo
+message AddCoinsRes {
   int32 code  = 1;
   int64 coins = 2;
 }
 
-// @kind notify
+// @kind notify @range Demo
 message BroadcastNotify {
   string text = 1;
 }

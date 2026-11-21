@@ -83,7 +83,7 @@ internal static partial class Program
         Console.WriteLine("== NexTs v3 自测 ==");
 
         // [0] 契约自检：全部由 proto 注释 @kind / @resp 编译期推导，不是手写常量
-        CheckEq("[0] ResponseOf(LoginReq)", MsgMeta.ResponseOf(MsgIds.LoginReq), MsgIds.LoginResp);
+        CheckEq("[0] ResponseOf(LoginReq)", MsgMeta.ResponseOf(MsgIds.LoginReq), MsgIds.LoginRes);
         CheckEq("[0] KindOf(ChatPush)", MsgMeta.KindOf(MsgIds.ChatPush), MessageKind.Push);
         CheckEq("[0] KindOf(BroadcastNotify)", MsgMeta.KindOf(MsgIds.BroadcastNotify), MessageKind.Notify);
 
@@ -134,11 +134,11 @@ internal static partial class Program
             await c1.SendAsync(Concat(login, hb)).ConfigureAwait(false);
 
             var loginResp = await c1.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginResp && f.RequestId == 1, "LoginResp").ConfigureAwait(false);
-            var lr = LoginResp.Parser.ParseFrom(loginResp.Payload.ToArray());
-            uid = lr.Uid;
-            CheckEq("[1] 粘包 LoginResp.Code", lr.Code, 0);
-            Check("[1] 粘包 LoginResp.Uid 非 0", uid != 0, $"(实际 {uid})");
+                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes").ConfigureAwait(false);
+            var lr = LoginRes.Parser.ParseFrom(loginResp.Payload.ToArray());
+            uid = lr.PlayerId;
+            CheckEq("[1] 粘包 LoginRes.error", lr.Error, ErrorCode.Unspecified);
+            Check("[1] 粘包 LoginRes.player_id 非 0", uid != 0, $"(实际 {uid})");
 
             await c1.WaitForAsync(f => f.IsHeartbeat, "Heartbeat pong").ConfigureAwait(false);
             Check("[1] 心跳 pong 收到", true);
@@ -150,7 +150,7 @@ internal static partial class Program
             await Task.Delay(30).ConfigureAwait(false);
             await c1.SendAsync(login2.AsMemory(5).ToArray()).ConfigureAwait(false);
             await c1.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginResp && f.RequestId == 2, "半包 LoginResp").ConfigureAwait(false);
+                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 2, "半包 LoginRes").ConfigureAwait(false);
             Check("[2] 半包拆帧正常", true);
 
             // ── 推送：@kind notify 不回包，服务端按 uid 推 @kind push 消息 ──
@@ -173,7 +173,7 @@ internal static partial class Program
                 await client.SendAsync(MakeProto(MsgIds.LoginReq, 300 + k,
                     Cred(account))).ConfigureAwait(false);
                 await client.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 300 + k, "burst login")
+                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 300 + k, "burst login")
                     .ConfigureAwait(false);
                 burstClients.Add(client);
             }
@@ -205,7 +205,7 @@ internal static partial class Program
         {
             await c2.SendAsync(MakeProto(MsgIds.LoginReq, 3,
                 Cred(account))).ConfigureAwait(false);
-            await c2.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 3, "重连 LoginResp")
+            await c2.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 3, "重连 LoginRes")
                 .ConfigureAwait(false);
             var after = await QueryCoinsAsync(c2, uid, 201).ConfigureAwait(false);
             CheckEq("[5] 重连后 coins", after, 10L);
@@ -279,9 +279,9 @@ internal static partial class Program
         {
             int reqId = rpc.NextRequestId();
             var waiting = rpc.Register(reqId, TimeSpan.FromMilliseconds(150), CancellationToken.None,
-                expectedMsgId: MsgIds.AddCoinsResp);
+                expectedMsgId: MsgIds.AddCoinsRes);
             bool rejected = false;
-            try { rpc.TryComplete(reqId, MsgIds.LoginResp, new object()); }
+            try { rpc.TryComplete(reqId, MsgIds.LoginRes, new object()); }
             catch (RpcProtocolException) { rejected = true; }
             bool stillWaits = false;
             try { await waiting.ConfigureAwait(false); }
@@ -291,8 +291,8 @@ internal static partial class Program
 
             int okId = rpc.NextRequestId();
             var ok = rpc.Register(okId, TimeSpan.FromSeconds(2), CancellationToken.None,
-                expectedMsgId: MsgIds.AddCoinsResp);
-            rpc.TryComplete(okId, MsgIds.AddCoinsResp, "done");
+                expectedMsgId: MsgIds.AddCoinsRes);
+            rpc.TryComplete(okId, MsgIds.AddCoinsRes, "done");
             CheckEq("[11] 正确 MsgId 的响应正常完成", (string?)await ok.ConfigureAwait(false), "done");
         }
 
@@ -319,7 +319,7 @@ internal static partial class Program
                 await drainClient.SendAsync(MakeProto(MsgIds.LoginReq, 901, Cred("drain")))
                     .ConfigureAwait(false);
                 await drainClient.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 901, "LoginResp").ConfigureAwait(false);
+                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 901, "LoginRes").ConfigureAwait(false);
 
                 await drainClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 902, new AddCoinsReq { Delta = 5 }))
                     .ConfigureAwait(false);
@@ -363,7 +363,7 @@ internal static partial class Program
                 flooder = new FrameClient(slowTransport.BoundPort);
                 await flooder.SendAsync(MakeProto(MsgIds.LoginReq, 21, Cred("flood")))
                     .ConfigureAwait(false);
-                await flooder.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 21, "flood login")
+                await flooder.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 21, "flood login")
                     .ConfigureAwait(false);
                 floodUid = DemoUids.Of("flood");
                 lock (slowErrors)
@@ -431,7 +431,7 @@ internal static partial class Program
                 {
                     await next.SendAsync(MakeProto(MsgIds.LoginReq, 22, Cred("next")))
                         .ConfigureAwait(false);
-                    await next.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 22, "next login")
+                    await next.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 22, "next login")
                         .ConfigureAwait(false);
                 }
                 catch (Exception) { rejoined = false; }
@@ -486,7 +486,7 @@ internal static partial class Program
                 await first.SendAsync(MakeProto(MsgIds.LoginReq, 11, Cred("cap1")))
                     .ConfigureAwait(false);
                 await first.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 11, "cap login").ConfigureAwait(false);
+                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 11, "cap login").ConfigureAwait(false);
 
                 using (var second = new FrameClient(capTransport.BoundPort))
                 {
@@ -496,7 +496,7 @@ internal static partial class Program
                         await second.SendAsync(MakeProto(MsgIds.LoginReq, 12, Cred("cap2")))
                             .ConfigureAwait(false);
                         await second.WaitForAsync(
-                            f => f.MsgId == MsgIds.LoginResp && f.RequestId == 12, "cap2 login")
+                            f => f.MsgId == MsgIds.LoginRes && f.RequestId == 12, "cap2 login")
                             .ConfigureAwait(false);
                     }
                     catch (Exception) { rejected = true; }
@@ -508,7 +508,7 @@ internal static partial class Program
                 // 拒连不能影响已有的连接
                 await first.SendAsync(MakeProto(MsgIds.LoginReq, 13,
                     Cred("cap1"))).ConfigureAwait(false);
-                await first.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 13, "cap still alive")
+                await first.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 13, "cap still alive")
                     .ConfigureAwait(false);
                 Check("[14] 拒连不影响已连上的连接", true);
             }
@@ -549,10 +549,10 @@ internal static partial class Program
                 await anon.SendAsync(MakeProto(MsgIds.LoginReq, 42,
                     new LoginReq { Account = account, Token = "22473.9999999999.AAAA" })).ConfigureAwait(false);
                 var forged = await TryWaitForAsync(anon,
-                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 42).ConfigureAwait(false);
+                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 42).ConfigureAwait(false);
                 CheckEq("[17] 伪造令牌登录被拒",
-                    forged is null ? -1 : LoginResp.Parser.ParseFrom(forged.Value.Payload.ToArray()).Code,
-                    (int)ErrorCodes.Unauthorized);
+                    forged is null ? -1 : (int)LoginRes.Parser.ParseFrom(forged.Value.Payload.ToArray()).Error,
+                    (int)ErrorCode.TokenExpired);
 
                 // ③ 冒名：拿自己的合法令牌，但把 account 改成别人。
                 //    身份只认令牌里的 uid，账号字段不参与鉴权。
@@ -560,8 +560,8 @@ internal static partial class Program
                 await anon.SendAsync(MakeProto(MsgIds.LoginReq, 43,
                     new LoginReq { Account = account, Token = mine })).ConfigureAwait(false);
                 var spoof = await TryWaitForAsync(anon,
-                    f => f.MsgId == MsgIds.LoginResp && f.RequestId == 43).ConfigureAwait(false);
-                authUid = spoof is null ? 0 : LoginResp.Parser.ParseFrom(spoof.Value.Payload.ToArray()).Uid;
+                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 43).ConfigureAwait(false);
+                authUid = spoof is null ? 0 : LoginRes.Parser.ParseFrom(spoof.Value.Payload.ToArray()).PlayerId;
                 CheckEq("[17] 登录身份取自令牌而非 account 字段", authUid, 9001L);
 
                 // ④ 已认证的连接不能换成另一个 uid
@@ -592,7 +592,7 @@ internal static partial class Program
             leakServer.Error += ex => { lock (serverSide) serverSide.Add(ex.ToString()); };
             leakServer.Serializers.RegisterAll();
             // 故意注册一个抛异常的 handler：模拟仓储/驱动炸掉，异常文本里有连接串与口令
-            leakServer.Router.Register(MsgIds.AddCoinsReq, new ExplodingHandler(), MsgIds.AddCoinsResp);
+            leakServer.Router.Register(MsgIds.AddCoinsReq, new ExplodingHandler(), MsgIds.AddCoinsRes);
             await leakServer.StartAsync().ConfigureAwait(false);
 
             using (var leakClient = new FrameClient(leakTransport.BoundPort))
@@ -832,8 +832,8 @@ internal static partial class Program
         for (int i = 0; i < count; i++)
         {
             var frame = await client.WaitForAsync(
-                f => f.MsgId == MsgIds.AddCoinsResp, "AddCoinsResp").ConfigureAwait(false);
-            max = Math.Max(max, AddCoinsResp.Parser.ParseFrom(frame.Payload.ToArray()).Coins);
+                f => f.MsgId == MsgIds.AddCoinsRes, "AddCoinsRes").ConfigureAwait(false);
+            max = Math.Max(max, AddCoinsRes.Parser.ParseFrom(frame.Payload.ToArray()).Coins);
         }
         return max;
     }
@@ -843,9 +843,9 @@ internal static partial class Program
         await client.SendAsync(MakeProto(MsgIds.GetProfileReq, reqId,
             new GetProfileReq { Uid = uid })).ConfigureAwait(false);
         var frame = await client.WaitForAsync(
-            f => f.MsgId == MsgIds.GetProfileResp && f.RequestId == reqId, "GetProfileResp")
+            f => f.MsgId == MsgIds.GetProfileRes && f.RequestId == reqId, "GetProfileRes")
             .ConfigureAwait(false);
-        return GetProfileResp.Parser.ParseFrom(frame.Payload.ToArray()).Coins;
+        return GetProfileRes.Parser.ParseFrom(frame.Payload.ToArray()).Coins;
     }
 
     /// <summary>客户端侧也用 MsgMeta.DefaultFlags：FrameFlags 不再手写，由 @kind 推导。</summary>

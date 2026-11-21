@@ -41,7 +41,9 @@
 
 ## 稳定事实
 
-- **协议单一数据源：** `proto/messages.proto` 承载路由语义（`@kind rpc_req|rpc_resp|notify|push|internal`、`@resp`），`proto/msg_ids.json` 承载消息名→MsgId 编号。两者 + Handler 上的 `[MessageHandler(MsgIds.X)]` 由生成器交叉校验，不一致直接编译失败（NXT000–NXT012），不存在运行期才发现配错的可能。
+- **协议单一数据源：** `proto/messages.proto` 承载路由语义（`@kind rpc_req|rpc_resp|notify|push|internal`、`@resp`、`@range`），`proto/msg_ids.json` 承载消息名→MsgId 编号与号段表。两者 + Handler 上的 `[MessageHandler(MsgIds.X)]` 由生成器交叉校验，不一致直接编译失败（NXT000–NXT013），不存在运行期才发现配错的可能。
+- **编号只写十进制：** 业务号段是十进制语义（`11001` = Login 段的 1 号），`msg_ids.json` 里的 `0x…` 仍然可读，但新号一律写十进制——强逼所有人把 `11001` 换算成 `0x2AF9` 只会让人用计算器改号表。`check_contract.py` 校验三件事：编号落在 `ranges` 声明的某段内、段与段不重叠、消息的 `@range` 注释所指的正是那个编号实际落进去的段。第三条是关键：前两条抓不到「把 `LoginReq` 塞进 Quest 段」，那不会撞重号，但语义已经错位。
+- **登录契约的所有权在游戏端：** `LoginReq` / `LoginRes` / `LoginPush` / `ErrorCode` 是游戏（`next` 仓）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 逐字段比对形状与枚举值（`GAME_OWNED_MESSAGES` / `GAME_OWNED_ENUMS`）；单独检出 `nexts` 时它打印 `[skip]` 并给原因。没这条比对，「字段错一个号」只会表现为请求超时。
 - **命名空间约定：** 所有库项目前缀 `NexTs.`，程序集名与目录名一致（`src/NexTs.<Area>`）；示例宿主是 `samples/Server.Host`，其代码命名空间为 `NexTs.Demo`，生成代码落在 `NexTs.Demo.Generated`。改名前缀时必须连带改 `proto/msg_ids.json` 的 `csharp_namespace` / `constants_namespace`，否则生成器与 protoc 产物的命名空间会分叉。
 - **依赖方向：** `Core` 零 NuGet 依赖，是唯一被所有其它项目引用的基底；`Protobuf`、`Persistence.Mongo`、`Transport.Tcp` 各自单向依赖 `Core`，彼此之间不互相引用。生成器以 `OutputItemType="Analyzer" ReferenceOutputAssembly="false"` 接入宿主，不把 Roslyn 依赖带进运行时。
 - **生成器产物不入库：** `EmitCompilerGeneratedFiles=true` 让产物落在 `obj/generated/` 仅供查看；`.gitignore` 忽略 `generated/`、`bin/`、`obj/`。
@@ -53,5 +55,5 @@
 - **落库键是契约：** `StateKey.Of(ActorId)` = `kind:key`，是目前唯一的生成点，自测 `[27]` 钉住格式（含 `default` 取值必抛、`ToString` 对 default 宽容）。键有独立类型，`IStateRepository` 三个方法都收 `StateKey`：这不是风格偏好，而是让「手拼键」在编译期就失败——`check_arch.py` 曾经用三条正则守这条，实测 `var k = $"{...}"` 这类写法根本拦不住，正则不追数据流；改成类型之后那三条规则已删除。`ActorId` 是领域身份，不是拓扑地址：**zone/节点不进 `ActorId`、也不是持久化分片键**（否则已落库的 `_id` 要全量迁移）。真要做跨节点路由时加只在路由层用的 `ActorAddress(ZoneId, ActorId)`，「迁服」是搬库不是改 id。
 - **乐观锁的两条分支都在真库上验过：** `expectedVersion == 0` 走 `InsertOne` 撞 `_id` 唯一索引，其它走 `ReplaceOne` 带 `Version` 过滤 + `MatchedCount == 0`。两条分支不共享代码路径，所以只测其中一条等于没测——`verify_mongo.sh` 各测一条，并用 20 个同版本并发写钉住「恰好一个成功」。改这两条分支中的任何一条（包括把 filter 去掉）都会让那条命令变红。
 - **空闲回收的判据只认真实消息：** `ActorSystem.SweepLoopAsync` 用 `now - LastActiveUtc >= _idleTimeout` 决定回收，而 `ActorBase` 只在处理**非维护项**时刷新 `LastActiveUtc`。`FlushItem` 是 Actor 自己每 `_persistInterval`（默认 5s）投的定时落库，如果连它也算活跃，`LastActiveUtc` 就永远比 `_idleTimeout`（默认 10 分钟）新，回收 100% 不会触发——`_actors` 会随出现过的 `ActorId` 一路涨下去，而且默认参数下看不出任何异常。这条只能靠时间维度发现，自测 `[29]`（soak）钉的就是「结束后 Actor 数回到 0」。同理：以后再加任何自动投递的内部消息，都要归到 `FlushItem` 那一类，不要放在刷新之后。
-- **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。
+- **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` / `@range` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）；不写 `@range` 会被 `check_contract.py` 拦下（生成器不管这条，所以它只能由 Python 侧守）。
 - **拓扑也是编译期常量：** `proto/topology.json` 是 kind 归属（`kind → zone/node`）与「本机是谁」（`local`）的唯一数据源，生成器产出 `Topology.ZoneOfKind/NodeOfKind/IsLocalKind` 与 `LocalZone/LocalNode`。字段顺序无关，但**块不能嵌套**；一个 kind 只能归属一处（重复即 NXT013）——路由上的静默歧义比编译错误贵得多。未登记的 kind 一律 `null` / `false`，不要写成「没登记就当本地」。

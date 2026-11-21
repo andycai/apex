@@ -142,7 +142,7 @@ internal static class Soak
     {
         using var conn = new FrameClient(port);
         await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, Program.Cred(account))).ConfigureAwait(false);
-        await conn.WaitForAsync(f => f.MsgId == MsgIds.LoginResp && f.RequestId == 1, "LoginResp")
+        await conn.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes")
             .ConfigureAwait(false);
 
         byte[] frame = Program.MakeProto(MsgIds.AddCoinsReq, reqId, new AddCoinsReq { Delta = 1 });
@@ -159,8 +159,8 @@ internal static class Soak
     private static async Task<long> ReadCoinsAsync(FrameClient conn, int reqId)
     {
         var frame = await conn.WaitForAsync(
-            f => f.MsgId == MsgIds.AddCoinsResp && f.RequestId == reqId, "AddCoinsResp").ConfigureAwait(false);
-        return AddCoinsResp.Parser.ParseFrom(frame.Payload.ToArray()).Coins;
+            f => f.MsgId == MsgIds.AddCoinsRes && f.RequestId == reqId, "AddCoinsRes").ConfigureAwait(false);
+        return AddCoinsRes.Parser.ParseFrom(frame.Payload.ToArray()).Coins;
     }
 
     /// <summary>一个连接：登录一次，然后在途窗口之内持续发请求，读到响应就记一次延迟。</summary>
@@ -171,8 +171,8 @@ internal static class Soak
         await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, Program.Cred(account)), ct)
             .ConfigureAwait(false);
         var login = await conn.WaitForAsync(
-            f => f.MsgId == MsgIds.LoginResp && f.RequestId == 1, "LoginResp", ct).ConfigureAwait(false);
-        long uid = LoginResp.Parser.ParseFrom(login.Payload.ToArray()).Uid;
+            f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes", ct).ConfigureAwait(false);
+        long uid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
         var pending = new ConcurrentDictionary<int, long>();
         using var window = new SemaphoreSlim(InFlightWindow, InFlightWindow);

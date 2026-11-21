@@ -37,7 +37,7 @@ internal static partial class Program
             // 登录本身也吃一个令牌（桶容量 2）
             await spam.SendAsync(MakeProto(MsgIds.LoginReq, 50, Cred("spam"))).ConfigureAwait(false);
             await spam.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginResp && f.RequestId == 50, "rate login").ConfigureAwait(false);
+                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 50, "rate login").ConfigureAwait(false);
 
             int throttled = 0, answered = 0;
             for (int i = 0; i < 8; i++)
