@@ -8,6 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../NexTs.Core/NexTs.Core.csproj" />
     <!-- 生产环境请锁定到已在压测环境验证过的版本 -->
-    <PackageReference Include="MongoDB.Driver" Version="2.30.0" />
+    <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
   </ItemGroup>
 </Project>
