@@ -209,5 +209,5 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 被踢后名额归还、异常后重发不静默、心跳不绕开限速、限流事件与内部异常分通道、
 时钟注入（去重窗口/令牌宽限/空闲回收可整段推进）、落库键格式、拓扑归属常量。
 
-尚未验证：Mongo 真实实例、TLS/握手认证、KCP/WebSocket 传输、AOT/IL2CPP、
-长时 soak 与压测数字。
+尚未验证：TLS/握手认证、KCP/WebSocket 传输、AOT/IL2CPP、长时 soak 与压测数字
+（Mongo 真实实例已不在此列：`./scripts/verify_mongo.sh` 在 MongoDB 7.0 上跑过两条写入分支与并发竞争）。
