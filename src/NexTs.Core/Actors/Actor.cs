@@ -132,12 +132,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
             await foreach (var item in _mailbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                LastActiveUtc = _clock.UtcNow.UtcDateTime;
+                // 只有真实消息算「活跃」。FlushItem 是这个类自己每 _persistInterval 投的维护工作，
+                // 如果连它也算，LastActiveUtc 就永远比 _idleTimeout 新，空闲回收到不了那个判据上
+                // （默认 persist 5s / idle 10min，回收 100% 不会触发）。soak 的 [29] 钉的就是这条。
                 if (item is FlushItem)
                 {
                     await FlushAsync(ct).ConfigureAwait(false);
                     continue;
                 }
+                LastActiveUtc = _clock.UtcNow.UtcDateTime;
                 try
                 {
                     var result = await HandleAsync(GetMessage(item), ct).ConfigureAwait(false);
