@@ -89,6 +89,93 @@ internal static partial class Program
         await Task.WhenAll(first, second);
         Check("[31] 生命周期门不串行业务等待", admitted);
 
+        using var errorRead = new ManualResetEventSlim();
+        using var releaseErrorRead = new ManualResetEventSlim();
+        var activeCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseActiveCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int failedCreations = 0;
+        await using (var activationRace = new ActorSystem((key, _) => new ActivationRemovalActor(key,
+            Interlocked.Increment(ref failedCreations), errorRead, releaseErrorRead, activeCall, releaseActiveCall)))
+        {
+            var initial = Task.Run(async () => await activationRace.AskAsync<int>(id, 1));
+            Check("[31] 激活失败清理进入受控窗口", errorRead.Wait(TimeSpan.FromSeconds(2)));
+            var inFlight = Task.Run(async () => await activationRace.AskAsync<int>(id, 2));
+            await activeCall.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            releaseErrorRead.Set();
+            await initial.WaitAsync(TimeSpan.FromSeconds(2));
+            await activeCall.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            int generation = await activationRace.AskAsync<int>(id, 3);
+            releaseActiveCall.TrySetResult();
+            CheckEq("[31] 激活失败清理不移除仍有在途调用的槽位",
+                await inFlight.WaitAsync(TimeSpan.FromSeconds(2)), generation);
+        }
+
+        var reuseClock = new ManualClock();
+        await using (var reusable = new ActorSystem((key, c) => new PlayerActor(key,
+            new InMemoryStateRepository<PlayerState>(), c), TimeSpan.FromSeconds(1), reuseClock))
+        {
+            await reusable.AskAsync<ProfileDto>(id, new GetProfile());
+            await reusable.StopAllAsync();
+            await reusable.AskAsync<ProfileDto>(id, new GetProfile());
+            reuseClock.Advance(TimeSpan.FromSeconds(10));
+            var deadline = DateTime.UtcNow.AddSeconds(7);
+            while (reusable.Count != 0 && DateTime.UtcNow < deadline) await Task.Delay(20);
+            CheckEq("[31] StopAll 后复用仍会空闲回收", reusable.Count, 0);
+        }
+
+        var failedRepo = new LifecycleRepository();
+        var failedClock = new ManualClock();
+        await using (var failedReuse = new ActorSystem((key, c) => new PlayerActor(key,
+            failedRepo, c, persistInterval: TimeSpan.FromHours(1)), TimeSpan.FromSeconds(1), failedClock))
+        {
+            await failedReuse.AskAsync<CoinsDto>(id, new AddCoins(17));
+            failedRepo.Fail = true;
+            try { await failedReuse.StopAllAsync(); } catch (AggregateException) { }
+            Exception? rejected = null;
+            try { await failedReuse.AskAsync<CoinsDto>(id, new AddCoins(1)); }
+            catch (Exception ex) { rejected = ex; }
+            Check("[31] StopAll 失败保留的实例拒绝新业务", rejected is ObjectDisposedException);
+            failedRepo.Fail = false;
+            await failedReuse.AskAsync<ProfileDto>(ActorId.Player(78), new GetProfile());
+            failedClock.Advance(TimeSpan.FromSeconds(10));
+            var deadline = DateTime.UtcNow.AddSeconds(7);
+            while (failedReuse.Count != 0 && DateTime.UtcNow < deadline) await Task.Delay(20);
+            CheckEq("[31] StopAll 失败后回收器仍能重试并回收新实例", failedReuse.Count, 0);
+            var restored = await failedRepo.LoadAsync(StateKey.Of(id), CancellationToken.None);
+            CheckEq("[31] 失败实例未执行新业务且脏状态保存", restored?.State.Coins, 17L);
+        }
+
+    }
+
+    private sealed class ActivationRemovalActor : IActor
+    {
+        private readonly int _generation;
+        private readonly ManualResetEventSlim _errorRead, _releaseErrorRead;
+        private readonly TaskCompletionSource _activeCall, _releaseActiveCall;
+        private int _errorReads;
+        public ActivationRemovalActor(ActorId id, int generation, ManualResetEventSlim errorRead,
+            ManualResetEventSlim releaseErrorRead, TaskCompletionSource activeCall, TaskCompletionSource releaseActiveCall)
+        { Id = id; _generation = generation; _errorRead = errorRead; _releaseErrorRead = releaseErrorRead;
+            _activeCall = activeCall; _releaseActiveCall = releaseActiveCall; }
+        public ActorId Id { get; }
+        public DateTime LastActiveUtc => DateTime.MaxValue;
+        public Exception? ActivationError
+        {
+            get
+            {
+                if (_generation != 1) return null;
+                if (Interlocked.Increment(ref _errorReads) == 1)
+                { _errorRead.Set(); _releaseErrorRead.Wait(TimeSpan.FromSeconds(5)); }
+                return new IOException("injected activation failure");
+            }
+        }
+        public ValueTask TellAsync(object message, CancellationToken ct) => ValueTask.CompletedTask;
+        public async ValueTask<T> AskAsync<T>(object message, TimeSpan? timeout = null, CancellationToken ct = default)
+        {
+            if ((int)message == 2) { _activeCall.TrySetResult(); await _releaseActiveCall.Task; }
+            return (T)(object)_generation;
+        }
+        public Task StopAsync() => Task.CompletedTask;
     }
 
     private sealed class ConcurrentAdmissionActor : IActor

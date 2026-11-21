@@ -87,7 +87,12 @@ public sealed class ActorSystem : IAsyncDisposable
                 {
                     idle.TrySetResult();
                     if (actor.ActivationError is not null)
-                        _actors.TryRemove(new KeyValuePair<ActorId, Slot>(id, slot));
+                    {
+                        // 清理和新准入共用锁；最后一次退出后，可能已有新调用占用同一槽位。
+                        lock (_admission)
+                            if (Volatile.Read(ref slot.Users) == 0)
+                                _actors.TryRemove(new KeyValuePair<ActorId, Slot>(id, slot));
+                    }
                 }
             }
         }
@@ -126,8 +131,6 @@ public sealed class ActorSystem : IAsyncDisposable
         try
         {
             lock (_admission) _stopping = true;
-            _stopCts.Cancel();
-            await _sweeper.ConfigureAwait(false);
             var errors = new List<Exception>();
             foreach (var kv in _actors)
             {
@@ -158,6 +161,9 @@ public sealed class ActorSystem : IAsyncDisposable
             if (_disposeComplete) return;
             _disposed = true;
         }
+        // StopAll 后容器仍可复用，只有 Dispose 才终止空闲回收循环。
+        _stopCts.Cancel();
+        await _sweeper.ConfigureAwait(false);
         // 失败不会标成完成；调用方修复仓储后可再次 Dispose/StopAll 重试。
         await StopAllAsync().ConfigureAwait(false);
         lock (_admission) _disposeComplete = true;
