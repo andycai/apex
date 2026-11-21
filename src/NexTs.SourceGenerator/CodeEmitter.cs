@@ -44,6 +44,7 @@ internal static class CodeEmitter
         foreach (var m in spec.Messages) if (!byId.ContainsKey(m.Id)) byId[m.Id] = m;
 
         AddSource(ctx, "MsgIds.g.cs", EmitMsgIds(spec));
+        AddSource(ctx, "Topology.g.cs", EmitTopology(spec));
         AddSource(ctx, "MsgMeta.g.cs", EmitMsgMeta(spec));
         AddSource(ctx, "ProtoRegistry.g.cs", EmitProtoRegistry(spec));
         AddSource(ctx, "SessionMessageExtensions.g.cs", EmitSessionExtensions(spec));
@@ -72,8 +73,7 @@ internal static class CodeEmitter
         return b.ToString();
     }
 
-    private static string EmitMsgMeta(ContractSpec spec)
-    {
+    private static string EmitMsgMeta(ContractSpec spec)    {
         var b = new StringBuilder();
         b.Append(Header).AppendLine("using NexTs.Protocol;\n");
         b.Append("namespace ").Append(spec.ConstantsNamespace).AppendLine(";\n");
@@ -115,6 +115,58 @@ internal static class CodeEmitter
         b.AppendLine("}\n");
         return b.ToString();
     }
+
+    /// <summary>
+    /// 拓扑常量：kind 的归属与「本机是谁」都在编译期固定。
+    ///
+    /// 配置错了（缺文件 / kind 重复归属 / local.zone 不存在）由 NXT013 报错，
+    /// 这里仍产出同形状的空实现——否则消费方会在错误清单里多出十几条 CS0103，
+    /// 把「一个配置错」伪装成「一堆代码错」。
+    /// </summary>
+    private static string EmitTopology(ContractSpec spec)
+    {
+        var owners = spec.Topology?.Owners ?? new List<OwnerEntry>();
+        var zones = owners.Select(o => o.Zone).Distinct().OrderBy(z => z, StringComparer.Ordinal).ToList();
+        var nodes = owners.Select(o => o.Node).Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList();
+
+        var b = new StringBuilder();
+        b.Append(Header).AppendLine("using System;\n");
+        b.Append("namespace ").Append(spec.ConstantsNamespace).AppendLine(";\n");
+        b.AppendLine("/// <summary>由 proto/topology.json 生成：ActorId.Kind 的归属与本地身份。</summary>");
+        b.AppendLine("public static class Topology");
+        b.AppendLine("{");
+        b.Append("    public const string LocalZone = \"").Append(spec.Topology?.LocalZone ?? "").AppendLine("\";");
+        b.Append("    public const string LocalNode = \"").Append(spec.Topology?.LocalNode ?? "").AppendLine("\";");
+        b.Append("    public static readonly string[] Zones = ").Append(StringArray(zones)).AppendLine(";");
+        b.Append("    public static readonly string[] Nodes = ").Append(StringArray(nodes)).AppendLine(";");
+        b.Append("    public static readonly string[] Kinds = ").Append(StringArray(owners.Select(o => o.Kind).ToList())).AppendLine(";\n");
+
+        b.AppendLine("    /// <summary>kind 归属哪个 zone；未登记返回 null（调用方必须当心：不要静默当本地）。</summary>");
+        b.AppendLine("    public static string? ZoneOfKind(string kind) => kind switch");
+        b.AppendLine("    {");
+        foreach (var o in owners)
+            b.Append("        \"").Append(o.Kind).Append("\" => \"").Append(o.Zone).AppendLine("\",");
+        b.AppendLine("        _ => null,");
+        b.AppendLine("    };\n");
+
+        b.AppendLine("    /// <summary>kind 归属哪个 node；未登记返回 null。</summary>");
+        b.AppendLine("    public static string? NodeOfKind(string kind) => kind switch");
+        b.AppendLine("    {");
+        foreach (var o in owners)
+            b.Append("        \"").Append(o.Kind).Append("\" => \"").Append(o.Node).AppendLine("\",");
+        b.AppendLine("        _ => null,");
+        b.AppendLine("    };\n");
+
+        b.AppendLine("    /// <summary>这类 Actor 由本机负责。未登记的 kind 一律不算本地，派发方应报错而不是猜。</summary>");
+        b.AppendLine("    public static bool IsLocalKind(string kind) => ZoneOfKind(kind) == LocalZone;");
+        b.AppendLine("}\n");
+        return b.ToString();
+    }
+
+    private static string StringArray(List<string> values)
+        => values.Count == 0
+            ? "Array.Empty<string>()"
+            : "{ " + string.Join(", ", values.Select(v => "\"" + v + "\"")) + " }";
 
     private static string KindLiteral(string kind) => kind switch
     {

@@ -50,3 +50,4 @@
 - **时间源唯一入口：** 框架内所有「现在几点 / 过了多久」都走 `IClock`（`ServerOptions.Clock`），墙上时间与单调间隔是两个成员，不要用 `UtcNow` 代替间隔——NTP 回拨会让去重窗口与限速额度倒流。唯一例外是 `Persistence.Mongo` 的 `UpdatedAtUtc`（落库时间戳由驱动侧产生）。
 - **落库键是契约：** `StateKey.Of(ActorId)` = `kind:key`，是目前唯一的生成点，自测 `[27]` 钉住格式。`ActorId` 是领域身份，不是拓扑地址：**zone/节点不进 `ActorId`、也不是持久化分片键**（否则已落库的 `_id` 要全量迁移）。真要做跨节点路由时加只在路由层用的 `ActorAddress(ZoneId, ActorId)`，「迁服」是搬库不是改 id。
 - **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。
+- **拓扑也是编译期常量：** `proto/topology.json` 是 kind 归属（`kind → zone/node`）与「本机是谁」（`local`）的唯一数据源，生成器产出 `Topology.ZoneOfKind/NodeOfKind/IsLocalKind` 与 `LocalZone/LocalNode`。字段顺序无关，但**块不能嵌套**；一个 kind 只能归属一处（重复即 NXT013）——路由上的静默歧义比编译错误贵得多。未登记的 kind 一律 `null` / `false`，不要写成「没登记就当本地」。

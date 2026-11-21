@@ -30,15 +30,18 @@ C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反
 proto/
   messages.proto                  网络契约 + @kind/@resp 路由语义（唯一语义源）
   msg_ids.json                    消息名 -> MsgId（唯一编号源）
+  topology.json                   kind -> zone/node 归属 + 本地身份（唯一拓扑源）
 tools/
-  check_contract.py               离线严格校验三者一致性（无 .NET SDK 时的兜底）
+  check_contract.py               离线严格校验 proto/msg_ids 一致性（无 .NET SDK 时的兜底）
+  check_arch.py                   架构边界：依赖方向 / 队列 / 时间源 / 落库键 / 所有权
   gen_msgid.py                    给 TS / Go 客户端出常量（不再生成 .cs）
   gen_proto.sh                    多端 descriptor / csharp 生成
 src/NexTs.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator
   NexTsGenerator.cs              符号采集 + 诊断编排
   ContractSpec.cs                proto 注释 / json 交叉校验
-  CodeEmitter.cs                 6 个 g.cs 的文本产出
-  Diagnostics.cs                 NXT000~NXT012
+  TopologySpec.cs                topology.json 解析（归属歧义 -> NXT013）
+  CodeEmitter.cs                 7 个 g.cs 的文本产出
+  Diagnostics.cs                 NXT000~NXT013
 src/NexTs.Core/                  零 NuGet 依赖
   Protocol/  Transport/  Routing/  Rpc/  Sessions/
   Server/  HotReload/  Actors/  Persistence/
@@ -81,6 +84,7 @@ message ChatPush  { string text = 1; }
 | NXT010 | 同一 MsgId 被两个 handler 标注 |
 | NXT011 | handler 未 `sealed`（warning） |
 | NXT012 | 热更模块缺无参构造 |
+| NXT013 | `topology.json` 缺失或结构非法（无归属条目 / kind 重复归属 / `local.zone` 不存在） |
 
 只有 Python 的环境先跑契约校验（构建需要 .NET 8+ SDK）：
 
@@ -188,14 +192,15 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 
 ## 验证
 
-一条命令跑完全部：`./scripts/verify.sh`（契约校验 → `dotnet build NexTs.sln` → 端到端自测）。
+一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build NexTs.sln` → 端到端自测）。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
-已实测覆盖（`samples/Server.Host` 自测 [0]–[25]）：契约元数据与 proto 对齐、粘包/半包拆帧、
+已实测覆盖（`samples/Server.Host` 自测 [0]–[28]）：契约元数据与 proto 对齐、粘包/半包拆帧、
 推送、并发 Actor 串行、断线重连、空闲回收重建、热更、RPC 超时、仓储快照、
 激活失败不僵尸、RPC 响应对不上 MsgId 时拒绝、停服排空在途写入、
 邮箱/入站队列的有界与背压、连接数上限、内部错误不回灌、令牌身份、落库版本冲突、单连接限速、重发去重、
-被踢后名额归还、异常后重发不静默、心跳不绕开限速、限流事件与内部异常分通道。
+被踢后名额归还、异常后重发不静默、心跳不绕开限速、限流事件与内部异常分通道、
+时钟注入（去重窗口/令牌宽限/空闲回收可整段推进）、落库键格式、拓扑归属常量。
 
 尚未验证：Mongo 真实实例、TLS/握手认证、KCP/WebSocket 传输、AOT/IL2CPP、
 长时 soak 与压测数字。

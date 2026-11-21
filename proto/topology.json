@@ -1,0 +1,7 @@
+{
+  "local": { "zone": "z1", "node": "node-1" },
+  "owners": [
+    { "kind": "player", "zone": "z1", "node": "node-1" },
+    { "kind": "room",   "zone": "z1", "node": "node-1" }
+  ]
+}

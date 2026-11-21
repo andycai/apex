@@ -988,6 +988,18 @@ internal static class Program
         CheckEq("[27] 落库键格式", StateKey.Of(ActorId.Player(1)), "player:1");
         CheckEq("[27] 落库键与其他 kind", StateKey.Of(ActorId.Room(7)), "room:7");
 
+        // ── [28] 拓扑常量：kind 的归属与本地身份来自 proto/topology.json，编译期固定 ──
+        // 真正会咬人的是最后两条：代码里用了新的 ActorKind 却忘了写归属时，
+        // 路由会把 IsLocalKind 当假、ZoneOfKind 当 null——不检查就变成静默落错节点。
+        CheckEq("[28] 拓扑：player 归属的 zone", Topology.ZoneOfKind(ActorId.Player(1).Kind), Topology.LocalZone);
+        CheckEq("[28] 拓扑：room 归属的 node", Topology.NodeOfKind(ActorId.Room(1).Kind), Topology.LocalNode);
+        Check("[28] 拓扑：未登记的 kind 不静默当本地",
+            Topology.ZoneOfKind("battle") is null && !Topology.IsLocalKind("battle"),
+            $"(zone={Topology.ZoneOfKind("battle") ?? "null"})");
+        Check("[28] 拓扑：已用 ActorKind 全部有归属",
+            Topology.Kinds.Contains(ActorId.Player(1).Kind) && Topology.Kinds.Contains(ActorId.Room(1).Kind),
+            $"(kinds={string.Join(",", Topology.Kinds)})");
+
         // ── [26] 时钟注入：窗口、宽限、空闲都从同一个 IClock 读，时间可整段推进 ──
         {
             var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));

@@ -15,6 +15,7 @@ Status: implemented
 1. **时间源收敛到 `IClock`**（`src/NexTs.Core/Time/IClock.cs`）。墙钟 `UtcNow` 与单调间隔 `TimestampMs` 是两个成员，一处配置（`ServerOptions.Clock`）。理由：12 处散落调用且随 handler 增长；跨节点时钟对齐、令牌宽限、去重窗口、空闲回收全依赖它，不注入就只能靠真实等待或手搓时间戳测。
 2. **落库键收敛到 `StateKey.Of`**（`src/NexTs.Core/Persistence/StateKey.cs`）。这是全仓唯一一处「改晚了必须迁数据」的地方，格式由自测 `[27]` 钉住。
 3. **所有权表 + 会变红的检查**（`docs/mozi/local/ARCHITECTURE.md` 的「数据所有权」+ `tools/check_arch.py`）。边界原来只是文字，`PlayerSessionRegistry` 这种全进程共享字典没有任何机制阻止第二个模块直接写。7 条检查里 6 条是所有权与稳定性事实的机械形式。
+4. **拓扑固化到编译期常量**（`proto/topology.json` → 生成的 `Topology`）。定下的是**格式**不是**集群**：`kind → zone/node` 的扁平归属表 + `local {zone,node}`，生成 `ZoneOfKind` / `NodeOfKind` / `IsLocalKind`。这样「新加一个 ActorKind 却忘了让它可路由」在自测 `[28]` 与 NXT013 里变红，而不是等到第一个跨服调用才发现。
 
 推迟的三项与它们的触发条件：
 
@@ -32,7 +33,7 @@ Status: implemented
 
 **顺手加 `IBattleResolver` 纯函数接口。** 否决。仓库里没有任何战斗代码，现在写接口等于凭空发明领域；规则先写（`(Snapshot, Seed) → Report`，禁止注入 Actors/Persistence），等真写战斗时再抽接口。
 
-**单区就先上 `topology.json` + 服务发现 / Redis / K8s。** 否决（部分采纳，见下）。单 zone 的配置面是死配置，5 人团队的后端运维税大于收益；但**格式**现在就定死：`zone → owner node → 负责的 kind`，等第二个 zone 出现时生成器直接吃这个格式出常量。
+**单区就先上 `topology.json` + 服务发现 / Redis / K8s。** 拆开看：服务发现、Redis、K8s 一律否决——单 zone 下它们是运维税，而收益（自动发现）要等多节点才存在；**只采纳配置格式本身**：`zone → owner node → 负责的 kind` 现在就定死并生成常量，因为延迟成本在「格式晚定」而不是「集群晚上」——格式定错了，已写进 handler 与部署脚本的假设就要跟着改。选扁平列表而不是 `zone → nodes → kinds` 嵌套树，是因为路由要回答的问题只有一个（给定 kind，谁负责），嵌套除了让 analyzer 里的正则解析变脆（analyzer 不能引 `System.Text.Json`）没有提供额外信息。
 
 ## 后果
 
@@ -48,6 +49,8 @@ Status: implemented
 - `src/NexTs.Core/Server/ServerHost.cs`：`ServerOptions.Clock`，传给 `Session`、`RequestDeduplicator`、`ActorSystem`。
 - `src/NexTs.Core/Actors/Actor.cs`、`src/NexTs.Core/Security/SignedToken.cs`：构造接受可选 `IClock`。
 - `src/NexTs.Core/Persistence/StateKey.cs`：唯一落库键生成点。
+- `proto/topology.json` + `src/NexTs.SourceGenerator/TopologySpec.cs` + `CodeEmitter.EmitTopology`：归属表 → `Topology.g.cs`；歧义 / 缺 `local` / `local.zone` 不存在报 NXT013。
+- `samples/Server.Host/Server.Host.csproj`：`topology.json` 作为 `AdditionalFiles` 喂给生成器。
 - `tools/check_arch.py` + `scripts/verify.sh` 第 2 步：7 条架构检查。
-- `docs/mozi/local/ARCHITECTURE.md`：「数据所有权」表（6 行可变状态）与两条稳定事实（时间源唯一入口、落库键是契约）。
-- 自测：`samples/Server.Host/Program.cs` 的 `[26]`（去重窗口到期 / 令牌宽限 / Actor 时间戳）、`[27]`（键格式）。
+- `docs/mozi/local/ARCHITECTURE.md`：「数据所有权」表（6 行可变状态）与三条稳定事实（时间源唯一入口、落库键是契约、拓扑是编译期常量）。
+- 自测：`samples/Server.Host/Program.cs` 的 `[26]`（去重窗口到期 / 令牌宽限 / Actor 时间戳）、`[27]`（键格式）、`[28]`（拓扑归属：已用 kind 全部有归属、未登记 kind 返回 null 而非「当本地」）。

@@ -23,6 +23,7 @@
     <!-- 契约单一数据源，作为 AdditionalFiles 喂给生成器 -->
     <AdditionalFiles Include="../../proto/messages.proto" Link="Contract/messages.proto" />
     <AdditionalFiles Include="../../proto/msg_ids.json" Link="Contract/msg_ids.json" />
+    <AdditionalFiles Include="../../proto/topology.json" Link="Contract/topology.json" />
 
     <!-- Grpc.Tools 自带 protoc + C# 插件：build 时生成消息类 -->
     <PackageReference Include="Grpc.Tools" Version="2.66.0" PrivateAssets="all" />

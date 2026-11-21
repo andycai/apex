@@ -65,4 +65,9 @@ internal static class Diag
         "NXT012", "热更模块缺无参构造",
         "热更模块 {0} 没有可访问的无参构造，生成器无法产出显式 new",
         "NexTs.HotReload", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor TopologyInvalid = new(
+        "NXT013", "拓扑配置无效",
+        "topology.json 解析失败：{0}",
+        "NexTs.Topology", DiagnosticSeverity.Error, true);
 }

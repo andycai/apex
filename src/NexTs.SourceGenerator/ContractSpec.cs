@@ -46,6 +46,7 @@ internal sealed class ContractSpec
     public string ConstantsNamespace { get; private set; } = "NexTs.Demo";
     public List<DiagItem> Diagnostics { get; } = new();
     public bool FilesFound { get; private set; }
+    public TopologySpec? Topology { get; private set; }
 
     public string? ResponseOf(string name)
         => ByName.TryGetValue(name, out var e) ? e.Resp : null;
@@ -53,7 +54,7 @@ internal sealed class ContractSpec
     public static ContractSpec Parse(ImmutableArray<AdditionalText> files, System.Threading.CancellationToken ct)
     {
         var spec = new ContractSpec();
-        AdditionalText? proto = null, json = null;
+        AdditionalText? proto = null, json = null, topology = null;
 
         foreach (var file in files)
         {
@@ -61,6 +62,7 @@ internal sealed class ContractSpec
             var path = file.Path.Replace('\\', '/');
             if (path.EndsWith("messages.proto", StringComparison.OrdinalIgnoreCase)) proto = file;
             else if (path.EndsWith("msg_ids.json", StringComparison.OrdinalIgnoreCase)) json = file;
+            else if (path.EndsWith("topology.json", StringComparison.OrdinalIgnoreCase)) topology = file;
         }
 
         if (proto is null || json is null)
@@ -70,6 +72,12 @@ internal sealed class ContractSpec
             return spec;
         }
         spec.FilesFound = true;
+
+        if (topology is null)
+            spec.Diagnostics.Add(new DiagItem(Diag.TopologyInvalid, Location.None,
+                "未找到 topology.json，请在 csproj 里加 <AdditionalFiles Include=\"...\" />"));
+        else
+            spec.Topology = TopologySpec.Parse(topology, spec.Diagnostics);
 
         var protoKinds = ParseProto(proto.GetText(ct)?.ToString() ?? "", spec.Diagnostics);
         var idEntries = ParseJson(json.GetText(ct)?.ToString() ?? "", spec);
