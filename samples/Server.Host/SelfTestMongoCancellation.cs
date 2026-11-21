@@ -16,7 +16,10 @@ internal static partial class Program
             operationTimeout: TimeSpan.FromMilliseconds(100));
         var key = StateKey.Of(ActorId.Player(1));
         using var caller = new CancellationTokenSource();
-        var deletion = repo.DeleteAsync(key, caller.Token);
+        var callerRepo = new MongoStateRepository<PlayerState>(
+            new MongoClient(settings).GetDatabase("unused_cancellation_probe"),
+            operationTimeout: TimeSpan.FromSeconds(5));
+        var deletion = callerRepo.DeleteAsync(key, caller.Token);
         caller.CancelAfter(20);
         Exception? error = null;
         try { await deletion.WaitAsync(TimeSpan.FromSeconds(2)); }
