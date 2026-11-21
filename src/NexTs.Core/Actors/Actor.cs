@@ -39,7 +39,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private readonly IStateRepository<TState> _repository;
     private readonly IClock _clock;
     private readonly Channel<WorkItem> _mailbox;
-    private readonly Task _runTask;
+    private Task? _runTask;
+    private readonly object _startGate = new();
+    private readonly SemaphoreSlim _stopGate = new(1, 1);
+    private bool _deactivated;
     private readonly CancellationTokenSource _stopCts = new();
     private readonly TimeSpan _persistInterval;
     private readonly TimeSpan _askTimeout;
@@ -85,7 +88,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             // 注意它只在异步写入时生效，TryWrite 仍然直接返回 false。
             FullMode = BoundedChannelFullMode.Wait,
         });
-        _runTask = RunLoopAsync();
+
     }
 
     /// <summary>激活时加载状态；仓储里没有就走 OnCreateDefault。</summary>
@@ -168,13 +171,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                     ask.Tcs.TrySetException(
                         _activationError ?? new ObjectDisposedException($"Actor {Id} 已停止"));
 
-            if (_activationError is null)
-            {
-                // Complete 后 ReadAllAsync 会排空剩余项再结束，这里是唯一一次最终落库点
-                await FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                try { await OnDeactivateAsync(CancellationToken.None).ConfigureAwait(false); }
-                catch (Exception ex) { OnHandlerError(ex); }
-            }
+            // 最终落库由 StopAsync 执行：失败必须传播，并允许保留原实例重试。
         }
     }
 
@@ -239,6 +236,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     public async ValueTask TellAsync(object message, CancellationToken ct)
     {
+        EnsureStarted();
         ThrowIfUnavailable();
         try
         {
@@ -253,6 +251,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     public async ValueTask<TResp> AskAsync<TResp>(
         object message, TimeSpan? timeout = null, CancellationToken ct = default)
     {
+        EnsureStarted();
         ThrowIfUnavailable();
         var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
@@ -270,10 +269,31 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         return result is TResp typed ? typed : default!;
     }
 
+    private void EnsureStarted()
+    {
+        // 第一次公开操作发生在派生构造完成后；构造期间不调用虚激活方法。
+        lock (_startGate) _runTask ??= RunLoopAsync();
+    }
+
     public async Task StopAsync()
     {
-        _mailbox.Writer.TryComplete();
-        await _runTask.ConfigureAwait(false);
-        _stopCts.Dispose();
+        await _stopGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_deactivated) return;
+            EnsureStarted();
+            _mailbox.Writer.TryComplete();
+            await _runTask!.ConfigureAwait(false);
+            if (_activationError is null)
+            {
+                await FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                if (_dirty)
+                    throw _lastPersistError ?? new IOException($"Actor {Id} 最终落库未完成");
+                await OnDeactivateAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            _deactivated = true;
+            _stopCts.Dispose();
+        }
+        finally { _stopGate.Release(); }
     }
 }
