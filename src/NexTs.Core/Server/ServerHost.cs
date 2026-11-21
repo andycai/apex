@@ -102,7 +102,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     public ActorSystem? Actors { get; }
 
     /// <summary>uid -> 当前连接，用于推送与断线重连。</summary>
-    public PlayerSessionRegistry Players { get; } = new();
+    public PlayerSessionRegistry Players { get; }
 
     public event Action<Exception>? Error;
 
@@ -116,6 +116,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     {
         _transport = transport;
         _options = options ?? new ServerOptions();
+        Players = new PlayerSessionRegistry(_options.Clock);
         if (_options.InboundQueueCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "InboundQueueCapacity 必须为正数");
         if (_options.MaxConnections <= 0)
