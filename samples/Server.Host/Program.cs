@@ -15,6 +15,7 @@ using NexTs.Server;
 using NexTs.Sessions;
 using NexTs.Time;
 using NexTs.Transport;
+using NexTs.Transport.Kcp;
 using NexTs.Transport.Tcp;
 using NexTs.Transport.WebSocket;
 
@@ -59,9 +60,10 @@ internal static partial class Program
         string? mongo = null;
         string? mongoProbe = null;
         string? probeDb = null;
-        // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket。两者帧格式逐字节相同，
-        // 换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
+        // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
+        // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
         bool ws = Array.IndexOf(args, "--ws") >= 0;
+        bool kcp = Array.IndexOf(args, "--kcp") >= 0;
         int soakSeconds = 0;
         int soakClients = 8;
         for (int i = 0; i + 1 < args.Length; i++)
@@ -102,14 +104,19 @@ internal static partial class Program
             : MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo });
         Console.WriteLine($"storage = {(mongo is null ? "InMemory" : "MongoDB")}");
 
-        TcpServerTransport? tcpTransport = ws ? null : new TcpServerTransport(IPAddress.Loopback, 0);
+        TcpServerTransport? tcpTransport = ws || kcp ? null : new TcpServerTransport(IPAddress.Loopback, 0);
         WebSocketServerTransport? wsTransport = ws ? new WebSocketServerTransport(IPAddress.Loopback, 0) : null;
-        ITransport transport = tcpTransport is not null ? tcpTransport : wsTransport!;
+        KcpServerTransport? kcpTransport = kcp ? new KcpServerTransport(IPAddress.Loopback, 0) : null;
+        ITransport transport = tcpTransport is not null
+            ? tcpTransport
+            : wsTransport is not null ? wsTransport : kcpTransport!;
         // accept 失败不是断链：循环会退避重试，但必须留痕，否则端口在听、没人接连接也看不出来
         if (tcpTransport is not null)
             tcpTransport.AcceptError += ex => Console.WriteLine($"[accept-error] {ex.GetType().Name}: {ex.Message}");
         if (wsTransport is not null)
             wsTransport.AcceptError += ex => Console.WriteLine($"[accept-error] {ex.GetType().Name}: {ex.Message}");
+        if (kcpTransport is not null)
+            kcpTransport.TransportError += ex => Console.WriteLine($"[transport-error] {ex.GetType().Name}: {ex.Message}");
         var options = new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
@@ -137,10 +144,10 @@ internal static partial class Program
         server.HotReload.LoadModules(HotReloadModules.CreateAll());
 
         await server.StartAsync().ConfigureAwait(false);
-        int boundPort = tcpTransport is not null ? tcpTransport.BoundPort : wsTransport!.BoundPort;
+        int boundPort = tcpTransport?.BoundPort ?? wsTransport?.BoundPort ?? kcpTransport!.BoundPort;
         Console.WriteLine($"listening 127.0.0.1:{boundPort}");
-        // 端点前缀单独一行：联调装置按它拼 tcp:// 或 ws://，不用去猜传输。
-        Console.WriteLine(ws ? "transport ws path=/ws/" : "transport tcp");
+        // 端点前缀单独一行：联调装置按它拼 tcp:// / ws:// / kcp://，不用去猜传输。
+        Console.WriteLine(ws ? "transport ws path=/ws/" : kcp ? "transport kcp" : "transport tcp");
 
         if (serve)
         {

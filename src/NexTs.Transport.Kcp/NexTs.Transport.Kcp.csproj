@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <!-- kcp2k 是原样 vendored 的上游代码，不按本仓风格改写：Nullable 警告只在这里压掉，
+         不去改 17 个文件里的注解（那样下次整目录替换就白改了）。 -->
+    <NoWarn>$(NoWarn);CS8618;CS8600;CS8602;CS8603;CS8604;CS8625;CS0168;SYSLIB0023</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../NexTs.Core/NexTs.Core.csproj" />
+  </ItemGroup>
+</Project>

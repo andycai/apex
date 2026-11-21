@@ -155,6 +155,7 @@ dotnet run                                  # 默认 InMemory 仓储，零外部
 dotnet run -- --mongo mongodb://localhost:27017   # 切 MongoDB
 dotnet run -- --serve                             # 联调模式：不跑自测，打印端口与一张演示票后一直服务
 dotnet run -- --serve --ws                        # 同上，但换 WebSocket 传输（端点 ws://127.0.0.1:PORT/ws/）
+dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输（端点 kcp://127.0.0.1:PORT）
 ```
 
 `--serve` 是给游戏仓的 `tools/ci/interop.sh` 用的：端口让系统分配、票由进程内随机密钥签出，
@@ -254,7 +255,8 @@ soak（120s × 8 连接，见下）。
 用例在 `next/UnityProject/Assets/Tests/Editor/Core/InteropLoginTests.cs`（`[Explicit]`，
 登录成功 / 令牌被拒 / 跨心跳周期三条）。它证明两端说的是同一种帧，其余自测只证明本端自洽。
 
-两种传输都可以联调：默认裸 TCP，`TRANSPORT=ws bash tools/ci/interop.sh` 走 WebSocket。
+三种传输都可以联调：默认裸 TCP，`TRANSPORT=ws bash tools/ci/interop.sh` 走 WebSocket，
+`TRANSPORT=kcp bash tools/ci/interop.sh` 走 KCP。换传输时客户端代码一行不改 —— 端点前缀就是开关。
 客户端用例一行都不用改 —— 帧格式逐字节相同，换的只是字节怎么搬；这本身就是 `ITransport` 的判据。
 
 尚未验证：TLS/握手认证、KCP 传输、AOT/IL2CPP、多机 / 真实网卡下的压测数字

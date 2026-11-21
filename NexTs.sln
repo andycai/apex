@@ -21,6 +21,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Server.Host", "samples\Serv
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NexTs.Transport.WebSocket", "src\NexTs.Transport.WebSocket\NexTs.Transport.WebSocket.csproj", "{89EE0253-C221-45D7-A6E5-C29492C75CF7}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "NexTs.Transport.Kcp", "src\NexTs.Transport.Kcp\NexTs.Transport.Kcp.csproj", "{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -115,6 +117,18 @@ Global
 		{89EE0253-C221-45D7-A6E5-C29492C75CF7}.Release|x64.Build.0 = Release|Any CPU
 		{89EE0253-C221-45D7-A6E5-C29492C75CF7}.Release|x86.ActiveCfg = Release|Any CPU
 		{89EE0253-C221-45D7-A6E5-C29492C75CF7}.Release|x86.Build.0 = Release|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Debug|x64.Build.0 = Debug|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Debug|x86.Build.0 = Debug|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Release|Any CPU.Build.0 = Release|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Release|x64.ActiveCfg = Release|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Release|x64.Build.0 = Release|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Release|x86.ActiveCfg = Release|Any CPU
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -127,5 +141,6 @@ Global
 		{255BF196-0DA2-45A9-9B22-77897C87D1A3} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{083ACCEA-B918-4480-8F60-EBC4A5DE1825} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
 		{89EE0253-C221-45D7-A6E5-C29492C75CF7} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{48ADE98B-D398-4AF3-8F74-AE1CE2756F3D} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal
