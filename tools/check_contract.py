@@ -379,6 +379,8 @@ def main() -> int:
 
     for note in notes:
         print(note)
+    if "--strict" in sys.argv:
+        errors.extend(note for note in notes if note.startswith("[skip]"))
     for w in warnings:
         print(f"[warn] {w}")
     if errors:

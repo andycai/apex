@@ -1,6 +1,7 @@
 """契约检查器的变异回归；不修改真实 proto。"""
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import check_contract as contract
@@ -25,6 +26,12 @@ class ContractShapeTests(unittest.TestCase):
     def test_qualified_type_is_normalized(self):
         self.assertEqual(self.fields("demo.User user = 1;"),
                          self.fields("User user = 1;"))
+
+    def test_strict_rejects_missing_companion_repository(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(contract, "GAME_PROTO_ROOT", Path(directory)), \
+                patch("sys.argv", ["check_contract.py", "--strict"]):
+            self.assertEqual(1, contract.main())
 
 
 if __name__ == "__main__":
