@@ -180,8 +180,9 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
   令牌没有 nonce/吊销表，登出即失效需要 jti + 吊销名单
 - `ArrayPool<byte>` 消 `Payload.ToArray()` 分配（队列已是有界 + 背压，见 `ServerOptions`）
 - `Compressed` 位落地、大包分片、`msg_ids.json` 的按用途配额校验
-- Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），但本机没有 mongod——**只做了编译验证**；
-  还需要按 `ActorId.Kind` 分集合、写关注级别、索引与归档
+- Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），并已在真库（MongoDB 7.0）上跑过
+  `./scripts/verify_mongo.sh`：两条写入分支、20 并发只一个成功、死端口 1s 放弃；
+  仍需补的是按 `ActorId.Kind` 分集合、写关注级别、索引与归档
 - Actor 迁移 / 跨服路由（当前单进程 ActorSystem）、停服灰度与状态回放
 - 服务间内部 RPC 重试 / 熔断 / 超时分级；OpenTelemetry 打点
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
@@ -192,7 +193,8 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 
 ## 验证
 
-一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build NexTs.sln` → 端到端自测）。
+一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build NexTs.sln` → 端到端自测 → 仓储实测）。
+第 5 步需要一个真 mongod（`NEXTS_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
 已实测覆盖（`samples/Server.Host` 自测 [0]–[28]）：契约元数据与 proto 对齐、粘包/半包拆帧、
