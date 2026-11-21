@@ -49,6 +49,11 @@ src/NexTs.Protobuf/              唯一引用 Google.Protobuf
 src/NexTs.Persistence.Mongo/     唯一引用 MongoDB.Driver
 src/NexTs.Transport.Tcp/         最小 TCP 传输
 samples/Server.Host/             完整装配 + 端到端自测
+  Program.cs                     装配、断言出口与需要主服务器的用例（[0]–[17] [26]）
+  SelfTestRateLimit.cs           过载与限速：[19] [22] [24]
+  SelfTestIdempotency.cs         重发与重连：[20] [21] [23]
+  SelfTestContract.cs            契约与落库：[18] [25] [27] [28]
+  MongoProbe.cs                  仓储实测（--mongo-probe，需真 mongod）
 ```
 
 生成器产物落在 `obj/generated`（`EmitCompilerGeneratedFiles=true`），**不提交进仓库**。想看实际产出：`dotnet build` 后打开 `samples/Server.Host/obj/generated/`。
