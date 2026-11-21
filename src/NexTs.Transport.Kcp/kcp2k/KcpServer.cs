@@ -67,7 +67,7 @@ namespace kcp2k
 
         public virtual bool IsActive() => socket != null;
 
-        static Socket CreateServerSocket(bool DualMode, ushort port)
+        static Socket CreateServerSocket(bool DualMode, IPEndPoint endpoint)
         {
             if (DualMode)
             {
@@ -134,19 +134,22 @@ namespace kcp2k
                     socket.IOControl(SIO_UDP_CONNRESET, new byte[] { 0x00 }, null);
                 }
 
-                socket.Bind(new IPEndPoint(IPAddress.IPv6Any, port));
+                socket.Bind(endpoint);
                 return socket;
             }
             else
             {
                 // IPv4 socket @ "0.0.0.0" : port
                 Socket socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-                socket.Bind(new IPEndPoint(IPAddress.Any, port));
+                socket.Bind(endpoint);
                 return socket;
             }
         }
 
-        public virtual void Start(ushort port)
+        public virtual void Start(ushort port) => Start(new IPEndPoint(config.DualMode ? IPAddress.IPv6Any : IPAddress.Any, port));
+
+        // NexTs: preserve the explicit listener endpoint rather than binding Any.
+        public virtual void Start(IPEndPoint endpoint)
         {
             // only start once
             if (socket != null)
@@ -156,7 +159,7 @@ namespace kcp2k
             }
 
             // listen
-            socket = CreateServerSocket(config.DualMode, port);
+            socket = CreateServerSocket(config.DualMode, endpoint);
 
             // recv & send are called from main thread.
             // need to ensure this never blocks.
@@ -310,6 +313,8 @@ namespace kcp2k
             // is this a new connection?
             if (!connections.TryGetValue(connectionId, out KcpServerConnection connection))
             {
+                // NexTs: cap expensive unauthenticated peer allocations per pump iteration.
+                if (newPeersRemaining-- <= 0) return;
                 // create a new KcpConnection based on last received
                 // EndPoint. can be overwritten for where-allocation.
                 connection = CreateConnection(connectionId);
@@ -354,10 +359,13 @@ namespace kcp2k
         // process incoming messages. should be called before updating the world.
         // virtual because relay may need to inject their own ping or similar.
         readonly HashSet<int> connectionsToRemove = new HashSet<int>();
+        int newPeersRemaining;
         public virtual void TickIncoming()
         {
             // input all received messages into kcp
-            while (RawReceiveFrom(out ArraySegment<byte> segment, out int connectionId))
+            newPeersRemaining = 16;
+            int packetsRemaining = 256;
+            while (packetsRemaining-- > 0 && RawReceiveFrom(out ArraySegment<byte> segment, out int connectionId))
             {
                 ProcessMessage(segment, connectionId);
             }
