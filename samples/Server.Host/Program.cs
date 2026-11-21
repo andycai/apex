@@ -50,6 +50,8 @@ internal static partial class Program
     private static async Task<int> Main(string[] args)
     {
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
+        // 联调模式：起服务但不跑自测，等服务端与客户端互通装置来连（见 next/tools/ci/interop.sh）
+        bool serve = Array.IndexOf(args, "--serve") >= 0;
         string? mongo = null;
         string? mongoProbe = null;
         string? probeDb = null;
@@ -121,6 +123,33 @@ internal static partial class Program
 
         await server.StartAsync().ConfigureAwait(false);
         Console.WriteLine($"listening 127.0.0.1:{transport.BoundPort}");
+
+        if (serve)
+        {
+            // 票由进程内随机密钥签出，客户端造不出来 —— 只能由这里交出去，所以必须打印。
+            // 端口用 0 让系统分配，联调装置从上面的 listening 行里解析。
+            using var stop = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => stop.Cancel();
+            foreach (var accountName in new[] { "interop" })
+            {
+                Console.WriteLine(
+                    $"interop-token={accountName}:{Tokens.Issue(DemoUids.Of(accountName), DateTimeOffset.UtcNow.AddMinutes(30))}");
+            }
+
+            Console.WriteLine("== serve 模式：等待联调，Ctrl-C 结束 ==");
+            try
+            {
+                await Task.Delay(Timeout.Infinite, stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 收到信号，正常退出
+            }
+
+            await server.StopAsync().ConfigureAwait(false);
+            return 0;
+        }
 
         const string account = "tom";
         long uid = 0;

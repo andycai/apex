@@ -144,7 +144,11 @@ await session.PushChatPushAsync(new ChatPush { Text = "hi" });
 cd samples/Server.Host
 dotnet run                                  # 默认 InMemory 仓储，零外部服务
 dotnet run -- --mongo mongodb://localhost:27017   # 切 MongoDB
+dotnet run -- --serve                             # 联调模式：不跑自测，打印端口与一张演示票后一直服务
 ```
+
+`--serve` 是给游戏仓的 `tools/ci/interop.sh` 用的：端口让系统分配、票由进程内随机密钥签出，
+客户端两样都造不出来，所以只能从这里的输出里读。
 
 首次 `dotnet restore` 需要网络：`Google.Protobuf`、`Grpc.Tools`、`MongoDB.Driver`、`Microsoft.CodeAnalysis.CSharp`（生成器，仅编译期依赖）。`Grpc.Tools` 的 `<Protobuf>` 在 build 时自动跑 protoc。
 
@@ -235,6 +239,10 @@ soak（120s × 8 连接，见下）。
 判据写在 `Soak.cs` 顶部，比基线宽一个量级，只用来拦「变差了」而不是要求快——
 第一次跑本来就是为了知道基线在哪。内存判据看托管堆不看工作集：工作集含没归还的段，
 同一份代码 20s 跑出 +36MB、120s 跑出 −2MB，拿它当判据就是拿噪声当判据。
+
+跨仓联调（游戏客户端 ↔ 本服务端）：本仓 `--serve` + 游戏仓 `tools/ci/interop.sh`，
+用例在 `next/UnityProject/Assets/Tests/Editor/Core/InteropLoginTests.cs`（`[Explicit]`，
+登录成功 / 令牌被拒 / 跨心跳周期三条）。它证明两端说的是同一种帧，其余自测只证明本端自洽。
 
 尚未验证：TLS/握手认证、KCP/WebSocket 传输、AOT/IL2CPP、多机 / 真实网卡下的压测数字
 （Mongo 真实实例已不在此列：`./scripts/verify_mongo.sh` 在 MongoDB 7.0 上跑过两条写入分支与并发竞争）。
