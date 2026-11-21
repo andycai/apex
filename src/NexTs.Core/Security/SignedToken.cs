@@ -5,7 +5,19 @@ using NexTs.Time;
 namespace NexTs.Security;
 
 /// <summary>
-/// 自包含的防篡改令牌：<c>uid.expiresBase64url.HMAC-SHA256</c>。
+/// 令牌里的身份声明。<c>SessionId == 0</c> 表示「登录票」，非 0 表示「会话票」。
+///
+/// 两种票用同一个签名器，但语义不同：登录票换来一次登录，会话票用来在重连后
+/// 认回同一个会话。会话票带着 <see cref="SessionId"/>，服务端据此判断「这张票
+/// 还是不是这个账号当前的那张」——新一轮登录会换 id，旧票当场失效。
+/// </summary>
+public readonly record struct TokenClaims(long Uid, long SessionId)
+{
+    public bool IsResumable => SessionId != 0;
+}
+
+/// <summary>
+/// 自包含的防篡改令牌：<c>uid.expires.sid.HMAC-SHA256</c>。
 ///
 /// 存在的理由是「客户端声称自己是谁」这件事不能作为身份：
 /// 只凭 LoginReq.account 映射出 uid，任何人发一个 account 就能冒充任何人。
@@ -46,7 +58,24 @@ public sealed class SignedToken
         return new SignedToken(key, clockSkew, maxLifetime, clock);
     }
 
-    public string Issue(long uid, DateTimeOffset expiresAt)
+    /// <summary>签发登录票（<c>SessionId = 0</c>）：只能用一次性的换登录，不能用来续会话。</summary>
+    public string Issue(long uid, DateTimeOffset expiresAt) => Issue(uid, expiresAt, 0);
+
+    /// <summary>
+    /// 签发会话票：票据死那个 <paramref name="sessionId"/>。
+    ///
+    /// 会话票能当登录票用（它比登录票活得久，重连时要靠它静默重登），
+    /// 所以「泄露即永久后门」这个风险靠 <paramref name="sessionId"/> 收口：
+    /// 服务端只承认「当前这个 uid 的那张」，重新登录或主动吊销后旧票立即失效。
+    /// </summary>
+    public string IssueSession(long uid, DateTimeOffset expiresAt, long sessionId)
+    {
+        if (sessionId == 0)
+            throw new ArgumentOutOfRangeException(nameof(sessionId), "会话票必须带会话 id；不带就等于一张长效登录票");
+        return Issue(uid, expiresAt, sessionId);
+    }
+
+    private string Issue(long uid, DateTimeOffset expiresAt, long sessionId)
     {
         if (uid == 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 不能为 0");
         // 有效期上限：没有它，一次配置写错就能签出一个永不过期的令牌，
@@ -54,29 +83,36 @@ public sealed class SignedToken
         if (expiresAt - _clock.UtcNow > _maxLifetime)
             throw new ArgumentOutOfRangeException(nameof(expiresAt),
                 $"有效期超过上限（{_maxLifetime.TotalDays:0.#} 天），令牌不能比撤销机制活得久");
-        var payload = $"{uid}.{expiresAt.ToUnixTimeSeconds()}";
+        var payload = $"{uid}.{expiresAt.ToUnixTimeSeconds()}.{sessionId}";
         return payload + "." + Sign(payload);
     }
 
-    /// <summary>验签 + 验期。失败返回 0，不区分原因：对端不需要知道是签名错还是过期。</summary>
-    public long Verify(string? token)
+    /// <summary>验签 + 验期。失败返回 <c>default</c>，不区分原因：对端不需要知道是签名错还是过期。</summary>
+    public TokenClaims VerifyClaims(string? token)
     {
-        if (string.IsNullOrEmpty(token)) return 0;
+        if (string.IsNullOrEmpty(token)) return default;
         var parts = token.Split('.');
-        if (parts.Length != 3) return 0;
-        if (!long.TryParse(parts[0], out var uid) || uid <= 0) return 0;
-        if (!long.TryParse(parts[1], out var expiresUnix)) return 0;
+        // 四段是唯一合法形状。写成「三段的当作老票接受」就是在为一张没有会话 id 的
+        // 长效票留后门 —— 一旦放开，补签名这件事就形同虚设。
+        if (parts.Length != 4) return default;
+        if (!long.TryParse(parts[0], out var uid) || uid <= 0) return default;
+        if (!long.TryParse(parts[1], out var expiresUnix)) return default;
+        if (!long.TryParse(parts[2], out var sessionId) || sessionId < 0) return default;
 
-        var payload = parts[0] + "." + parts[1];
+        var payload = parts[0] + "." + parts[1] + "." + parts[2];
         if (!CryptographicOperations.FixedTimeEquals(
-                Encoding.ASCII.GetBytes(Sign(payload)), Encoding.ASCII.GetBytes(parts[2])))
-            return 0;
+                Encoding.ASCII.GetBytes(Sign(payload)), Encoding.ASCII.GetBytes(parts[3])))
+            return default;
 
         if (DateTimeOffset.FromUnixTimeSeconds(expiresUnix) + _clockSkew < _clock.UtcNow)
-            return 0;
+            return default;
 
-        return uid;
+        return new TokenClaims(uid, sessionId);
     }
+
+    /// <summary>只要 uid 的那条路：登录票与会话票都算数。
+    /// 需要区分两种票的调用方（续会话要校验会话 id）请用 <see cref="VerifyClaims"/>。</summary>
+    public long Verify(string? token) => VerifyClaims(token).Uid;
 
     private string Sign(string payload)
     {

@@ -64,6 +64,13 @@ public sealed class ServerOptions
     public int RequestDeduplicationCapacity { get; init; } = 8192;
 
     /// <summary>
+    /// 会话票有效期。登录成功时签一张，断线重连拿它静默重登。
+    /// 默认 7 天：要跨过「用户睡一觉」与「手机上切个网」；再长就该重新授权了。
+    /// 必须小于 <c>SignedToken</c> 的有效期上限，否则签发时会直接抛错。
+    /// </summary>
+    public TimeSpan SessionTicketLifetime { get; init; } = TimeSpan.FromDays(7);
+
+    /// <summary>
     /// 框架内所有时间读取的唯一入口（限速窗口、去重窗口、Actor 空闲回收）。
     /// 不传用系统时钟；传 <see cref="ManualClock"/> 就能把"过了两分钟"变成一次函数调用。
     /// </summary>
@@ -82,6 +89,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
     private readonly RequestDeduplicator? _dedupe;
+
+    /// <summary>当前生效的配置。handler 要取时钟与会话票有效期时只能从这里读。</summary>
+    public ServerOptions Options => _options;
 
     public SerializerRegistry Serializers { get; } = new();
     public MessageRouter Router { get; }
@@ -113,6 +123,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "MaxConnections 必须为正数");
         if (_options.ShutdownDrainTimeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout 必须为正数");
+        if (_options.SessionTicketLifetime <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "SessionTicketLifetime 必须为正数");
         _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
         _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
             ? new RequestDeduplicator(

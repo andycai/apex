@@ -22,16 +22,18 @@ internal static class ActorsOf
 public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
 {
     /// <summary>
-    /// 凭据由宿主注入（示例用 SignedToken）。这里绝不拿 req.Account 直接当 uid：
-    /// 那样任何人发一个 account 就冒充了它。
+    /// 凭据校验器由宿主注入（示例用 SignedToken）。返回 uid 与会话 id：
+    /// 会话 id 为 0 表示「登录票」，非 0 表示「会话票」。
+    /// 这里绝不拿 req.Account 直接当 uid：那样任何人发一个 account 就冒充了它。
     /// </summary>
-    public static Func<string, long>? VerifyCredential { get; set; }
+    public static Func<string, TokenClaims>? VerifyCredential { get; set; }
 
     /// <summary>
-    /// 会话票签发器，由宿主注入。重连时客户端拿它静默重登，不必让用户再授权一次。
-    /// 和登录票同一个签名器签 —— 所以在有效期内它等价于一张能登录的票，这是当前取舍。
+    /// 会话票签发器，由宿主注入：(uid, 会话 id, 过期时刻)。
+    /// 重连时客户端拿它静默重登，不必让用户再授权一次。
+    /// 票据死会话 id —— 新一轮登录会换 id，旧票当场失效，这是「不需要撤销表」的那一半。
     /// </summary>
-    public static Func<long, string>? IssueSession { get; set; }
+    public static Func<long, long, DateTimeOffset, string>? IssueSession { get; set; }
 
     public override async ValueTask<LoginRes> HandleAsync(Session session, LoginReq req, CancellationToken ct)
     {
@@ -46,11 +48,36 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
             return new LoginRes { Error = ErrorCode.InvalidRequest };
         }
 
-        long uid = verify(req.Token);
+        TokenClaims claims = verify(req.Token);
         // 失败走业务错误字段（ErrorCode.TokenExpired），不是框架 401：
         // 「令牌被拒」是登录业务能表达的状态，客户端据此提示重新授权；
         // 框架层 401 留给「没登录就发业务消息」那种闸门拒绝。
-        if (uid == 0) return new LoginRes { Error = ErrorCode.TokenExpired };
+        if (claims.Uid == 0) return new LoginRes { Error = ErrorCode.TokenExpired };
+
+        var options = session.Server.Options;
+        DateTimeOffset now = options.Clock.UtcNow;
+        DateTimeOffset expiresAt = now + options.SessionTicketLifetime;
+        long sessionId;
+        if (claims.IsResumable)
+        {
+            // 会话票只认「这个账号当前那一代」。重新登录、主动踢人之后旧票立即失效，
+            // 所以一张泄露的会话票最多用到下一次登录为止，而不是活满 7 天。
+            // 这里不换 id：换掉的话每次重连都要重签一张，而重连恰恰在票刚失效时最需要它。
+            if (!session.Server.Players.IsCurrentSession(claims.Uid, claims.SessionId, now))
+            {
+                Console.WriteLine(
+                    $"[handler] 拒绝续会话：uid={claims.Uid} 的会话票已失效（session={claims.SessionId}）");
+                return new LoginRes { Error = ErrorCode.TokenExpired };
+            }
+
+            sessionId = claims.SessionId;
+        }
+        else
+        {
+            sessionId = session.Server.Players.BeginSession(claims.Uid, expiresAt);
+        }
+
+        long uid = claims.Uid;
 
         // 登录也走 Actor：串行累加 LoginCount，避免同一账号并发登录计数错乱
         await ActorsOf.Get(session)
@@ -62,8 +89,8 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
         var issue = IssueSession
             ?? throw new InvalidOperationException("宿主未配置会话票签发器（LoginHandler.IssueSession）");
         Console.WriteLine(
-            $"[handler] login account={req.Account} uid={uid} app_version={req.AppVersion} protocol_version={req.ProtocolVersion}");
-        return new LoginRes { PlayerId = uid, Session = issue(uid) };
+            $"[handler] login account={req.Account} uid={uid} session={sessionId} app_version={req.AppVersion} protocol_version={req.ProtocolVersion}");
+        return new LoginRes { PlayerId = uid, Session = issue(uid, sessionId, expiresAt) };
     }
 }
 

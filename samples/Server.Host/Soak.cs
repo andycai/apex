@@ -66,8 +66,9 @@ internal static class Soak
         await using var server = new ServerHost(transport, options);
         server.Error += ex => errors.Enqueue($"{ex.GetType().Name}: {ex.Message}");
         server.Notice += n => errors.Enqueue($"notice: {n}");
-        LoginHandler.VerifyCredential = Program.Tokens.Verify;
-        LoginHandler.IssueSession = uid => Program.Tokens.Issue(uid, DateTimeOffset.UtcNow.AddDays(7));
+        LoginHandler.VerifyCredential = Program.Tokens.VerifyClaims;
+        LoginHandler.IssueSession = (uid, sessionId, expiresAt) =>
+            Program.Tokens.IssueSession(uid, expiresAt, sessionId);
         server.Serializers.RegisterAll();
         server.Router.RegisterGenerated();
 

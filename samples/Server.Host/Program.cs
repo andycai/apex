@@ -119,9 +119,10 @@ internal static partial class Program
         };
         var server = new ServerHost(transport, options);
         // 凭据校验器由宿主注入：handler 只认「令牌里的 uid」，不认客户端自报的账号
-        LoginHandler.VerifyCredential = Tokens.Verify;
-        // 会话票比登录票活得久：重连要能静默重登，不能让用户每隔十分钟重新授权一次
-        LoginHandler.IssueSession = uid => Tokens.Issue(uid, DateTimeOffset.UtcNow.AddDays(7));
+        LoginHandler.VerifyCredential = Tokens.VerifyClaims;
+        // 会话票比起登录票活得久：重连要能静默重登，不能让用户每隔十分钟重新授权一次。
+        // 票据死会话 id，所以一张泄露的票最多用到下一次登录为止。
+        LoginHandler.IssueSession = (uid, sessionId, expiresAt) => Tokens.IssueSession(uid, expiresAt, sessionId);
 
         server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
         if (server.Actors is not null)
@@ -576,6 +577,8 @@ internal static partial class Program
         await ReconnectResetsRequestIdsAsync().ConfigureAwait(false);
 
         await StaleVersionCannotOverwriteAsync().ConfigureAwait(false);
+
+        await SessionTicketIsBoundToSessionAsync().ConfigureAwait(false);
 
         // ── [17] 身份来自服务端签发的令牌，不来自客户端自报的账号 ──
         {
