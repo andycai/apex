@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using Google.Protobuf;
 using NexTs.Actors;
@@ -342,10 +343,18 @@ internal static class Program
                     Check("[15] 登录后 uid 已绑定", slowServer.Players.Count == 1,
                         $"(Players={slowServer.Players.Count})");
 
-                // 不读响应，一口气灌 60 帧：容量 1 + 300ms 的 handler 必然溢出
-                for (int i = 0; i < 60; i++)
-                    await flooder.SendAsync(MakeProto(MsgIds.AddCoinsReq, 100 + i, new AddCoinsReq { Delta = 1 }))
-                        .ConfigureAwait(false);
+                // 不读响应，一口气灌 60 帧：容量 1 + 300ms 的 handler 必然溢出。
+                // 服务端可能在写完之前就按预期断开，那一下写会抛 Broken pipe——
+                // 那是本用例想看到的结果，不是失败；不包起来就是未捕获异常把整个自测 abort。
+                bool closedDuringFlood = false;
+                try
+                {
+                    for (int i = 0; i < 60; i++)
+                        await flooder.SendAsync(MakeProto(MsgIds.AddCoinsReq, 100 + i, new AddCoinsReq { Delta = 1 }))
+                            .ConfigureAwait(false);
+                }
+                catch (IOException) { closedDuringFlood = true; }
+                catch (SocketException) { closedDuringFlood = true; }
 
             // 溢出后在 5s 内应报出慢消费者；不等它判定就无法区分「还没处理」与「永远不会处理」
             var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -360,15 +369,20 @@ internal static class Program
                 $"({string.Join(" | ", slowErrors)})");
 
             // 报错但不断链 = 客户端留在一个永远没人读的半死连接上。服务端必须主动关掉它。
-            bool closedByServer = false;
-            try
+            // 灌包中途已被断开也算「已关闭」：同一个事实的早到版本。
+            bool closedByServer = closedDuringFlood;
+            if (!closedByServer)
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await flooder.ReadAsync(cts.Token).ConfigureAwait(false);
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await flooder.ReadAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (EndOfStreamException) { closedByServer = true; }
+                catch (IOException) { closedByServer = true; }
+                catch (SocketException) { closedByServer = true; }
+                catch (OperationCanceledException) { }  // 还在被读：没关
             }
-            catch (EndOfStreamException) { closedByServer = true; }
-            catch (IOException) { closedByServer = true; }
-            catch (OperationCanceledException) { }  // 还在被读：没关
             Check("[15] 慢消费者连接被服务端关闭", closedByServer, "(客户端仍可读 = 半死连接)");
             flooder.Dispose();
             flooder = null;
