@@ -12,6 +12,8 @@ ActorBase 在第一次 Tell、Ask 或 Stop 时惰性启动，构造函数只初�
 
 回收持有槽位直到 StopAsync 成功，失败保留原槽位并报告 ActorError。ActorBase 的最终落库放在可重试的 StopAsync 中，失败向调用方传播，邮箱已关闭但脏状态仍在原实例；再次停止只重试最终落库，不重新执行业务。容器 StopAllAsync 保留失败实例并聚合抛错，DisposeAsync 失败后允许再次重试。状态冲突不自动合并，仍需宿主处理。
 
+StopAllAsync 结束后允许新业务进入，空闲回收循环持续运行，失败实例也能在仓储恢复后由回收器重试。只有 DisposeAsync 才取消并等待回收循环。激活失败后的槽位清理与新准入共用准入锁，并再次检查在途计数，避免旧调用退出时移除已经被新调用占用的槽位。
+
 ## 曾考虑的替代方案
 
 **构造函数自动启动并延迟到线程池。** 调度顺序不能保证派生构造先完成，故选择首次公开操作启动。
@@ -24,4 +26,4 @@ ActorBase 在第一次 Tell、Ask 或 Stop 时惰性启动，构造函数只初�
 
 未使用的 Actor 不立即加载状态。停止失败后该实例拒绝新业务，宿主需修复仓储并重试停止；此机制保护进程内状态，不提供进程崩溃耐久性、自动冲突合并或跨节点所有权。
 
-正式回归由 Server.Host 的 ActorLifecycleAsync 执行，入口 `dotnet run --project samples/Server.Host -- --actor-lifecycle-only`；覆盖同步仓储初始化、停止失败恢复、Dispose 重试、空闲回收失败保留、回收重叠和并发业务准入。
+正式回归由 Server.Host 的 ActorLifecycleAsync 执行，入口 `dotnet run --project samples/Server.Host -- --actor-lifecycle-only`；覆盖同步仓储初始化、停止失败恢复、Dispose 重试、空闲回收失败保留、回收重叠、并发业务准入、激活失败清理竞争，以及 StopAll 成功或失败后继续空闲回收。
