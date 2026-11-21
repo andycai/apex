@@ -23,6 +23,8 @@
 - [2026-11-21｜命令失败] **编辑器诊断不能当判据：** 批量改名后 pi-lens/LSP 会对 Program.cs 报 40 条 `A namespace cannot directly contain members` / `MsgIds does not exist`，而 `dotnet build` 每次都是 0 error。按 LSP 的红去改代码会改坏一个本来绿的树 -> 只认 `./scripts/verify.sh`（内含 `dotnet build NexTs.sln`），LSP 的红先当噪音，除非构建也红 ｜ 执行者: type（verify.sh 的构建段会在同一次运行里证伪）
 - [2026-11-21｜缺陷] **`ConcurrentDictionary.TryRemove` 比的是引用：** `Evict` 用 `new Lazy<IActor>(() => actor)` 去删，内容一样但引用不同，永远删不掉，激活失败的 Actor 于是永久钉住那个 uid -> 先 `TryGetValue` 取回字典里那个实例，按引用比对后再删 ｜ 执行者: type（自测 `[10] 激活失败后容器淘汰该实例`）
 - [2026-11-21｜缺陷] **停服排空要快照在前面：** 先停传输再读会话表，会读到一张已经被 `OnDisconnected` 摘空的表，在途 handler 既不 Complete 也不排空 -> 先 `_sessions.Values.ToList()` 再停传输 ｜ 执行者: type（自测 `[12]`，曾 3 次里红 2 次）
+- [2026-11-21｜缺陷] **`verify.sh | grep` 会把退出码换成 grep 的：** 用 `./scripts/verify.sh 2>&1 | grep -E '^=='` 看结果，管道退出码是 grep 的 0，`dotnet run` abort（exit=134）被完全藏住，直到单独 `echo $?` 才暴露 -> 验完整链路时先 `./scripts/verify.sh >/tmp/v.log 2>&1; echo $?`，再对日志 grep ｜ 执行者: doc
+- [2026-11-21｜缺陷] **可选参数 = 静默降级通道：** `IClock? clock = null` 让「宿主忘了把时钟传下来」变成一次静默回落，两边闸不同源只在 `ManualClock` 下暴露，而那条路径没人测 -> 这类基础设施依赖一律做成**必填参数**（漏传变编译错误），工厂签名带它、`ActorBase` 构造也带它，两跳都堵 ｜ 执行者: type（`ActorBase` 的 `IClock` 必填，丢掉即 CS7036；自测 `[26]` 第四条走容器）
 
 ## 什么时候写
 
