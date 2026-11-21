@@ -13,10 +13,10 @@ public sealed class StateConflictException : Exception
     public long ExpectedVersion { get; }
     public long ActualVersion { get; }
 
-    public StateConflictException(string stateId, long expectedVersion, long actualVersion)
-        : base($"状态 {stateId} 版本冲突：期望 {expectedVersion}，实际 {actualVersion}")
+    public StateConflictException(StateKey key, long expectedVersion, long actualVersion)
+        : base($"状态 {key} 版本冲突：期望 {expectedVersion}，实际 {actualVersion}")
     {
-        StateId = stateId;
+        StateId = key.Value;
         ExpectedVersion = expectedVersion;
         ActualVersion = actualVersion;
     }
@@ -34,15 +34,18 @@ public readonly record struct StateEnvelope<TState>(TState State, long Version) 
 /// 会让后写的一方静默吃掉先写的一方（split-brain 时正确的那份数据被丢掉）。
 /// 冲突时抛 <see cref="StateConflictException"/>，由调用方决定重载还是停机。
 /// </para>
+/// <para>
+/// 键的类型是 <see cref="StateKey"/> 而不是 <c>string</c>：让「手拼一个键」在编译期就失败。
+/// </para>
 /// </summary>
 public interface IStateRepository<TState> where TState : class, new()
 {
-    Task<StateEnvelope<TState>?> LoadAsync(string id, CancellationToken ct);
+    Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct);
 
     /// <summary>写入并返回新版本号；<paramref name="expectedVersion"/> 不匹配时抛 <see cref="StateConflictException"/>。</summary>
-    Task<long> SaveAsync(string id, TState state, long expectedVersion, CancellationToken ct);
+    Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct);
 
-    Task DeleteAsync(string id, CancellationToken ct);
+    Task DeleteAsync(StateKey key, CancellationToken ct);
 }
 
 /// <summary>零依赖默认实现，自测/单机可用；生产换 MongoStateRepository。</summary>
@@ -54,33 +57,33 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
     // 存序列化后的字节，模拟「落库是拷贝」：Actor 之后改内存不会污染已持久化快照
     private readonly ConcurrentDictionary<string, Entry> _store = new();
 
-    public Task<StateEnvelope<TState>?> LoadAsync(string id, CancellationToken ct)
+    public Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
-        if (!_store.TryGetValue(id, out var entry)) return Task.FromResult<StateEnvelope<TState>?>(null);
+        if (!_store.TryGetValue(key.Value, out var entry)) return Task.FromResult<StateEnvelope<TState>?>(null);
         var state = JsonSerializer.Deserialize<TState>(entry.Bytes);
         return Task.FromResult<StateEnvelope<TState>?>(state is null ? null : new(state, entry.Version));
     }
 
-    public Task<long> SaveAsync(string id, TState state, long expectedVersion, CancellationToken ct)
+    public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
     {
         while (true)
         {
-            _store.TryGetValue(id, out var existing);
+            _store.TryGetValue(key.Value, out var existing);
             var actual = existing?.Version ?? 0;
             if (actual != expectedVersion)
-                throw new StateConflictException(id, expectedVersion, actual);
+                throw new StateConflictException(key, expectedVersion, actual);
 
             var next = new Entry(JsonSerializer.SerializeToUtf8Bytes(state), expectedVersion + 1);
             bool ok = existing is null
-                ? _store.TryAdd(id, next)
-                : _store.TryUpdate(id, next, existing);   // 比对整条，等价于「版本没被别人改过」
+                ? _store.TryAdd(key.Value, next)
+                : _store.TryUpdate(key.Value, next, existing);   // 比对整条，等价于「版本没被别人改过」
             if (ok) return Task.FromResult(next.Version);
         }
     }
 
-    public Task DeleteAsync(string id, CancellationToken ct)
+    public Task DeleteAsync(StateKey key, CancellationToken ct)
     {
-        _store.TryRemove(id, out _);
+        _store.TryRemove(key.Value, out _);
         return Task.CompletedTask;
     }
 }

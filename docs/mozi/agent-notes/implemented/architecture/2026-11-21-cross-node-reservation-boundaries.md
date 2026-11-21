@@ -13,8 +13,8 @@ Status: implemented
 **现在不拆进程，只钉三处延期成本高的，其余全部推迟到触发条件出现。**
 
 1. **时间源收敛到 `IClock`**（`src/NexTs.Core/Time/IClock.cs`）。墙钟 `UtcNow` 与单调间隔 `TimestampMs` 是两个成员，一处配置（`ServerOptions.Clock`）。理由：12 处散落调用且随 handler 增长；跨节点时钟对齐、令牌宽限、去重窗口、空闲回收全依赖它，不注入就只能靠真实等待或手搓时间戳测。
-2. **落库键收敛到 `StateKey.Of`**（`src/NexTs.Core/Persistence/StateKey.cs`）。这是全仓唯一一处「改晚了必须迁数据」的地方，格式由自测 `[27]` 钉住。
-3. **所有权表 + 会变红的检查**（`docs/mozi/local/ARCHITECTURE.md` 的「数据所有权」+ `tools/check_arch.py`）。边界原来只是文字，`PlayerSessionRegistry` 这种全进程共享字典没有任何机制阻止第二个模块直接写。9 条检查里 7 条是所有权与稳定性事实的机械形式（现已扩到 10 条，并把 `samples/` 纳入扫描——宿主才是最容易不守纪律的那半边）。
+2. **落库键收敛到 `StateKey`**（`src/NexTs.Core/Persistence/StateKey.cs`）。这是全仓唯一一处「改晚了必须迁数据」的地方，格式由自测 `[27]` 钉住。**它后来从 `static class` 变成了独立类型**：`IStateRepository` 三个方法收 `StateKey` 而不再是 `string`，构造函数私有，唯一生成途径是 `StateKey.Of(ActorId)`。起因是 `check_arch.py` 里那三条落库键正则实测拦不住「先拼到变量再传」——正则不追数据流，继续打补丁只是假的安全感。改成类型后，字面量 / 插值 / `Convert.ToString(...)` / 变量全都编译不过（实测 CS1503），那三条正则也随之删除（检查项 10 → 7）。这是 `IClock` 用必填参数堵静默降级的同一手法：能让编译器判的，不要交给纪律。
+3. **所有权表 + 会变红的检查**（`docs/mozi/local/ARCHITECTURE.md` 的「数据所有权」+ `tools/check_arch.py`）。边界原来只是文字，`PlayerSessionRegistry` 这种全进程共享字典没有任何机制阻止第二个模块直接写。9 条检查里 7 条是所有权与稳定性事实的机械形式（现已扩到 10 条，并把 `samples/` 纳入扫描——宿主才是最容易不守纪律的那半边）。**注：落库键那三条正则后来被 `StateKey` 类型取代并删除，现为 7 项。**
 4. **拓扑固化到编译期常量**（`proto/topology.json` → 生成的 `Topology`）。定下的是**格式**不是**集群**：`kind → zone/node` 的扁平归属表 + `local {zone,node}`，生成 `ZoneOfKind` / `NodeOfKind` / `IsLocalKind`。这样「新加一个 ActorKind 却忘了让它可路由」在自测 `[28]` 与 NXT013 里变红，而不是等到第一个跨服调用才发现。
 
 推迟的三项与它们的触发条件：
@@ -49,9 +49,9 @@ Status: implemented
 - `src/NexTs.Core/Server/ServerHost.cs`：`ServerOptions.Clock`，传给 `Session`、`RequestDeduplicator`、`ActorSystem`；`ServerOptions.ActorFactory` 是 `Func<ActorId, IClock, IActor>`。
 - `src/NexTs.Core/Actors/ActorSystem.cs`：`GetOrCreate` 把 `_clock` 递给工厂——时钟从容器到 Actor 的最后一跳也是显式参数。
 - `src/NexTs.Core/Actors/Actor.cs`、`src/NexTs.Core/Security/SignedToken.cs`：构造接受可选 `IClock`。
-- `src/NexTs.Core/Persistence/StateKey.cs`：唯一落库键生成点。
+- `src/NexTs.Core/Persistence/StateKey.cs`：唯一落库键生成点；同时是**类型**而非常量工厂，仓储接口收它而不是 `string`。
 - `proto/topology.json` + `src/NexTs.SourceGenerator/TopologySpec.cs` + `CodeEmitter.EmitTopology`：归属表 → `Topology.g.cs`；歧义 / 缺 `local` / `local.zone` 不存在报 NXT013。
 - `samples/Server.Host/Server.Host.csproj`：`topology.json` 作为 `AdditionalFiles` 喂给生成器。
-- `tools/check_arch.py` + `scripts/verify.sh` 第 2 步：10 条架构检查，扫 `src/` 与 `samples/`。
+- `tools/check_arch.py` + `scripts/verify.sh` 第 2 步：7 条架构检查，扫 `src/` 与 `samples/`。
 - `docs/mozi/local/ARCHITECTURE.md`：「数据所有权」表（6 行可变状态）与三条稳定事实（时间源唯一入口、落库键是契约、拓扑是编译期常量）。
 - 自测：`samples/Server.Host/Program.cs` 的 `[26]`（去重窗口到期 / 令牌宽限 / Actor 时间戳）、`[27]`（键格式）、`[28]`（拓扑归属：已用 kind 全部有归属、未登记 kind 返回 null 而非「当本地」）。

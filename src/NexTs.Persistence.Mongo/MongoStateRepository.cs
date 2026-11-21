@@ -71,19 +71,20 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
                 Builders<StateDocument<TState>>.IndexKeys.Ascending(d => d.UpdatedAtUtc)),
             cancellationToken: ct);
 
-    public async Task<StateEnvelope<TState>?> LoadAsync(string id, CancellationToken ct)
+    public async Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);
         using var cursor = await _collection
-            .FindAsync(d => d.Id == id, cancellationToken: timeout.Token)
+            .FindAsync(d => d.Id == key.Value, cancellationToken: timeout.Token)
             .ConfigureAwait(false);
         var doc = await cursor.FirstOrDefaultAsync(timeout.Token).ConfigureAwait(false);
         return doc is null ? null : new StateEnvelope<TState>(doc.State, doc.Version);
     }
 
-    public async Task<long> SaveAsync(string id, TState state, long expectedVersion, CancellationToken ct)
+    public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);
+        var id = key.Value;
         var next = expectedVersion + 1;
         var doc = new StateDocument<TState>
         {
@@ -103,7 +104,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
             }
             catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
             {
-                throw new StateConflictException(id, expectedVersion,
+                throw new StateConflictException(key, expectedVersion,
                     await ReadVersionAsync(id, timeout.Token).ConfigureAwait(false));
             }
         }
@@ -118,7 +119,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
             timeout.Token).ConfigureAwait(false);
 
         if (result.MatchedCount == 0)
-            throw new StateConflictException(id, expectedVersion,
+            throw new StateConflictException(key, expectedVersion,
                 await ReadVersionAsync(id, timeout.Token).ConfigureAwait(false));
 
         return next;
@@ -142,10 +143,10 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
         catch (Exception) { return -1; }
     }
 
-    public Task DeleteAsync(string id, CancellationToken ct)
+    public Task DeleteAsync(StateKey key, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);
-        return _collection.DeleteOneAsync(d => d.Id == id, timeout.Token);
+        return _collection.DeleteOneAsync(d => d.Id == key.Value, timeout.Token);
     }
 
     /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>

@@ -20,7 +20,7 @@
 - **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测通过 ==`，且 `[0]`–`[28]` 每条检查都是 `PASS`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
 - **单一断言出口：** 自测里只允许用 `Check(...)` / `CheckEq(...)`，禁止裸 `Console.WriteLine` 断言——它不会让进程失败。
 - **契约校验（无 .NET SDK 时）：** `python3 tools/check_contract.py`。判定标准：输出 `=== 契约校验通过（proto 注释 / MsgId / @resp 三者一致） ===`。
-- **架构边界：** `python3 tools/check_arch.py`。判定标准：输出 `=== 架构检查通过（10 项 / … 个源文件） ===`。它已接进 `verify.sh` 的第 2 步；下面「稳定事实」里能机械判定的那几条都在这里，改坏了会红而不是靠人记。扫描范围是 `src/` **加** `samples/`：宿主和探针才是新增代码最容易写下 `Assembly.GetTypes()` 或手拼落库键的地方，只扫 `src/` 等于把最没纪律的那一半关在门外。三条规则明知地只管 `src/`，理由写在规则自己的 `why` 里。
+- **架构边界：** `python3 tools/check_arch.py`。判定标准：输出 `=== 架构检查通过（7 项 / … 个源文件） ===`。它已接进 `verify.sh` 的第 2 步；下面「稳定事实」里能机械判定的那几条都在这里，改坏了会红而不是靠人记。扫描范围是 `src/` **加** `samples/`：宿主和探针才是新增代码最容易写下 `Assembly.GetTypes()` 的地方，只扫 `src/` 等于把最没纪律的那一半关在门外。两条规则明知地只管 `src/`，理由写在规则自己的 `why` 里。
 - **仓储实测（需真 mongod）：** `./scripts/verify_mongo.sh`（连接串可用 `NEXTS_MONGO_URL` 或首个参数覆盖）。判定标准：输出 `== 仓储实测通过 ==` 且 exit 0。它只读写自己的 `nexts_probe` 库，开跑前 drop、跑完再 drop，可以反复执行。自测里的 `--mongo` 跑的是整套内存用例换仓储，与它互补：那一条验证的是「用 Mongo 也能跑完」，这一条验证的是「乐观锁在真库上真的挡住了并发写」。
 - **生成器产物查看：** `dotnet build` 后读 `samples/Server.Host/obj/generated/`。不入库，`.gitignore` 已忽略。
 
@@ -35,7 +35,7 @@
 | 连接身份（`Session.UserId`） | `Session` 实例 | `ServerHost.CompleteLogin` → `Session.MarkAuthenticated` | handler 只读 |
 | uid → 连接绑定 | `PlayerSessionRegistry` | `ServerHost.CompleteLogin` / `Detach` | handler 只读 `TryGet`；`check_arch.py` 禁止其它文件调用 `Bind`/`Unbind` |
 | 重发去重表 | `RequestDeduplicator` | `ServerHost.ProcessAsync`（`TryBegin`/`Complete`） | 不存在其它访问者 |
-| 落库键（`kind:key`） | `StateKey.Of` | 该函数本身 | 所有仓储调用的第一个参数必须是 `StateKey.Of(...)`；`check_arch.py` 同时禁 `x.ToString()`、字面量/插值与 `SaveAsync<T>(` / 具名参数等调用形态。**已知边界**：先 `var k = $"{...}"` 再传入的写法拦不住——正则不追数据流，那条靠 review |
+| 落库键（`kind:key`） | `StateKey` 类型本身（构造私有，只能 `StateKey.Of(ActorId)`） | 该类型本身 | 仓储接口收 `StateKey` 而不是 `string`：字面量、插值、`Convert.ToString(...)`、先拼到变量再传，全部编译不过（实测 CS1503）。这里没有正则规则——编译器已经接替了它 |
 | 时间（墙钟 / 单调间隔） | `IClock`（`ServerOptions.Clock` 一处配置） | `SystemClock` / 测试用 `ManualClock` | `ActorBase` 的 `IClock` 是必填参数，工厂无从丢弃；`check_arch.py` 禁止在 `Time/` 与 `Persistence.Mongo` 之外读墙钟/`Stopwatch`/`TimeProvider` |
 
 ## 稳定事实
@@ -49,7 +49,7 @@
 - **令牌边界：** `SignedToken` 默认宽限 10 秒（只覆盖时钟漂移，别开大——宽限期就是「已过期令牌仍可用」的时长）、最长有效期 7 天、密钥至少 32 字节。签名比对用 `FixedTimeEquals`，失败统一返回 0（不区分签名错/过期，对端不需要知道）。
 - **零反射约束：** 启动期不使用 `Assembly.GetTypes()` / `Activator`；Handler 与热更模块都由生成器产出显式 `new`，这是 Native AOT 安全的前提，不要为了少写注册代码而恢复反射扫描。
 - **时间源唯一入口：** 框架内所有「现在几点 / 过了多久」都走 `IClock`（`ServerOptions.Clock`），墙上时间与单调间隔是两个成员，不要用 `UtcNow` 代替间隔——NTP 回拨会让去重窗口与限速额度倒流。时钟从容器向下的每一跳都是显式参数：`ServerOptions.ActorFactory` 的签名是 `Func<ActorId, IClock, IActor>`，`ActorSystem` 把同一个 `_clock` 递给工厂，而 `ActorBase` 的构造函数把 `IClock` 定为第三个**必填**参数（没有 `?? SystemClock.Instance` 的回落）。所以「Actor 盖的 `LastActiveUtc`」与「sweeper 读的现在」不可能异源：工厂想丢掉时钟就构造不出 Actor。手工钟下这一条尤其致命：两边差出几个小时会让空闲回收静默失效。唯一例外是 `Persistence.Mongo` 的 `UpdatedAtUtc`——它是 `MongoStateRepository` 写库时自己盖的墙钟戳，只供运维观察，不参与任何判定；改成注入会强迫每次写库都多一次时区依赖，收益为零。
-- **落库键是契约：** `StateKey.Of(ActorId)` = `kind:key`，是目前唯一的生成点，自测 `[27]` 钉住格式。`ActorId` 是领域身份，不是拓扑地址：**zone/节点不进 `ActorId`、也不是持久化分片键**（否则已落库的 `_id` 要全量迁移）。真要做跨节点路由时加只在路由层用的 `ActorAddress(ZoneId, ActorId)`，「迁服」是搬库不是改 id。
+- **落库键是契约：** `StateKey.Of(ActorId)` = `kind:key`，是目前唯一的生成点，自测 `[27]` 钉住格式。键有独立类型，`IStateRepository` 三个方法都收 `StateKey`：这不是风格偏好，而是让「手拼键」在编译期就失败——`check_arch.py` 曾经用三条正则守这条，实测 `var k = $"{...}"` 这类写法根本拦不住，正则不追数据流；改成类型之后那三条规则已删除。`ActorId` 是领域身份，不是拓扑地址：**zone/节点不进 `ActorId`、也不是持久化分片键**（否则已落库的 `_id` 要全量迁移）。真要做跨节点路由时加只在路由层用的 `ActorAddress(ZoneId, ActorId)`，「迁服」是搬库不是改 id。
 - **乐观锁的两条分支都在真库上验过：** `expectedVersion == 0` 走 `InsertOne` 撞 `_id` 唯一索引，其它走 `ReplaceOne` 带 `Version` 过滤 + `MatchedCount == 0`。两条分支不共享代码路径，所以只测其中一条等于没测——`verify_mongo.sh` 各测一条，并用 20 个同版本并发写钉住「恰好一个成功」。改这两条分支中的任何一条（包括把 filter 去掉）都会让那条命令变红。
 - **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。
 - **拓扑也是编译期常量：** `proto/topology.json` 是 kind 归属（`kind → zone/node`）与「本机是谁」（`local`）的唯一数据源，生成器产出 `Topology.ZoneOfKind/NodeOfKind/IsLocalKind` 与 `LocalZone/LocalNode`。字段顺序无关，但**块不能嵌套**；一个 kind 只能归属一处（重复即 NXT013）——路由上的静默歧义比编译错误贵得多。未登记的 kind 一律 `null` / `false`，不要写成「没登记就当本地」。

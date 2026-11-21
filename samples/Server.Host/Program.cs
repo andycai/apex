@@ -781,13 +781,13 @@ internal static partial class Program
 
     private sealed class BrokenRepository : IStateRepository<PlayerState>
     {
-        public Task<StateEnvelope<PlayerState>?> LoadAsync(string id, CancellationToken ct)
+        public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => throw new InvalidOperationException("仓储不可用（自测注入）");
 
-        public Task<long> SaveAsync(string id, PlayerState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
             => Task.FromResult(expectedVersion + 1);
 
-        public Task DeleteAsync(string id, CancellationToken ct) => Task.CompletedTask;
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => Task.CompletedTask;
     }
 
     /// <summary>
@@ -799,19 +799,19 @@ internal static partial class Program
         private readonly InMemoryStateRepository<PlayerState> _inner = new();
         public int Interferences { get; private set; }
 
-        public void InterfereWith(string id, long expectedVersion, PlayerState state)
+        public void InterfereWith(StateKey key, long expectedVersion, PlayerState state)
         {
-            _inner.SaveAsync(id, state, expectedVersion, CancellationToken.None).GetAwaiter().GetResult();
+            _inner.SaveAsync(key, state, expectedVersion, CancellationToken.None).GetAwaiter().GetResult();
             Interferences++;
         }
 
-        public Task<StateEnvelope<PlayerState>?> LoadAsync(string id, CancellationToken ct)
-            => _inner.LoadAsync(id, ct);
+        public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
+            => _inner.LoadAsync(key, ct);
 
-        public Task<long> SaveAsync(string id, PlayerState state, long expectedVersion, CancellationToken ct)
-            => _inner.SaveAsync(id, state, expectedVersion, ct);
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+            => _inner.SaveAsync(key, state, expectedVersion, ct);
 
-        public Task DeleteAsync(string id, CancellationToken ct) => _inner.DeleteAsync(id, ct);
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);
     }
 
     private static async Task<long> CollectMaxCoinsAsync(FrameClient client, int count)

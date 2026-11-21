@@ -97,8 +97,12 @@ internal static partial class Program
     /// <summary>落库键是契约：格式变了就是数据迁移。</summary>
     private static async Task StateKeyIsContractAsync()
     {
-    CheckEq("[27] 落库键格式", StateKey.Of(ActorId.Player(1)), "player:1");
-    CheckEq("[27] 落库键与其他 kind", StateKey.Of(ActorId.Room(7)), "room:7");
+        await Task.CompletedTask;
+        CheckEq("[27] 落库键格式", StateKey.Of(ActorId.Player(1)).Value, "player:1");
+        CheckEq("[27] 落库键与其他 kind", StateKey.Of(ActorId.Room(7)).Value, "room:7");
+        // 日志和异常消息里会插值打印这个类型，ToString 必须等于 Value，
+        // 否则报错时看到的是 StateKey { Value = player:1 }
+        CheckEq("[27] 落库键的日志形式", StateKey.Of(ActorId.Player(1)).ToString(), "player:1");
     }
 
     /// <summary>拓扑常量：kind 的归属与本地身份来自 topology.json，编译期固定。</summary>
