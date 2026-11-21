@@ -89,7 +89,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     /// <summary>激活时加载状态；仓储里没有就走 OnCreateDefault。</summary>
     protected virtual async ValueTask OnActivateAsync(CancellationToken ct)
     {
-        var loaded = await _repository.LoadAsync(Id.ToString(), ct).ConfigureAwait(false);
+        var loaded = await _repository.LoadAsync(StateKey.Of(Id), ct).ConfigureAwait(false);
         State = loaded?.State ?? OnCreateDefault();
         _version = loaded?.Version ?? 0;
     }
@@ -203,7 +203,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         if (!_dirty) return;
         try
         {
-            _version = await _repository.SaveAsync(Id.ToString(), State, _version, ct).ConfigureAwait(false);
+            _version = await _repository.SaveAsync(StateKey.Of(Id), State, _version, ct).ConfigureAwait(false);
             _dirty = false;
             _lastPersistError = null;
         }

@@ -984,6 +984,10 @@ internal static class Program
             Console.WriteLine("[9] Mongo 模式：请查看 actor_state_playerstate 集合");
         }
 
+        // ── [27] 落库键是契约：格式变了就是数据迁移，所以钉在这里 ──
+        CheckEq("[27] 落库键格式", StateKey.Of(ActorId.Player(1)), "player:1");
+        CheckEq("[27] 落库键与其他 kind", StateKey.Of(ActorId.Room(7)), "room:7");
+
         // ── [26] 时钟注入：窗口、宽限、空闲都从同一个 IClock 读，时间可整段推进 ──
         {
             var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
