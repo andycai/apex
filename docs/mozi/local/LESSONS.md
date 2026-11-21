@@ -24,6 +24,7 @@
 - [2026-11-21｜缺陷] **`ConcurrentDictionary.TryRemove` 比的是引用：** `Evict` 用 `new Lazy<IActor>(() => actor)` 去删，内容一样但引用不同，永远删不掉，激活失败的 Actor 于是永久钉住那个 uid -> 先 `TryGetValue` 取回字典里那个实例，按引用比对后再删 ｜ 执行者: type（自测 `[10] 激活失败后容器淘汰该实例`）
 - [2026-11-21｜缺陷] **停服排空要快照在前面：** 先停传输再读会话表，会读到一张已经被 `OnDisconnected` 摘空的表，在途 handler 既不 Complete 也不排空 -> 先 `_sessions.Values.ToList()` 再停传输 ｜ 执行者: type（自测 `[12]`，曾 3 次里红 2 次）
 - [2026-11-21｜缺陷] **`verify.sh | grep` 会把退出码换成 grep 的：** 用 `./scripts/verify.sh 2>&1 | grep -E '^=='` 看结果，管道退出码是 grep 的 0，`dotnet run` abort（exit=134）被完全藏住，直到单独 `echo $?` 才暴露 -> 验完整链路时先 `./scripts/verify.sh >/tmp/v.log 2>&1; echo $?`，再对日志 grep ｜ 执行者: doc
+- [2026-11-21｜缺陷] **内部维护工作不能刷新活跃度：** `ActorBase` 对每个工作项都更新 `LastActiveUtc`，而每 5s 定时投的 `FlushItem` 也是一个工作项 -> 它自己把自己保活，`now - LastActiveUtc` 永远小于 `_idleTimeout`（10 分钟），空闲回收 100% 不触发，`_actors` 随 uid 一路涨且默认参数下毫无异常信号。改成先判维护项、再刷新 -> 以后再加自动投递的内部消息，一律归到维护项那一侧 ｜ 执行者: type（浸泡自测 `[29] Actor 容器在空闲回收后归零`；修前实测红、修后绿）
 - [2026-11-21｜更优做法] **能让编译器判的，不要交给纪律或正则：** 两个同形案例。(1) `IClock? clock = null` 让「宿主忘了传时钟」变成静默回落，两边闸不同源只在 `ManualClock` 下暴露；改成**必填参数**后漏传即 CS7036，工厂签名与 `ActorBase` 构造两跳都堵。(2) 落库键用三条正则守（`SaveAsync<T>(` / 具名参数 / 剥串被 `'"'` 撑坏 4 处漏洞实测全绿），而 `var k = $"{...}"; SaveAsync(k, …)` 换个行就绕过——正则不追数据流；把 `StateKey` 做成私有构造的类型后，字面量/插值/变量全部 CS1503，三条正则随即删除 -> 不变量能用类型表达的，就不要再写一条更强壮的正则 ｜ 执行者: type（CS7036 / CS1503；自测 `[26]`、`[27]`）
 
 ## 什么时候写

@@ -23,10 +23,10 @@ internal static partial class Program
     internal static int _failures;
 
     /// <summary>演示用的签名令牌。真实部署里密钥来自 KMS/环境变量，重启即换。</summary>
-    private static readonly SignedToken Tokens = SignedToken.CreateRandom();
+    internal static readonly SignedToken Tokens = SignedToken.CreateRandom();
 
     /// <summary>替某个账号签一张票——只有能调它的人（登录服）才能发身份。</summary>
-    private static LoginReq Cred(string account, TimeSpan? ttl = null)
+    internal static LoginReq Cred(string account, TimeSpan? ttl = null)
         => new()
         {
             Account = account,
@@ -53,11 +53,23 @@ internal static partial class Program
         string? mongo = null;
         string? mongoProbe = null;
         string? probeDb = null;
+        int soakSeconds = 0;
+        int soakClients = 8;
         for (int i = 0; i + 1 < args.Length; i++)
         {
             if (args[i] == "--mongo") mongo = args[i + 1];
             if (args[i] == "--mongo-probe") mongoProbe = args[i + 1];
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
+            if (args[i] == "--soak") soakSeconds = int.Parse(args[i + 1]);
+            if (args[i] == "--soak-clients") soakClients = int.Parse(args[i + 1]);
+        }
+
+        // soak 是时间维度的判据，跑几分钟，所以和主自测分开：它自带一台服务端和一套参数
+        if (soakSeconds > 0)
+        {
+            await Soak.RunAsync(soakSeconds, soakClients).ConfigureAwait(false);
+            Console.WriteLine(_failures == 0 ? "== soak 通过 ==" : $"== soak 失败：{_failures} 项 ==");
+            return _failures == 0 ? 0 : 1;
         }
 
         // 仓储探针要真 mongod，所以与主自测分开跑；这条分支跑完直接返回，不建 transport
@@ -837,7 +849,7 @@ internal static partial class Program
     }
 
     /// <summary>客户端侧也用 MsgMeta.DefaultFlags：FrameFlags 不再手写，由 @kind 推导。</summary>
-    private static byte[] MakeProto<T>(int msgId, int reqId, T body) where T : IMessage
+    internal static byte[] MakeProto<T>(int msgId, int reqId, T body) where T : IMessage
         => FrameCodec.ToArray(new Frame(MsgMeta.DefaultFlags(msgId), msgId, reqId, body.ToByteArray()));
 
     private static byte[] Concat(params byte[][] parts)
