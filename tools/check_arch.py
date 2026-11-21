@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""架构边界检查：把 ARCHITECTURE.md 里的稳定事实变成会变红的断言。
+
+存在理由：文字纪律不会让任何人失败。下面每一条都对应一条已发布的稳定性事实，
+阈值用「当前生产代码命中 0 处」校准过——所以新增一条命中就是真的越界，
+不是风格偏好。
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+CORE = "src/NexTs.Core/"
+
+RULES = [
+    (
+        "依赖方向（Core 不 using 外部实现）",
+        r"^using (MongoDB|Google\.Protobuf)",
+        lambda p: p.startswith(CORE),
+        "只允许 Core 之外的工程引用具体实现；Core 是零依赖基底。",
+    ),
+    (
+        "队列有界（禁止 Channel.CreateUnbounded）",
+        r"Channel\.CreateUnbounded",
+        lambda p: True,
+        "无界队列把内存交给对端控制；三条过载边界都是有界队列。",
+    ),
+    (
+        "时间源收敛（只允许 Time/ 与 Persistence.Mongo 读墙钟）",
+        r"DateTime(Offset)?\.UtcNow|Environment\.TickCount",
+        lambda p: not p.startswith((CORE + "Time/", "src/NexTs.Persistence.Mongo/")),
+        "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。",
+    ),
+    (
+        "零反射（禁止 Assembly.GetTypes / Activator.CreateInstance）",
+        r"Assembly\.GetTypes\(|Activator\.CreateInstance",
+        lambda p: True,
+        "AOT 侧依赖生成器产出的显式注册表。",
+    ),
+    (
+        "落库键单点（禁止用 Id.ToString() 当仓储键）",
+        r"(LoadAsync|SaveAsync)\(\s*Id\.ToString\(",
+        lambda p: True,
+        "键格式只有一个生成点 StateKey.Of；手拼等于绕开格式契约。",
+    ),
+    (
+        "注册表唯一写者（uid→连接 只由连接生命周期改）",
+        r"\bPlayers\.(Bind|Unbind)\(",
+        lambda p: p != CORE + "Server/ServerHost.cs",
+        "登录/断连是唯一的绑定来源，其它模块直接写会让注册表出现第二个真相。",
+    ),
+]
+
+
+def source_files() -> list[Path]:
+    # obj/ 与 bin/ 放的是生成器产物，不是人写的边界。
+    return [
+        p for p in SRC.rglob("*.cs")
+        if "obj" not in p.parts and "bin" not in p.parts
+    ]
+
+
+def strip_comments_and_strings(line: str) -> str:
+    """只留真正的代码，去掉行注释与字符串字面量。
+
+    注释和字符串里出现 Assembly.GetTypes 之类字样是说明，不是调用；
+    不剥掉它们，规则就会被自己的注释判红，然后被迫被关掉。
+    """
+    line = re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)
+    return re.sub(r"//.*$", "", line)
+
+
+def find(pattern: str, files: list[Path], in_scope) -> list[str]:
+    rx = re.compile(pattern)
+    offenders: list[str] = []
+    for f in files:
+        path = f.relative_to(ROOT).as_posix()
+        if not in_scope(path):
+            continue
+        for no, raw in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if rx.search(strip_comments_and_strings(raw)):
+                offenders.append(f"{path}:{no}: {raw.strip()}")
+    return offenders
+
+
+def main() -> int:
+    files = source_files()
+    failures: list[tuple[str, list[str]]] = []
+
+    core_csproj = ROOT / "src/NexTs.Core/NexTs.Core.csproj"
+    manifest = core_csproj.read_text(encoding="utf-8")
+    if "<PackageReference" in manifest or "<ProjectReference" in manifest:
+        failures.append((
+            "依赖方向（Core 零外部引用）",
+            ["src/NexTs.Core/NexTs.Core.csproj: 出现 PackageReference/ProjectReference"],
+        ))
+
+    for name, pattern, in_scope, _why in RULES:
+        offenders = find(pattern, files, in_scope)
+        if offenders:
+            failures.append((name, offenders))
+
+    if failures:
+        for name, offenders in failures:
+            print(f"FAIL {name}")
+            for o in offenders:
+                print(f"     {o}")
+        print(f"=== 架构检查失败：{len(failures)} 项 ===")
+        return 1
+
+    print(f"=== 架构检查通过（{len(RULES) + 1} 项 / {len(files)} 个源文件） ===")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -20,7 +20,22 @@
 - **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测通过 ==`，且 `[0]`–`[14]` 每条检查都是 `PASS`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
 - **单一断言出口：** 自测里只允许用 `Check(...)` / `CheckEq(...)`，禁止裸 `Console.WriteLine` 断言——它不会让进程失败。
 - **契约校验（无 .NET SDK 时）：** `python3 tools/check_contract.py`。判定标准：输出 `=== 契约校验通过（proto 注释 / MsgId / @resp 三者一致） ===`。
+- **架构边界：** `python3 tools/check_arch.py`。判定标准：输出 `=== 架构检查通过（7 项 …） ===`。它已接进 `verify.sh` 的第 2 步；下面「稳定事实」里能机械判定的那几条都在这里，改坏了会红而不是靠人记。
 - **生成器产物查看：** `dotnet build` 后读 `samples/Server.Host/obj/generated/`。不入库，`.gitignore` 已忽略。
+
+## 数据所有权
+
+跨服/多节点拆分的前提不是「代码能跑在多个进程」，而是「每份可变状态只有一处真相」。
+下表是当前唯一的所有权声明；新增共享状态必须先在这里加一行，否则它默认属于「没人负责」。
+
+| 可变状态 | 唯一所有者 | 唯一写入口 | 其它模块的访问方式 |
+| --- | --- | --- | --- |
+| `PlayerState`（金币/昵称/等级…） | 该玩家的 `ActorBase<PlayerState>` 实例 | 邮箱内 `HandleAsync`（单 reader） | `ActorSystem.AskAsync/TellAsync`，禁止直接持有 State |
+| 连接身份（`Session.UserId`） | `Session` 实例 | `ServerHost.CompleteLogin` → `Session.MarkAuthenticated` | handler 只读 |
+| uid → 连接绑定 | `PlayerSessionRegistry` | `ServerHost.CompleteLogin` / `Detach` | handler 只读 `TryGet`；`check_arch.py` 禁止其它文件调用 `Bind`/`Unbind` |
+| 重发去重表 | `RequestDeduplicator` | `ServerHost.ProcessAsync`（`TryBegin`/`Complete`） | 不存在其它访问者 |
+| 落库键（`kind:key`） | `StateKey.Of` | 该函数本身 | 所有仓储调用只经它；`check_arch.py` 禁止 `Id.ToString()` 作键 |
+| 时间（墙钟 / 单调间隔） | `IClock`（`ServerOptions.Clock` 一处配置） | `SystemClock` / 测试用 `ManualClock` | 构造注入；`check_arch.py` 禁止在 `Time/` 与 `Persistence.Mongo` 之外读墙钟 |
 
 ## 稳定事实
 
@@ -32,4 +47,6 @@
 - **重发去重的边界：** 框架只保证「同 uid + 同 MsgId + 同 RequestId」执行一次（`ServerOptions.RequestDeduplicationWindow`，默认 2 分钟，`TimeSpan.Zero` 关闭）。客户端换 RequestId 重发，框架无从判断那是重试还是新请求——那是业务幂等键，属于 handler。只缓存成功响应：失败可能是瞬时的，缓存两分钟等于让玩家反复撞同一堵墙。
 - **令牌边界：** `SignedToken` 默认宽限 10 秒（只覆盖时钟漂移，别开大——宽限期就是「已过期令牌仍可用」的时长）、最长有效期 7 天、密钥至少 32 字节。签名比对用 `FixedTimeEquals`，失败统一返回 0（不区分签名错/过期，对端不需要知道）。
 - **零反射约束：** 启动期不使用 `Assembly.GetTypes()` / `Activator`；Handler 与热更模块都由生成器产出显式 `new`，这是 Native AOT 安全的前提，不要为了少写注册代码而恢复反射扫描。
+- **时间源唯一入口：** 框架内所有「现在几点 / 过了多久」都走 `IClock`（`ServerOptions.Clock`），墙上时间与单调间隔是两个成员，不要用 `UtcNow` 代替间隔——NTP 回拨会让去重窗口与限速额度倒流。唯一例外是 `Persistence.Mongo` 的 `UpdatedAtUtc`（落库时间戳由驱动侧产生）。
+- **落库键是契约：** `StateKey.Of(ActorId)` = `kind:key`，是目前唯一的生成点，自测 `[27]` 钉住格式。`ActorId` 是领域身份，不是拓扑地址：**zone/节点不进 `ActorId`、也不是持久化分片键**（否则已落库的 `_id` 要全量迁移）。真要做跨节点路由时加只在路由层用的 `ActorAddress(ZoneId, ActorId)`，「迁服」是搬库不是改 id。
 - **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）。
