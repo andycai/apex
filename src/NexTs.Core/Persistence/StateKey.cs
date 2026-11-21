@@ -18,6 +18,14 @@ namespace NexTs.Persistence;
 /// 构造函数私有：唯一的生成途径是 <see cref="Of"/>。想手拼一个键，必须写出
 /// <c>StateKey.Of(...)</c> 这种一眼可见的东西，而不是在任何地方随手插值。
 ///
+/// <para>
+/// <c>default(StateKey)</c> 仍然存在（结构体的默认值不受私有构造函数限制），它是本类型
+/// 唯一绕得过 <see cref="Of"/> 的口子。对策是让 <see cref="Value"/> 对 default 抛错而不是
+/// 静默返回空串——否则一个没初始化的字段会往库里写一条 <c>_id = ""</c> 的文档，
+/// 那正是「静默降级」，和 <c>IClock</c> 那次要堵的是同一类问题。
+/// <see cref="ToString"/> 对 default 宽容，因为日志/异常插值不该因为一个坏值再炸一次。
+/// </para>
+///
 /// 为什么不含 zone / 节点：<c>ActorId</c> 是领域身份，拓扑是部署属性。
 /// 把 zone 拼进来会让所有已落库的 _id 从 <c>player:123</c> 变成 <c>z1:player:123</c>，
 /// 那是全量数据迁移，而且把「这个玩家在哪台机器上」泄漏进领域模型。
@@ -39,7 +47,12 @@ public readonly record struct StateKey
     /// 原始字符串，只给数据库驱动和日志用。
     /// 生产代码拿它去拼别的键，就是把刚收掉的口子重新打开。
     /// </summary>
-    public string Value => _value ?? string.Empty;
+    /// <exception cref="InvalidOperationException">
+    /// 未经过 <see cref="Of"/> 的 <c>default</c> 值。宁可炸在调用点，也不要静默写一个空键。
+    /// </exception>
+    public string Value => _value
+        ?? throw new InvalidOperationException("StateKey 未经 StateKey.Of 构造（default 值）");
 
-    public override string ToString() => Value;
+    /// <summary>日志与异常消息用；对 <c>default</c> 打印占位符而不是再抛一次。</summary>
+    public override string ToString() => _value ?? "<default>";
 }

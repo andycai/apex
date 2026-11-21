@@ -103,6 +103,15 @@ internal static partial class Program
         // 日志和异常消息里会插值打印这个类型，ToString 必须等于 Value，
         // 否则报错时看到的是 StateKey { Value = player:1 }
         CheckEq("[27] 落库键的日志形式", StateKey.Of(ActorId.Player(1)).ToString(), "player:1");
+
+        // default(StateKey) 是唯一绕得过 Of 的口子（结构体默认值不受私有构造函数限制）。
+        // Value 对它抛错，而不是静默返回空串——否则未初始化的字段会写一条 _id = "" 的文档。
+        Exception? defaultKey = null;
+        try { _ = default(StateKey).Value; }
+        catch (Exception ex) { defaultKey = ex; }
+        Check("[27] default 键取值时炸而不是返回空串", defaultKey is InvalidOperationException,
+            $"({defaultKey?.GetType().Name ?? "没炸"})");
+        CheckEq("[27] default 键的日志形式不抛", default(StateKey).ToString(), "<default>");
     }
 
     /// <summary>拓扑常量：kind 的归属与本地身份来自 topology.json，编译期固定。</summary>
