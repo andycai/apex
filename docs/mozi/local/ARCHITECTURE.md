@@ -35,7 +35,7 @@
 | 连接身份（`Session.UserId`） | `Session` 实例 | `ServerHost.CompleteLogin` → `Session.MarkAuthenticated` | handler 只读 |
 | uid → 连接绑定 | `PlayerSessionRegistry` | `ServerHost.CompleteLogin` / `Detach` | handler 只读 `TryGet`；`check_arch.py` 禁止其它文件调用 `Bind`/`Unbind` |
 | 重发去重表 | `RequestDeduplicator` | `ServerHost.ProcessAsync`（`TryBegin`/`Complete`） | 不存在其它访问者 |
-| 落库键（`kind:key`） | `StateKey.Of` | 该函数本身 | 所有仓储调用的第一个参数必须是 `StateKey.Of(...)`；`check_arch.py` 同时禁 `Id.ToString()` 与手拼/插值 |
+| 落库键（`kind:key`） | `StateKey.Of` | 该函数本身 | 所有仓储调用的第一个参数必须是 `StateKey.Of(...)`；`check_arch.py` 同时禁 `x.ToString()`、字面量/插值与 `SaveAsync<T>(` / 具名参数等调用形态。**已知边界**：先 `var k = $"{...}"` 再传入的写法拦不住——正则不追数据流，那条靠 review |
 | 时间（墙钟 / 单调间隔） | `IClock`（`ServerOptions.Clock` 一处配置） | `SystemClock` / 测试用 `ManualClock` | `ActorBase` 的 `IClock` 是必填参数，工厂无从丢弃；`check_arch.py` 禁止在 `Time/` 与 `Persistence.Mongo` 之外读墙钟/`Stopwatch`/`TimeProvider` |
 
 ## 稳定事实

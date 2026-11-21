@@ -16,6 +16,13 @@ SRC = ROOT / "src"
 SAMPLES = ROOT / "samples"
 CORE = "src/NexTs.Core/"
 
+# 仓储调用的前缀。必须容许三种写法，否则规则只看得到最规矩的那一种：
+#   SaveAsync(...)            普通
+#   SaveAsync<T>(...)         显式泛型实参      <- 原先漏
+#   SaveAsync (...)、SaveAsync(id: ...)   空格与具名参数 <- 原先漏
+# 实测：改之前这三种写法在 Core 里也全绿。
+CALL = r"\b(?:LoadAsync|SaveAsync)\s*(?:<[^<>()]*>)?\s*\(\s*(?:\w+\s*:\s*)?"
+
 # 扫描范围有两层，别把两者混成一个 True：
 #   lambda p: True          -> src/ 与 samples/ 都查（纯行为约束，宿主里违规一样是违规）
 #   p.startswith(CORE)      -> 只查 Core（分层约束，只对基底库有意义）
@@ -57,14 +64,14 @@ RULES = [
     ),
     (
         "落库键单点（禁止用 x.ToString() / Id.ToString() 当仓储键）",
-        r"\b(?:LoadAsync|SaveAsync)\(\s*[\w.]*\.ToString\(|=\s*Id\.ToString\(\)",
+        CALL + r"[\w.]*\.ToString\(|=\s*Id\.ToString\(\)",
         lambda p: True,
         "键格式只有一个生成点 StateKey.Of；手拼等于绕开格式契约。两步写法（先 var k = Id.ToString() 再传入）同样禁止；"
         "接收者不限于 `Id`——`key.ToString()`（key 是 ActorId）同样是手拼，放过它就等于放过了一半。",
     ),
     (
         "落库键参数必须是 StateKey.Of(...)（禁止插值/字面量手拼）",
-        r"\b(?:LoadAsync|SaveAsync)\(\s*(?!StateKey\.Of\()[^),]",
+        r"\b(?:LoadAsync|SaveAsync)\s*(?:<[^<>()]*>)?\s*\(\s*(?!StateKey\.Of\()[^),]",
         lambda p: p.startswith(CORE) and not p.endswith("/Persistence/IStateRepository.cs"),
         "上一条规则只看得到 `Id.ToString()`；插值写法 `SaveAsync($\"{Id.Kind}:{Id.Key}\")` 会先被剥空字符串再漏过。"
         "这里反过来要求第一个参数就是 StateKey.Of(——仓储接口自身定义当然除外。"
@@ -72,7 +79,7 @@ RULES = [
     ),
     (
         "落库键不得是字面量/插值（字符串在扫描前已被剥成 \"\"）",
-        r'\b(?:LoadAsync|SaveAsync)\(\s*[$@]{0,2}""',
+        CALL + r'[$@]{0,2}""',
         lambda p: True,
         "`SaveAsync(\"k\")` 与 `SaveAsync($\"{kind}:{key}\")` 都是把键格式复制了一份；后者在实时库里会和 StateKey.Of 静默分叉。"
         "注意本规则只能看见「字面量/插值」这一种形态，裸标识符（可能是正确的 StateKey.Of 结果）必须放行，否则探针里提键成局部变量的写法会全红。",
@@ -112,6 +119,7 @@ def strip_comments_and_strings(line: str) -> str:
     注释和字符串里出现 Assembly.GetTypes 之类字样是说明，不是调用；
     不剥掉它们，规则就会被自己的注释判红，然后被迫被关掉。
     """
+    line = re.sub(r"'(?:[^'\\]|\\.)'", "''", line)   # 先剥字符字面量：'"' 会把后面的整行吞掉
     line = re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)
     return re.sub(r"//.*$", "", line)
 
