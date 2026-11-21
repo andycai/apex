@@ -27,6 +27,10 @@ class ContractShapeTests(unittest.TestCase):
         self.assertEqual(self.fields("demo.User user = 1;"),
                          self.fields("User user = 1;"))
 
+    def test_unsupported_map_is_rejected_instead_of_silently_ignored(self):
+        with self.assertRaisesRegex(ValueError, "不支持"):
+            self.fields("map<string, int32> values = 1;")
+
     def test_strict_rejects_missing_companion_repository(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(contract, "GAME_PROTO_ROOT", Path(directory)), \

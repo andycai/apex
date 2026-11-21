@@ -133,6 +133,8 @@ def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str, str]]]:
             if matched:
                 out[current].append((int(matched.group(4)), matched.group(3),
                                      matched.group(2).split(".")[-1], matched.group(1) or "implicit"))
+            elif "=" in line and not line.startswith(("option ", "reserved ")):
+                raise ValueError(f"{path}: {current} 字段形状不支持，禁止跳过校验：{line}")
         depth += line.count("{") - line.count("}")
         if depth <= 0:
             current = None
