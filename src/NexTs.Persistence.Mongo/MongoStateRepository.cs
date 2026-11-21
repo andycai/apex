@@ -145,11 +145,11 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
         catch (Exception) { return -1; }
     }
 
-    public Task DeleteAsync(StateKey key, CancellationToken ct)
+    public async Task DeleteAsync(StateKey key, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);
         var id = key.Value;
-        return _collection.DeleteOneAsync(d => d.Id == id, timeout.Token);
+        await _collection.DeleteOneAsync(d => d.Id == id, timeout.Token).ConfigureAwait(false);
     }
 
     /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>

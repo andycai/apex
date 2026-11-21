@@ -54,6 +54,11 @@ internal static partial class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (Array.IndexOf(args, "--mongo-cancellation-only") >= 0)
+        {
+            await MongoCancellationAsync();
+            return _failures == 0 ? 0 : 1;
+        }
         if (Array.IndexOf(args, "--actor-lifecycle-only") >= 0)
         {
             await ActorLifecycleAsync();
