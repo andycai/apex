@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Net.Sockets;
 using System.Text.Json;
 using Google.Protobuf;
@@ -82,6 +84,9 @@ internal static partial class Program
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
         bool ws = Array.IndexOf(args, "--ws") >= 0;
         bool kcp = Array.IndexOf(args, "--kcp") >= 0;
+        // --tls 只对裸 TCP 有效：WS 的加密要靠 https 前缀 + 系统证书绑定（未实现，见缺口清单），
+        // KCP 是 UDP，TLS 根本套不上去。
+        bool tls = Array.IndexOf(args, "--tls") >= 0;
         int soakSeconds = 0;
         int soakClients = 8;
         for (int i = 0; i + 1 < args.Length; i++)
@@ -122,7 +127,33 @@ internal static partial class Program
             : MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo });
         Console.WriteLine($"storage = {(mongo is null ? "InMemory" : "MongoDB")}");
 
-        TcpServerTransport? tcpTransport = ws || kcp ? null : new TcpServerTransport(IPAddress.Loopback, 0);
+        TlsServerOptions? tlsOptions = null;
+        if (tls && (ws || kcp))
+        {
+            Console.WriteLine($"[tls] 只支持裸 TCP：当前是 {(ws ? "--ws" : "--kcp")}，未做该通道的加密");
+            return 2;
+        }
+        if (tls)
+        {
+            string? pfx = Environment.GetEnvironmentVariable("NEXTS_TLS_PFX");
+            if (!string.IsNullOrEmpty(pfx))
+            {
+                tlsOptions = new TlsServerOptions
+                {
+                    Certificate = new X509Certificate2(
+                        pfx, Environment.GetEnvironmentVariable("NEXTS_TLS_PFX_PASSWORD")),
+                };
+            }
+            else
+            {
+                // 没有证书时用运行时自签名：只够联调与自测，域名与信任链都不对。
+                var devCertificate = FrameClient.CreateSelfSigned("nexts-dev");
+                Console.WriteLine(
+                    $"[tls] 未给 NEXTS_TLS_PFX，用临时开发证书 sha256={devCertificate.GetCertHashString(HashAlgorithmName.SHA256)}");
+                tlsOptions = new TlsServerOptions { Certificate = devCertificate };
+            }
+        }
+        TcpServerTransport? tcpTransport = ws || kcp ? null : new TcpServerTransport(IPAddress.Loopback, 0, tlsOptions);
         WebSocketServerTransport? wsTransport = ws ? new WebSocketServerTransport(IPAddress.Loopback, 0) : null;
         KcpServerTransport? kcpTransport = kcp ? new KcpServerTransport(IPAddress.Loopback, 0) : null;
         ITransport transport = tcpTransport is not null
@@ -613,6 +644,7 @@ internal static partial class Program
         await InboundByteBudgetAsync().ConfigureAwait(false);
         await ConnectionDeadlinesAsync().ConfigureAwait(false);
         await TokenRevocationAsync().ConfigureAwait(false);
+        await TlsTransportAsync().ConfigureAwait(false);
         await PermissionBoundaryAsync().ConfigureAwait(false);
         await KeyRotationAsync().ConfigureAwait(false);
 
