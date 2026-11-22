@@ -18,8 +18,34 @@ dotnet build NexTs.sln -v q --nologo
 
 # 不用 --no-build 之外的花样：dotnet run 会把程序退出码原样带回来，
 # Program.cs 的 Check/CheckEq 有任一失败就非 0，set -e 直接终止。
-step "4/5 端到端自测"
-dotnet run --project samples/Server.Host --no-build
+#
+# 三种传输都要跑：主自测里连主服务器的那几条客户端会跟着 --ws/--kcp 换实现，
+# 只跑默认的 TCP 时，WebSocket 与 KCP 两套客户端代码一次都不会被执行——
+# 改坏了也照样「全部通过」。断言条数必须一致，否则说明某条用例在某条传输上被跳过了。
+step "4/5 端到端自测（tcp / ws / kcp）"
+baseline=''
+for transport in "" --ws --kcp; do
+    name=${transport#--}
+    name=${name:-tcp}
+    out=$(mktemp)
+    # shellcheck disable=SC2086 # 空串表示默认传输，必须按参数展开而不是引号
+    dotnet run --project samples/Server.Host --no-build $transport >"$out" 2>&1 || {
+        echo "[$name] 自测失败："
+        tail -40 "$out"
+        rm -f "$out"
+        exit 1
+    }
+    pass=$(grep -cE '^  PASS' "$out")
+    echo "[$name] PASS $pass"
+    if [ -z "$baseline" ]; then
+        baseline=$pass
+    elif [ "$pass" != "$baseline" ]; then
+        echo "[$name] 断言条数 $pass 与 tcp 的 $baseline 不一致：某条用例在这条传输上没跑"
+        rm -f "$out"
+        exit 1
+    fi
+    rm -f "$out"
+done
 
 # 第 5 步要一个真 mongod，而内存仓储与它无关，所以默认跳过并把跳过的理由打出来。
 # 无 mongod 的机器上仍然一条命令跑到「全部通过」，有 mongod 时乐观锁就真的被验过。

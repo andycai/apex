@@ -211,6 +211,9 @@ internal static partial class Program
         Console.WriteLine($"listening 127.0.0.1:{boundPort}");
         // 端点前缀单独一行：联调装置按它拼 tcp:// / ws:// / kcp://，不用去猜传输。
         Console.WriteLine(ws ? "transport ws path=/ws/" : kcp ? "transport kcp" : "transport tcp");
+        // 主自测里连「这条主服务器」的客户端必须跟着传输走；其余用例连的是它们自己
+        // 新建的 TCP 服务器，客户端就留在 TCP（FrameClient 的默认构造）。
+        FrameTransport clientTransport = ws ? FrameTransport.Ws : kcp ? FrameTransport.Kcp : FrameTransport.Tcp;
 
         if (serve)
         {
@@ -241,7 +244,7 @@ internal static partial class Program
 
         const string account = "tom";
         long uid = 0;
-        using (var c1 = new FrameClient(boundPort))
+        using (var c1 = FrameClient.For(boundPort, clientTransport))
         {
             // ── 粘包：LoginReq + Heartbeat 一次写入 ──
             var login = MakeProto(MsgIds.LoginReq, 1,
@@ -259,6 +262,21 @@ internal static partial class Program
 
             await c1.WaitForAsync(f => f.IsHeartbeat, "Heartbeat pong").ConfigureAwait(false);
             Check("[1] 心跳 pong 收到", true);
+
+            // ── 等待超时不能弄坏连接 ──
+            // ClientWebSocket 的 ReceiveAsync 一看到取消令牌就 Abort 整条连接，所以客户端的
+            // 取消只能落在「等」这一层。故意等一个永远不来的包，再确认这条连接还能继续收帧。
+            bool timedOut = false;
+            try
+            {
+                await c1.WaitForAsync(_ => false, "永不匹配的包").ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { timedOut = true; }
+            Check("[1] 等待超时以取消结束而不是崩连接", timedOut);
+            await c1.SendAsync(MakeProto(MsgIds.LoginReq, 21, Cred(account))).ConfigureAwait(false);
+            await c1.WaitForAsync(
+                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 21, "超时后仍能收帧").ConfigureAwait(false);
+            Check("[1] 超时后连接仍可继续收帧", true);
 
             // ── 半包：第二条请求拆成两段发 ──
             var login2 = MakeProto(MsgIds.LoginReq, 2,
@@ -286,7 +304,7 @@ internal static partial class Program
         {
             for (int k = 0; k < 3; k++)
             {
-                var client = new FrameClient(boundPort);
+                var client = FrameClient.For(boundPort, clientTransport);
                 await client.SendAsync(MakeProto(MsgIds.LoginReq, 300 + k,
                     Cred(account))).ConfigureAwait(false);
                 await client.WaitForAsync(
@@ -318,7 +336,7 @@ internal static partial class Program
         await Task.Delay(100).ConfigureAwait(false);
 
         // ── 断线重连：新连接登录同账号，Actor 状态还在 ──
-        using (var c2 = new FrameClient(boundPort))
+        using (var c2 = FrameClient.For(boundPort, clientTransport))
         {
             await c2.SendAsync(MakeProto(MsgIds.LoginReq, 3,
                 Cred(account))).ConfigureAwait(false);
@@ -681,7 +699,7 @@ internal static partial class Program
             long authUid;
             // ① 未认证就发业务消息：必须被闸门拦下，handler 一次都不执行
             var before = ServerHostProbe.CoinsOf(server, DemoUids.Of(account));
-            using (var anon = new FrameClient(boundPort))
+            using (var anon = FrameClient.For(boundPort, clientTransport))
             {
                 await anon.SendAsync(MakeProto(MsgIds.AddCoinsReq, 41, new AddCoinsReq { Delta = 99 }))
                     .ConfigureAwait(false);
