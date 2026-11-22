@@ -84,6 +84,16 @@ public sealed class ServerOptions
     /// </summary>
     public int MaxUnauthenticatedConnections { get; init; }
 
+    /// <summary>
+    /// 一帧交给传输的截止时间；<see cref="TimeSpan.Zero"/> = 不给，只认调用方的 ct。
+    /// <para>
+    /// 没有它，一个只连不读的对端（TCP 窗口满）会让 <c>SendAsync</c> 永远不返回，
+    /// 这条连接的发送闸一直被占着——广播方、心跳回包、错误回包全排在它后面，
+    /// 一条死连接就能拖住整台服务器的推送。超时即断开该连接：死的是对端，不该是服务端。
+    /// </para>
+    /// </summary>
+    public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
     /// <summary>扫查上述截止时间的周期。与业务无关，只是「多久发现一次」。</summary>
     public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
 
@@ -207,6 +217,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "UnauthenticatedTimeout 不能为负");
         if (_options.PartialFrameTimeout < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "PartialFrameTimeout 不能为负");
+        if (_options.SendTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "SendTimeout 不能为负");
         if (_options.IdleTimeout < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "IdleTimeout 不能为负");
         if (_options.ConnectionSweepInterval <= TimeSpan.Zero)
@@ -380,7 +392,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
             var session = new Session(
                 this, connection, Serializers, _options.Clock, ProcessAsync,
-                _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
+                _options.MaxFrameSize, _options.RpcTimeout, _options.SendTimeout, _options.InboundQueueCapacity,
                 _options.InboundQueueBytes,
                 _options.MessagesPerSecondPerConnection, _options.MessageBurst);
             session.HandlerError += (_, ex) => Error?.Invoke(ex);
