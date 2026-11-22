@@ -190,12 +190,24 @@ internal static partial class Program
 
         // 验签端必须独立再判一次有效期上限：只靠签端守，等于把「别签一张活过撤销机制的票」
         // 交给「签发代码没被改过」。轮换窗口里旧密钥还在验签，一张 100 年的票能一直用下去。
-        var longPayload = $"7003.{DateTimeOffset.UtcNow.AddYears(100).ToUnixTimeSeconds()}.7";
+        // 形状必须是合法五段，否则「被拒」来自段数而不是有效期上限——判据就跑偏了
+        var longPayload =
+            $"7003.{DateTimeOffset.UtcNow.AddYears(100).ToUnixTimeSeconds()}.7.{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
         var longMac = Convert.ToBase64String(
                 HMACSHA256.HashData(oldKey, Encoding.UTF8.GetBytes(longPayload)))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         CheckEq("[39] 有效期超过上限的票即使签名正确也被拒",
             duringRotation.VerifyClaims(longPayload + "." + longMac).Uid, 0L);
+
+        // 四段 = 没有签发时刻的票：封号时无法判定它是不是封之前签的，所以整类不认
+        var five = tokenFromNewKey.Split('.');
+        CheckEq("[39] 四段老票被拒（去掉签发时刻，签名保持原样）",
+            duringRotation.VerifyClaims($"{five[0]}.{five[1]}.{five[2]}.{five[4]}").Uid, 0L);
+        var fourPartMac = Convert.ToBase64String(
+                HMACSHA256.HashData(newKey, Encoding.UTF8.GetBytes("7004.9999999999.8")))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        CheckEq("[39] 签名正确的四段票也按形状拒",
+            duringRotation.VerifyClaims($"7004.9999999999.8.{fourPartMac}").Uid, 0L);
 
         try
         {

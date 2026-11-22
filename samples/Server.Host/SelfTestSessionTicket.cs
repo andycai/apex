@@ -63,10 +63,11 @@ internal static partial class Program
         var stillValid = await LoginWithAsync(port, account, second.Ticket).ConfigureAwait(false);
         CheckEq("[30] 新会话票仍可续会话", stillValid.Error, ErrorCode.Unspecified);
 
-        // ⑤ 形状不对的一律不认。三段是「没有会话 id 的长效票」，正是要堵的那个后门
-        CheckEq("[30] 三段老票被拒", Program.Tokens.VerifyClaims("1.9999999999.AAAA").Uid, 0L);
-        CheckEq("[30] 篡改会话 id 被拒",
-            Program.Tokens.VerifyClaims($"{firstClaims.Uid}.9999999999.1.{first.Ticket.Split('.')[3]}").Uid, 0L);
+        // ⑤ 形状不对的一律不认。四段是「没有签发时刻的票」，三段还会顺带绕过会话 id 校验
+        CheckEq("[30] 四段老票被拒", Program.Tokens.VerifyClaims("1.9999999999.1.AAAA").Uid, 0L);
+        var tamperedParts = first.Ticket.Split('.');
+        tamperedParts[2] = "999999";   // 换掉会话 id，签名保持原样
+        CheckEq("[30] 篡改会话 id 被拒", Program.Tokens.VerifyClaims(string.Join('.', tamperedParts)).Uid, 0L);
     }
 
     private static async Task<(long Uid, string Ticket, ErrorCode Error)> LoginWithAsync(

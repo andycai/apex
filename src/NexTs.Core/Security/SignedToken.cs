@@ -11,13 +11,19 @@ namespace NexTs.Security;
 /// 认回同一个会话。会话票带着 <see cref="SessionId"/>，服务端据此判断「这张票
 /// 还是不是这个账号当前的那张」——新一轮登录会换 id，旧票当场失效。
 /// </summary>
-public readonly record struct TokenClaims(long Uid, long SessionId)
+public readonly record struct TokenClaims(long Uid, long SessionId, long IssuedAtUnix)
 {
+    /// <summary>不带签发时刻的旧构造：只在不需要吊销判定的场合（例如断言「验不过」）使用。</summary>
+    public TokenClaims(long uid, long sessionId) : this(uid, sessionId, 0) { }
+
     public bool IsResumable => SessionId != 0;
+
+    /// <summary>签发时刻；0 = 未知（由 <see cref="TokenRevocations"/> 决定是否放行）。</summary>
+    public DateTimeOffset IssuedAt => DateTimeOffset.FromUnixTimeSeconds(IssuedAtUnix);
 }
 
 /// <summary>
-/// 自包含的防篡改令牌：<c>uid.expires.sid.HMAC-SHA256</c>。
+/// 自包含的防篡改令牌：<c>uid.expires.sid.iat.HMAC-SHA256</c>。
 ///
 /// 存在的理由是「客户端声称自己是谁」这件事不能作为身份：
 /// 只凭 LoginReq.account 映射出 uid，任何人发一个 account 就能冒充任何人。
@@ -30,6 +36,7 @@ public sealed class SignedToken
     private readonly TimeSpan _clockSkew;
     private readonly TimeSpan _maxLifetime;
     private readonly IClock _clock;
+    private readonly TokenRevocations _revocations;
 
     /// <param name="key">HMAC 密钥。要求 32 字节：16 字节虽然够 HMAC-SHA256 用，但「够用」不等于「够强」。</param>
     /// <param name="clockSkew">
@@ -49,7 +56,8 @@ public sealed class SignedToken
         TimeSpan? clockSkew = null,
         TimeSpan? maxLifetime = null,
         IClock? clock = null,
-        IReadOnlyCollection<byte[]>? retiredKeys = null)
+        IReadOnlyCollection<byte[]>? retiredKeys = null,
+        TokenRevocations? revocations = null)
     {
         if (key is null || key.Length < 32)
             throw new ArgumentException("签名密钥至少 32 字节", nameof(key));
@@ -77,15 +85,23 @@ public sealed class SignedToken
         _maxLifetime = maxLifetime ?? TimeSpan.FromDays(7);
         if (_maxLifetime <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(maxLifetime), "最长有效期必须为正数");
+        // 吊销表与验签器同寿：条目只在「它可能作废的票全部过期」之后才会被清掉。
+        _revocations = revocations ?? new TokenRevocations(_clock, _maxLifetime);
     }
+
+    /// <summary>
+    /// 吊销表。放在验签器里而不是交给每个 handler 自己记，是因为「哪些验票入口要查吊销」
+    /// 一旦由调用方决定，就一定会漏一处（登录票与会话票是两条路）。
+    /// </summary>
+    public TokenRevocations Revocations => _revocations;
 
     public static SignedToken CreateRandom(
         TimeSpan? clockSkew = null, TimeSpan? maxLifetime = null, IClock? clock = null,
-        IReadOnlyCollection<byte[]>? retiredKeys = null)
+        IReadOnlyCollection<byte[]>? retiredKeys = null, TokenRevocations? revocations = null)
     {
         var key = new byte[32];
         RandomNumberGenerator.Fill(key);
-        return new SignedToken(key, clockSkew, maxLifetime, clock, retiredKeys);
+        return new SignedToken(key, clockSkew, maxLifetime, clock, retiredKeys, revocations);
     }
 
     /// <summary>签发登录票（<c>SessionId = 0</c>）：只能用一次性的换登录，不能用来续会话。</summary>
@@ -113,7 +129,7 @@ public sealed class SignedToken
         if (expiresAt - _clock.UtcNow > _maxLifetime)
             throw new ArgumentOutOfRangeException(nameof(expiresAt),
                 $"有效期超过上限（{_maxLifetime.TotalDays:0.#} 天），令牌不能比撤销机制活得久");
-        var payload = $"{uid}.{expiresAt.ToUnixTimeSeconds()}.{sessionId}";
+        var payload = $"{uid}.{expiresAt.ToUnixTimeSeconds()}.{sessionId}.{_clock.UtcNow.ToUnixTimeSeconds()}";
         return payload + "." + Sign(payload);
     }
 
@@ -122,16 +138,18 @@ public sealed class SignedToken
     {
         if (string.IsNullOrEmpty(token)) return default;
         var parts = token.Split('.');
-        // 四段是唯一合法形状。写成「三段的当作老票接受」就是在为一张没有会话 id 的
-        // 长效票留后门 —— 一旦放开，补签名这件事就形同虚设。
-        if (parts.Length != 4) return default;
+        // 五段是唯一合法形状。写成「四段的当作老票接受」就是在为一张没有签发时刻的
+        // 票留后门 —— 没有签发时刻就无法判定「这张票是不是封号之前签的」。
+        if (parts.Length != 5) return default;
         if (!long.TryParse(parts[0], out var uid) || uid <= 0) return default;
         if (!long.TryParse(parts[1], out var expiresUnix)) return default;
         if (!long.TryParse(parts[2], out var sessionId) || sessionId < 0) return default;
+        if (!long.TryParse(parts[3], out var issuedUnix) || issuedUnix <= 0) return default;
 
-        var payload = parts[0] + "." + parts[1] + "." + parts[2];
+        var payload = parts[0] + "." + parts[1] + "." + parts[2] + "." + parts[3];
         // 轮换窗口内旧密钥仍然认，但只用它验签：所有新签发的票一律用当前密钥
-        if (!SignatureMatches(_key, payload, parts[3]) && !AnyRetiredKeyMatches(payload, parts[3]))
+        // 签名是最后一段：段数改变后这里必须跟着改，否则会拿 iat 当 mac 比（这正是本轮踩到的）
+        if (!SignatureMatches(_key, payload, parts[4]) && !AnyRetiredKeyMatches(payload, parts[4]))
             return default;
 
         var expiresAt = DateTimeOffset.FromUnixTimeSeconds(expiresUnix);
@@ -142,7 +160,15 @@ public sealed class SignedToken
         if (expiresAt - _clock.UtcNow > _maxLifetime + _clockSkew)
             return default;
 
-        return new TokenClaims(uid, sessionId);
+        var issuedAt = DateTimeOffset.FromUnixTimeSeconds(issuedUnix);
+        // 声称自己被签在未来：只可能来自时钟被拨过或伪造，一律不认。
+        if (issuedAt - _clock.UtcNow > _clockSkew)
+            return default;
+        // 吊销闸放在验签、验期之后：顺序反了就会让一张签名无效的票先探到「这个 uid 被封了没」。
+        if (_revocations.IsRevoked(uid, issuedAt))
+            return default;
+
+        return new TokenClaims(uid, sessionId, issuedUnix);
     }
 
     /// <summary>只要 uid 的那条路：登录票与会话票都算数。
