@@ -38,7 +38,8 @@ public sealed class RequestDeduplicator
         public long ExpiresAtTicks;
     }
 
-    /// <param name="capacity">最多记多少条；超出后淘汰最旧的（重放窗口有限，不追求全历史）。</param>
+    /// <param name="capacity">最多记多少条，是硬上限；超出后淘汰最旧的（重放窗口有限，不追求全历史）。
+    /// 表里全是执行中的条目时不再腾位，而是让新请求放弃登记——执行中的条目不删。</param>
     /// <param name="window">同一条请求多久内算重放。</param>
     /// <param name="clock">时间源；不传用进程时钟。窗口到期与「过了多久」都从这里读。</param>
     public RequestDeduplicator(int capacity = 8192, TimeSpan? window = null, IClock? clock = null)
@@ -73,18 +74,31 @@ public sealed class RequestDeduplicator
                 return false;
             }
 
-            _entries[key] = new Entry { ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds };
-            _order.Enqueue(key);
+            // 先淘汰再登记：这样「表里全在执行中」时被放弃的是新来的这一次，
+            // 而不是某个正在跑的请求。
             // 超限时淘汰最旧的一条。执行中的条目跳过而不是停下——停一次，
             // 后面每条新请求都会再停一次，容量限制等于不存在。
             var attempts = _order.Count;
-            while (_entries.Count > _capacity && attempts-- > 0 && _order.Count > 0)
+            while (_entries.Count >= _capacity && attempts-- > 0 && _order.Count > 0)
             {
                 var oldest = _order.Dequeue();
                 if (!_entries.TryGetValue(oldest, out var e)) continue;
                 if (e.Frame is null) { _order.Enqueue(oldest); continue; } // 执行中，留到 Complete 之后
                 _entries.Remove(oldest);
             }
+
+            // 一轮扫下来表还是满的：里头的全是执行中的条目。
+            // 不能删它们——删了之后同号重试会真的再执行一次（双扣币比少一次重放保护严重得多）；
+            // 也不能就这样登记下去——那样「容量上限」在有慢请求时形同虚设。
+            // 所以放弃登记这一次：请求照常执行，只是不进表。
+            if (_entries.Count >= _capacity)
+            {
+                cachedFrame = null;
+                return true;
+            }
+
+            _entries[key] = new Entry { ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds };
+            _order.Enqueue(key);
             cachedFrame = null;
             return true;
         }

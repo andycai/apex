@@ -789,6 +789,22 @@ internal static partial class Program
             Check("[26] 窗口过期后重新执行",
                 dedupe.TryBegin(dupKey, out var afterWindow) && afterWindow is null);
 
+            // ①' 容量是硬上限：表里全在执行中时，放弃登记新请求而不是顶掉执行中的条目。
+            // 顶掉执行中的条目 = 同号重试会真的再执行一次，双扣币比少一次重放保护严重得多。
+            var full = new RequestDeduplicator(capacity: 2, window: TimeSpan.FromSeconds(30), clock: clock);
+            RequestDeduplicator.Key KeyOf(int requestId) => new(Uid: 1, ConnectionId: 1, MsgId: MsgIds.AddCoinsReq, RequestId: requestId);
+            Check("[50] 三条执行中的请求都能登记（前两条）",
+                full.TryBegin(KeyOf(1), out _) && full.TryBegin(KeyOf(2), out _));
+            Check("[50] 表满且全在执行中时，新请求照常执行", full.TryBegin(KeyOf(3), out var thirdCached) && thirdCached is null);
+            CheckEq("[50] 容量没有被撑破", full.Count, 2);
+            full.Complete(KeyOf(3), new byte[] { 3 });
+            CheckEq("[50] 放弃登记的请求完成后不会偷偷回到表里", full.Count, 2);
+            Check("[50] 执行中的条目仍在表里（重试仍被拦）",
+                !full.TryBegin(KeyOf(1), out _) && !full.TryBegin(KeyOf(2), out _));
+            full.Complete(KeyOf(1), new byte[] { 1 });
+            Check("[50] 腾出可淘汰的条目后，新请求才重新登记",
+                full.TryBegin(KeyOf(4), out _) && full.Count == 2);
+
             // ② 令牌：过期后仍有 clockSkew 宽限，超过宽限才失效
             var token = new SignedToken(new byte[32], clockSkew: TimeSpan.FromSeconds(10), clock: clock);
             var issued = token.Issue(42, clock.UtcNow.AddSeconds(30));
