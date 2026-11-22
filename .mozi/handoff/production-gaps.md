@@ -60,14 +60,18 @@
   库名 `nexts_probe`，跑法 `scripts/verify_mongo.sh`）。**没有**验证：主从切换、写关注等级
   （WriteConcern/ReadConcern 与 `CommitAsync` 的语义是否匹配）、网络分区下的
   `StateConflictException` 重试、`SaveAsync` 部分成功（写入成功但客户端超时）时的行为。
-  经济幂等账本 `PlayerState.AppliedOps`（上限 64，`samples/Server.Host/Domain.cs`）在
-  「同一键在淘汰之后被重放」时会**再执行一次**——这是有意的容量上限，但需要一条明确的
-  业务规则（按时间窗拒绝旧请求）才能上线，否则 64 条之后的重放就是重复扣款。
+  经济幂等账本 `PlayerState.AppliedOps`（上限 1024 条 + 120s 时间窗，`samples/Server.Host/Domain.cs`）在
+  「同一键在窗口之后被重放」时会**再执行一次**——这是有意的边界，但需要一条明确的
+  业务规则（按时间窗拒绝旧请求）才能上线：现在窗口外的重放会当成新操作执行。
+  （替换掉原来的「上限 64 条、按条数淘汰」：那个版本在忙碌玩家身上几十秒就写满，
+  重发窗口里最早的键被静默挤掉，同一操作重发就会重复生效。判据 [55]。）
 - 没有发布产物验证：只有 `dotnet run`，没有 `dotnet publish` + 目标运行时（Linux
   x64/arm64、AOT 与 trimming）下的启动、自测与压测证据。`NexTs.SourceGenerator` 的
   生成式注册（`RegisterGenerated`）在 AOT 下是必需的，但尚无 AOT 发布件跑通的记录。
-- 没有长时间稳定性与容量数字：`scripts/soak.sh --soak SECONDS --soak-clients N` 存在，
-  但没有基线（多少客户端、多少 msg/s、P99、内存增长斜率），所以「够不够」无从判断。
+- 长稳与容量数字：有了单机回环的容量表（`scripts/capacity.sh` → README「容量基线」：
+  8/64/256 连接 × 60s，吞吐 5–6 万 msg/s、p99 21/124/461ms），但**不是**长稳：
+  没跑过 ≥1 小时的浸泡，也没有真网卡/跨机、没有在 Mongo 存储下的容量数字。
+  表里的绝对值有约一倍抖动（同一配置两次 60s 分别 6.1 万与 11.1 万 msg/s），只能看趋势。
 - 没有监控与告警出口：`NexTs.Core` 只暴露 `Notice`、`PersistError` 两个事件和
   `ConnectionCount`/`OrphanResponseCount` 之类的属性（`ServerHost`、`Session`、`NetSession`），
   没有指标快照结构、没有 /healthz、没有告警规则。经济提交失败（`IActor.CommitError`）、
@@ -82,8 +86,8 @@
 2. 幂等键的时间窗规则落地并有测试：超出保留窗口的键必须被拒绝（而不是重放执行）。
 3. `dotnet publish -c Release -r linux-x64`（以及一个 AOT 目标）跑通默认自测
    （不带 `--serve` 时 `samples/Server.Host` 就是自测），记录耗时与产物大小。
-4. 长稳压测基线：≥1 小时、≥100 连接，输出 msg/s、P50/P99 延迟、RSS 斜率、0 未处理异常；
-   数字写进 README，后续改动以「不得劣化」为判据。
+4. 长稳压测基线：≥1 小时、≥100 连接、Mongo 存储，输出 msg/s、P50/P99 延迟、RSS 斜率、
+   0 未处理异常；与 README「容量基线」那张 60s 表对照，给出「长时间下是否劣化」的结论。
 5. 指标快照 + /healthz：`ServerHost` 暴露一个只读快照（连接数、入站溢出次数按原因分、
    RPC 错误按 code 分、Actor 提交失败数、在途请求数），并有一条自测断言「溢出一次，
    快照里对应计数 +1」。

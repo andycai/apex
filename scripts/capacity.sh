@@ -11,7 +11,11 @@ cd "$(dirname "$0")/.."
 
 out=${1:-}
 clients=${CAPACITY_CLIENTS:-"8 64 256"}
-seconds=${CAPACITY_SECONDS:-20}
+# 默认 60 秒：量的是容量，不是冷启动。
+# 实测过的差异：同一台机器、同 8 连接，跑 20s 量出 3.7 万 msg/s、p99 48ms，
+# 跑 60s 量出 11.1 万 msg/s、p99 11ms——前几秒在 JIT 与线程池爬坡。
+# 拿 20s 的数字当容量，会把冷启动成本写成服务器上限。
+seconds=${CAPACITY_SECONDS:-60}
 
 dotnet build NexTs.sln -v q --nologo >/dev/null
 
