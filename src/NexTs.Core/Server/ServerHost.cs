@@ -53,6 +53,18 @@ public sealed class ServerOptions
     public IReadOnlyCollection<int> AnonymousMsgIds { get; init; } = Array.Empty<int>();
 
     /// <summary>
+    /// 消息 → 必需权限。空 = 不做权限判断（旧行为）。
+    ///
+    /// 存在的理由：认证只回答「你是谁」，不回答「你能干什么」。没有这一层，
+    /// 任何登录成功的玩家都能调管理侧接口（广播、发币、改配置），而这类越权
+    /// 不会报错、不会报警，只会被利用。
+    /// 权限由登录流程授予（见 <c>Session.GrantPermission</c>），来源必须是
+    /// 服务端可信数据（令牌里的 uid 映射出来的角色），不能是客户端自报的账号名。
+    /// </summary>
+    public IReadOnlyDictionary<int, string> MessagePermissions { get; init; } =
+        new Dictionary<int, string>();
+
+    /// <summary>
     /// 每条连接每秒允许的消息数（令牌桶）；0 = 不限。
     /// 默认值给的是「正常客户端不会碰到，刷子一眼被拦」的量级。
     /// </summary>
@@ -364,6 +376,23 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.Unauthorized,
                         "未认证：请先完成登录").ConfigureAwait(false);
+                return;
+            }
+
+            // 权限闸门在认证之后、去重之前：没权限的请求不应占一个去重键，
+            // 否则同一个请求号先被拒一次、拿到权限再发就会被当成重放。
+            if (_options.MessagePermissions.Count != 0
+                && _options.MessagePermissions.TryGetValue(inbound.MsgId, out var requiredPermission)
+                && !session.HasPermission(requiredPermission))
+            {
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.Forbidden,
+                        "无权限：该操作需要「" + requiredPermission + "」").ConfigureAwait(false);
+                else
+                    // 单向消息回不了包（没有请求号可配），只能靠 Notice 让运维看见
+                    Notice?.Invoke(
+                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：需要权限「{requiredPermission}」");
                 return;
             }
 

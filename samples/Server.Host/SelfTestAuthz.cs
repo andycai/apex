@@ -1,0 +1,155 @@
+// 自测片段 —— 权限边界与密钥轮换（[38][39]）。
+//
+// 认证只回答「你是谁」，不回答「你能干什么」。没有权限这一层，任何登录成功的玩家
+// 都能调管理侧接口（广播给所有在线玩家、发币、改配置），而这类越权既不报错也不报警。
+
+using System.Net;
+using NexTs.Demo.Generated;
+using NexTs.Demo.Proto;
+using NexTs.Persistence;
+using NexTs.Protocol;
+using NexTs.Routing;
+using NexTs.Security;
+using NexTs.Server;
+using NexTs.Transport.Tcp;
+
+namespace NexTs.Demo;
+
+internal static partial class Program
+{
+    private static async Task PermissionBoundaryAsync()
+    {
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        var notices = new List<string>();
+        var server = new ServerHost(transport, new ServerOptions
+        {
+            RpcTimeout = TimeSpan.FromSeconds(2),
+            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
+            // 示范宿主里广播与读档本来只该给运营/后台用，这里刻意把两者都钉成 admin
+            MessagePermissions = new Dictionary<int, string>
+            {
+                [MsgIds.BroadcastNotify] = "admin",
+                [MsgIds.GetProfileReq] = "admin",
+            },
+        });
+        server.Notice += text => { lock (notices) notices.Add(text); };
+        server.Serializers.RegisterAll();
+        server.Router.RegisterGenerated();
+        await server.StartAsync().ConfigureAwait(false);
+
+        FrameClient? admin = null;
+        FrameClient? player = null;
+        try
+        {
+            long adminUid = DemoUids.Of("perm-admin");
+            // 角色只按令牌里的 uid 查：account 是客户端自己写的字符串，不能拿它当身份
+            LoginHandler.PermissionsOfUid = uid =>
+                uid == adminUid ? new[] { "admin" } : Array.Empty<string>();
+
+            admin = new FrameClient(transport.BoundPort);
+            await admin.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("perm-admin"))).ConfigureAwait(false);
+            await admin.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "admin login")
+                .ConfigureAwait(false);
+
+            player = new FrameClient(transport.BoundPort);
+            await player.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("perm-player"))).ConfigureAwait(false);
+            await player.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "player login")
+                .ConfigureAwait(false);
+
+            // ① rpc_req 越权：必须拿到 403，而不是「照做但没人告诉你」
+            await player.SendAsync(MakeProto(MsgIds.GetProfileReq, 2,
+                new GetProfileReq { Uid = adminUid })).ConfigureAwait(false);
+            // 错误帧的 MsgId 固定为 0（见 Session.BuildError），只能按 RequestId + Error 标志配对。
+            // 用带超时的探测而不是 WaitForAsync：闸门一旦失效，这里要报「没收到 403」，
+            // 而不是抛一个跟权限无关的取消异常。
+            var denied = await TryWaitForAsync(player, f => f.IsError && f.RequestId == 2)
+                .ConfigureAwait(false);
+            Check("[38] 越权请求被 403 拒绝", denied is not null,
+                $"(收到 {(denied is null ? "无错误帧" : denied.Value.Flags.ToString())})");
+            CheckEq("[38] 403 的错误码就是 Forbidden",
+                denied is null ? -1 : RemoteErrorCodeOf(denied.Value.Payload), ErrorCodes.Forbidden);
+
+            // ② 有权限的同一条请求照常成功：闸门只拦该拦的
+            await admin.SendAsync(MakeProto(MsgIds.GetProfileReq, 2,
+                new GetProfileReq { Uid = adminUid })).ConfigureAwait(false);
+            var allowed = await TryWaitForAsync(admin,
+                f => f.MsgId == MsgIds.GetProfileRes && f.RequestId == 2).ConfigureAwait(false);
+            Check("[38] 有权限的请求照常执行", allowed is not null);
+
+            // ③ notify 越权：回不了包，但必须「不落地」并留下 Notice
+            await player.SendAsync(MakeProto(MsgIds.BroadcastNotify, 0,
+                new BroadcastNotify { Text = "player-broadcast" })).ConfigureAwait(false);
+            await Task.Delay(400).ConfigureAwait(false);
+            bool leaked;
+            lock (notices) leaked = notices.Any(n => n.Contains("admin") && n.Contains("被拒"));
+            Check("[38] 越权广播被拒绝并留下可观测的 Notice", leaked,
+                $"({string.Join(" | ", notices)})");
+
+            // ④ 管理员广播照常送达：闸门没有把功能一起关掉
+            await admin.SendAsync(MakeProto(MsgIds.BroadcastNotify, 0,
+                new BroadcastNotify { Text = "admin-broadcast" })).ConfigureAwait(false);
+            var push = await player.WaitForAsync(
+                f => f.MsgId == MsgIds.ChatPush, "admin broadcast push").ConfigureAwait(false);
+            CheckEq("[38] 管理员广播的正文",
+                ChatPush.Parser.ParseFrom(push.Payload.ToArray()).Text, "admin-broadcast");
+        }
+        finally
+        {
+            LoginHandler.PermissionsOfUid = null;
+            player?.Dispose();
+            admin?.Dispose();
+            await server.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>错误帧的 payload 就是 <c>int32 code + UTF8 文本</c>，见 ServerHost.ReplyErrorAsync。</summary>
+    private static int RemoteErrorCodeOf(ReadOnlyMemory<byte> payload) =>
+        payload.Length < 4 ? -1 : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(payload.Span);
+
+    private static Task KeyRotationAsync()
+    {
+        // 轮换的意义：换密钥不该把在线玩家全踢下线，否则这件事会被一直往后拖
+        var oldKey = new byte[32];
+        var newKey = new byte[32];
+        for (int i = 0; i < 32; i++) { oldKey[i] = (byte)(i + 1); newKey[i] = (byte)(200 - i); }
+
+        var before = new SignedToken(oldKey);
+        var tokenFromOldKey = before.IssueSession(7001, DateTimeOffset.UtcNow.AddHours(1), 5);
+
+        var duringRotation = new SignedToken(newKey, retiredKeys: new[] { oldKey });
+        CheckEq("[39] 轮换期间旧密钥签的票仍然认",
+            duringRotation.VerifyClaims(tokenFromOldKey).Uid, 7001L);
+
+        var tokenFromNewKey = duringRotation.IssueSession(7002, DateTimeOffset.UtcNow.AddHours(1), 6);
+        CheckEq("[39] 新密钥签发的票同时生效",
+            duringRotation.VerifyClaims(tokenFromNewKey).Uid, 7002L);
+
+        // 新票必须用新密钥签：否则「轮换」只是多了一个能验签的钥匙，签发还在用旧的那把
+        Check("[39] 轮换期间签发的票不再被旧密钥接受",
+            new SignedToken(oldKey).VerifyClaims(tokenFromNewKey).Uid == 0);
+
+        var afterRotation = new SignedToken(newKey);
+        CheckEq("[39] 清空旧密钥后旧票立即失效",
+            afterRotation.VerifyClaims(tokenFromOldKey).Uid, 0L);
+        CheckEq("[39] 新票在轮换结束后继续有效",
+            afterRotation.VerifyClaims(tokenFromNewKey).Uid, 7002L);
+
+        // 篡改签名仍是 0：轮换不能顺手把验签放松成「任一密钥算过就算」
+        var tampered = tokenFromNewKey.Substring(0, tokenFromNewKey.Length - 2) + "AA";
+        CheckEq("[39] 篡改签名在轮换窗口内同样被拒",
+            duringRotation.VerifyClaims(tampered).Uid, 0L);
+
+        try
+        {
+            _ = new SignedToken(newKey, retiredKeys: new[] { newKey });
+            Check("[39] 把当前密钥当旧密钥列会被拒绝", false);
+        }
+        catch (ArgumentException)
+        {
+            Check("[39] 把当前密钥当旧密钥列会被拒绝", true);
+        }
+
+        return Task.CompletedTask;
+    }
+}

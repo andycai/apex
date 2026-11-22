@@ -26,6 +26,9 @@ internal static partial class Program
     internal static int _failures;
 
     /// <summary>演示用的签名令牌。真实部署里密钥来自 KMS/环境变量，重启即换。</summary>
+    /// <summary>管理侧权限名。声明在宿主里，核心不认任何具体权限名。</summary>
+    internal const string AdminPermission = "admin";
+
     internal static readonly SignedToken Tokens = SignedToken.CreateRandom();
 
     /// <summary>替某个账号签一张票——只有能调它的人（登录服）才能发身份。</summary>
@@ -138,6 +141,11 @@ internal static partial class Program
             ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200)),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            // 广播影响所有在线玩家，属于管理侧操作：只有 admin 能发
+            MessagePermissions = new Dictionary<int, string>
+            {
+                [MsgIds.BroadcastNotify] = AdminPermission,
+            },
         };
         var server = new ServerHost(transport, options);
         // 凭据校验器由宿主注入：handler 只认「令牌里的 uid」，不认客户端自报的账号
@@ -145,6 +153,10 @@ internal static partial class Program
         // 会话票比起登录票活得久：重连要能静默重登，不能让用户每隔十分钟重新授权一次。
         // 票据死会话 id，所以一张泄露的票最多用到下一次登录为止。
         LoginHandler.IssueSession = (uid, sessionId, expiresAt) => Tokens.IssueSession(uid, expiresAt, sessionId);
+        // 角色由 uid 查（uid 来自令牌），默认只把自测里的账号当管理员；
+        // 真实部署从这里接运营后台/配置中心，而不是让客户端自报角色
+        LoginHandler.PermissionsOfUid = uid =>
+            uid == DemoUids.Of("tom") ? new[] { AdminPermission } : Array.Empty<string>();
 
         server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
         if (server.Actors is not null)
@@ -599,6 +611,8 @@ internal static partial class Program
         await ReconnectResetsRequestIdsAsync().ConfigureAwait(false);
 
         await InboundByteBudgetAsync().ConfigureAwait(false);
+        await PermissionBoundaryAsync().ConfigureAwait(false);
+        await KeyRotationAsync().ConfigureAwait(false);
 
         await DurableCommitBeforeReplyAsync().ConfigureAwait(false);
         await CommitFailureIsNotSuccessAsync().ConfigureAwait(false);

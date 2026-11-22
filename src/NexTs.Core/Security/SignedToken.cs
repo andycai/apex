@@ -26,6 +26,7 @@ public readonly record struct TokenClaims(long Uid, long SessionId)
 public sealed class SignedToken
 {
     private readonly byte[] _key;
+    private readonly byte[][] _retiredKeys;
     private readonly TimeSpan _clockSkew;
     private readonly TimeSpan _maxLifetime;
     private readonly IClock _clock;
@@ -37,11 +38,39 @@ public sealed class SignedToken
     /// </param>
     /// <param name="maxLifetime">签发时允许的最远有效期，默认 7 天。防「签一个 100 年的令牌」这种自伤。</param>
     /// <param name="clock">时间源；不传用进程时钟。签发与验期都从这里读，测试可以整段推进时间。</param>
-    public SignedToken(byte[] key, TimeSpan? clockSkew = null, TimeSpan? maxLifetime = null, IClock? clock = null)
+    /// <param name="retiredKeys">
+    /// 轮换期间仍接受验签的旧密钥（只验签，绝不用来签发）。
+    /// 没有它，换密钥的那一刻所有在线玩家同时掉线 —— 于是轮换这件事就会一直往后拖，
+    /// 拖到密钥泄露那天才被迫做。有了它，步骤是：新密钥上线 + 旧密钥留在 retired →
+    /// 等令牌寿命过去 → 把 retired 清空。清空那一步才是真正关闭窗口。
+    /// </param>
+    public SignedToken(
+        byte[] key,
+        TimeSpan? clockSkew = null,
+        TimeSpan? maxLifetime = null,
+        IClock? clock = null,
+        IReadOnlyCollection<byte[]>? retiredKeys = null)
     {
         if (key is null || key.Length < 32)
             throw new ArgumentException("签名密钥至少 32 字节", nameof(key));
         _key = key;
+        var retired = Array.Empty<byte[]>();
+        if (retiredKeys is not null && retiredKeys.Count != 0)
+        {
+            retired = new byte[retiredKeys.Count][];
+            var index = 0;
+            foreach (var oldKey in retiredKeys)
+            {
+                if (oldKey is null || oldKey.Length < 32)
+                    throw new ArgumentException("旧密钥同样至少 32 字节", nameof(retiredKeys));
+                // 旧密钥等于新密钥没有意义，还多一次验签开销；直接当配置错误
+                if (oldKey.AsSpan().SequenceEqual(key))
+                    throw new ArgumentException("旧密钥不能与当前密钥相同", nameof(retiredKeys));
+                retired[index++] = oldKey;
+            }
+        }
+        _retiredKeys = retired;
+
         _clock = clock ?? SystemClock.Instance;
         _clockSkew = clockSkew ?? TimeSpan.FromSeconds(10);
         if (_clockSkew < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(clockSkew), "宽限期不能为负");
@@ -51,11 +80,12 @@ public sealed class SignedToken
     }
 
     public static SignedToken CreateRandom(
-        TimeSpan? clockSkew = null, TimeSpan? maxLifetime = null, IClock? clock = null)
+        TimeSpan? clockSkew = null, TimeSpan? maxLifetime = null, IClock? clock = null,
+        IReadOnlyCollection<byte[]>? retiredKeys = null)
     {
         var key = new byte[32];
         RandomNumberGenerator.Fill(key);
-        return new SignedToken(key, clockSkew, maxLifetime, clock);
+        return new SignedToken(key, clockSkew, maxLifetime, clock, retiredKeys);
     }
 
     /// <summary>签发登录票（<c>SessionId = 0</c>）：只能用一次性的换登录，不能用来续会话。</summary>
@@ -100,8 +130,8 @@ public sealed class SignedToken
         if (!long.TryParse(parts[2], out var sessionId) || sessionId < 0) return default;
 
         var payload = parts[0] + "." + parts[1] + "." + parts[2];
-        if (!CryptographicOperations.FixedTimeEquals(
-                Encoding.ASCII.GetBytes(Sign(payload)), Encoding.ASCII.GetBytes(parts[3])))
+        // 轮换窗口内旧密钥仍然认，但只用它验签：所有新签发的票一律用当前密钥
+        if (!SignatureMatches(_key, payload, parts[3]) && !AnyRetiredKeyMatches(payload, parts[3]))
             return default;
 
         if (DateTimeOffset.FromUnixTimeSeconds(expiresUnix) + _clockSkew < _clock.UtcNow)
@@ -114,9 +144,27 @@ public sealed class SignedToken
     /// 需要区分两种票的调用方（续会话要校验会话 id）请用 <see cref="VerifyClaims"/>。</summary>
     public long Verify(string? token) => VerifyClaims(token).Uid;
 
-    private string Sign(string payload)
+    private string Sign(string payload) => SignWith(_key, payload);
+
+    private bool AnyRetiredKeyMatches(string payload, string mac)
     {
-        var mac = HMACSHA256.HashData(_key, Encoding.UTF8.GetBytes(payload));
+        foreach (var retiredKey in _retiredKeys)
+            if (SignatureMatches(retiredKey, payload, mac)) return true;
+        return false;
+    }
+
+    private static bool SignatureMatches(byte[] key, string payload, string mac)
+    {
+        // 定长比较：凭长度先泄漏「前几位对了」也是信息
+        var expected = Encoding.ASCII.GetBytes(SignWith(key, payload));
+        var actual = Encoding.ASCII.GetBytes(mac);
+        return expected.Length == actual.Length &&
+               CryptographicOperations.FixedTimeEquals(expected, actual);
+    }
+
+    private static string SignWith(byte[] key, string payload)
+    {
+        var mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(payload));
         // 手写 base64url：net8.0 没有 System.Buffers.Text.Base64Url（.NET 9 才有），
         // 而令牌要放进 URL / 日志里，不能带 + / =
         return Convert.ToBase64String(mac).TrimEnd('=').Replace('+', '-').Replace('/', '_');

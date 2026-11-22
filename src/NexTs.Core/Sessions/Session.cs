@@ -227,6 +227,27 @@ public sealed class Session
         LastActiveUtc = _clock.UtcNow.UtcDateTime;
     }
 
+    private readonly HashSet<string> _permissions = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>本连接已获得的权限。空集 = 只有「登录了」这一条事实，没有任何管理权。</summary>
+    public IReadOnlyCollection<string> Permissions => _permissions;
+
+    /// <summary>
+    /// 授予权限。只能由服务端可信逻辑调用（登录处理里根据令牌 uid 查出的角色），
+    /// 绝不接受客户端发来的权限名。
+    /// 重连后的重登会重新授一遍，所以这是个累加集合而不是开关。
+    /// </summary>
+    public void GrantPermission(string permission)
+    {
+        if (string.IsNullOrWhiteSpace(permission))
+            throw new ArgumentException("权限名不能为空", nameof(permission));
+        _permissions.Add(permission);
+    }
+
+    /// <summary>是否拥有该权限。<c>MessagePermissions</c> 的守卫用它做判定。</summary>
+    public bool HasPermission(string permission) =>
+        !string.IsNullOrEmpty(permission) && _permissions.Contains(permission);
+
     public async ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)
     {
         var bytes = FrameCodec.ToArray(frame);

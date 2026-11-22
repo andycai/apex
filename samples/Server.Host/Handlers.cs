@@ -35,6 +35,15 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
     /// </summary>
     public static Func<long, long, DateTimeOffset, string>? IssueSession { get; set; }
 
+    /// <summary>
+    /// 角色查询器，由宿主注入：(uid) → 权限名集合。
+    ///
+    /// 入参只给 uid，不给 account：account 是客户端自报的字符串，
+    /// 拿它查角色就等于把「我是管理员」交给对端声明。
+    /// 未配置 = 每个人都没有任何权限（连广播都发不了），而不是「都有」。
+    /// </summary>
+    public static Func<long, IReadOnlyCollection<string>>? PermissionsOfUid { get; set; }
+
     public override async ValueTask<LoginRes> HandleAsync(Session session, LoginReq req, CancellationToken ct)
     {
         var verify = VerifyCredential
@@ -86,6 +95,14 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
 
         // 重连时覆盖旧绑定；旧连接断开事件会比引用，不会误踢这个新连接
         session.Server.CompleteLogin(session, uid);
+
+        // 权限只能在这里授：uid 来自令牌，是服务端验过的那一个
+        if (PermissionsOfUid is not null)
+        {
+            foreach (var permission in PermissionsOfUid(uid))
+                session.GrantPermission(permission);
+        }
+
         var issue = IssueSession
             ?? throw new InvalidOperationException("宿主未配置会话票签发器（LoginHandler.IssueSession）");
         Console.WriteLine(
@@ -133,6 +150,10 @@ public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsRe
 [MessageHandler(MsgIds.BroadcastNotify)]
 public sealed class BroadcastHandler : MessageHandlerBase<BroadcastNotify>
 {
+    // 这条消息在宿主里被 MessagePermissions 钉上了「admin」：
+    // 广播是一个影响所有在线玩家的操作，任何登录成功的人都能发就是越权。
+    // 守卫在 ServerHost 的权限闸门里做，handler 本身不再重复判断，
+    // 好处是「哪条消息需要什么权限」集中在一处声明，不靠 handler 自觉。
     public override async ValueTask<object?> HandleAsync(
         Session session, BroadcastNotify msg, CancellationToken ct)
     {
