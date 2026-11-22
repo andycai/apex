@@ -108,6 +108,8 @@ internal static partial class Program
         using var stopClientCancel = new CancellationTokenSource();
         var stopClientPump = Task.Run(async () => { while (!stopClientCancel.IsCancellationRequested) { stopClient.Tick(); await Task.Delay(1); } });
         var stoppingConnection = await stopSink.Connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // 先记下端口：停止之后要拿它证明套接字真的释放了。
+        int stoppingPort = stopping.BoundPort;
         var pending = stoppingConnection.SendAsync(new byte[4], CancellationToken.None).AsTask();
         var stopped = stopping.StopAsync();
         await Task.Delay(30);
@@ -120,6 +122,16 @@ internal static partial class Program
         Exception? pendingFailure = null;
         try { await pending.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception ex) { pendingFailure = ex; }
         Check("[32] 停止使未消费发送失败", pendingFailure is IOException);
+
+        // 泵线程是局部变量，外部 Join 不到；能观测的等价事实是「UDP 端口已经还给系统」——
+        // 套接字不在泵线程里关掉，这里就绑不上。它同时证明停止是终结态，不是「停一半」。
+        await using (var rebound = new KcpServerTransport(IPAddress.Loopback, stoppingPort))
+        {
+            Exception? reboundFailure = null;
+            try { await rebound.StartAsync(CancellationToken.None); }
+            catch (Exception ex) { reboundFailure = ex; }
+            Check("[32] 停止后 UDP 端口已释放", reboundFailure is null && rebound.BoundPort == stoppingPort);
+        }
         stopClientCancel.Cancel(); await stopClientPump; stopClient.Disconnect();
     }
 
