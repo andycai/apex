@@ -92,10 +92,26 @@ public sealed class PlayerActor : ActorBase<PlayerState>
     /// <summary>幂等键长度上限：64 字节足够放 UUID / 雪花号 / 订单号，再长的键就是在撑文档。</summary>
     public const int MaxIdemKeyLength = 64;
 
-    /// <summary>记账并保持有界：满了就淘汰最早写入的那一条（键是客户端的一次性幂等键，不会有热点）。</summary>
+    /// <summary>
+    /// 记账并保持有界：先按重发时间窗淘汰过期条目，再按硬上限兜底。
+    /// 淘汰顺序是先窗后条数：条目先按「还该不该认得」筛一遍，剩下的才是「太热点只能舍弃」的。
+    /// </summary>
     private void Remember(string idemKey, long result)
     {
-        State.AppliedOps[idemKey] = new AppliedOp { Result = result, AtUnixMs = _clock.TimestampMs };
+        var now = _clock.TimestampMs;
+        State.AppliedOps[idemKey] = new AppliedOp { Result = result, AtUnixMs = now };
+
+        // 时间窗：比窗口更早的条目本来就不该被重发命中，留着只会把热点玩家挤到只剩几十秒覆盖。
+        if (State.AppliedOps.Count > 1)
+        {
+            var cutoff = now - PlayerState.AppliedOpsWindowMs;
+            List<string>? expired = null;
+            foreach (var kv in State.AppliedOps)
+                if (kv.Key != idemKey && kv.Value.AtUnixMs < cutoff) (expired ??= new List<string>()).Add(kv.Key);
+            if (expired is not null)
+                foreach (var key in expired) State.AppliedOps.Remove(key);
+        }
+
         if (State.AppliedOps.Count <= PlayerState.MaxAppliedOps) return;
 
         // 淘汰必须真的删掉一条：只「尽量」删（比如永远跳过刚写入的那条）时，

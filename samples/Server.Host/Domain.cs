@@ -20,13 +20,18 @@ public sealed class PlayerState
     /// 不存在「钱加了、账没记」或反过来的中间态，也就不需要跨文档事务。
     /// 表在内存里的去重做不到这一点——重连或重启之后它已经没了。
     ///
-    /// 有界：只保留最近 <see cref="MaxAppliedOps"/> 条，超出后按写入时间淘汰最旧的。
-    /// 幂等键是客户端为一次逻辑操作生成的，重发只发生在操作后几秒到几分钟内，
-    /// 所以「只记最近 N 条」能覆盖重发窗口，同时不会让文档无限长。
+    /// 有界，但界是「时间窗」而不是「条数」：写入时淘汰早于 <see cref="AppliedOpsWindowMs"/> 的条目，
+    /// 再按 <see cref="MaxAppliedOps"/> 兜底。只按条数淘汰时，一个忙碌的玩家几十秒就能写满 64 条，
+    /// 重发窗口里最早的键被挤掉，同一次逻辑操作重发就被当成新操作再执行一遍——账本静默失效，
+    /// 而它失效的方式是「多给一次钱」。按时间窗淘汰的语义是「覆盖重发窗口」，那才是幂等要保证的东西。
     /// </summary>
     public Dictionary<string, AppliedOp> AppliedOps { get; set; } = new();
 
-    public const int MaxAppliedOps = 64;
+    /// <summary>账本覆盖的重发窗口：早于这个窗口的条目允许被淘汰。要大于客户端的重试总时长。</summary>
+    public const int AppliedOpsWindowMs = 120_000;
+
+    /// <summary>硬上限兜底：窗口内也能写满的极端热点（120s 内 1024 笔经济操作）只保留最近的。</summary>
+    public const int MaxAppliedOps = 1024;
 }
 
 /// <summary>一条已生效的业务操作：结果 + 生效时刻（用于淘汰最旧的那条）。</summary>

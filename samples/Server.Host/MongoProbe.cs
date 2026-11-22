@@ -158,6 +158,39 @@ internal static class MongoProbe
         ecoSaved = await repo.LoadAsync(ecoKey, ct).ConfigureAwait(false);
         Program.CheckEq("真库里最终只生效一次", ecoSaved?.State.Coins, 3L);
 
+        // ── 跨实例幂等：两台「节点」同时处理同一笔业务操作 ──
+        // 归属路由（PlayerRouter）正常情况下只让一台实例处理一个玩家，但归属会失效：
+        // 节点重启、环变更、客户端连错节点、运维手工直连。失效时不能变成「加两次」。
+        // 这里故意绕过归属判定，让两个独立的 ActorSystem 共享同一个真库并发写。
+        var xId = ActorId.Player(9102);
+        var xKey = StateKey.Of(xId);
+        await repo.DeleteAsync(xKey, ct).ConfigureAwait(false);
+        var loserErrors = new List<Exception>();
+        await using (var nodeA = new ActorSystem((k, c) => new PlayerActor(k, repo, c, TimeSpan.FromMinutes(10))))
+        await using (var nodeB = new ActorSystem((k, c) => new PlayerActor(k, repo, c, TimeSpan.FromMinutes(10))))
+        {
+            var a = nodeA.AskAsync<CoinsDto>(xId, new AddCoins(3, "x-node-1"), ct: ct);
+            var b = nodeB.AskAsync<CoinsDto>(xId, new AddCoins(3, "x-node-1"), ct: ct);
+            foreach (var pending in new[] { a, b })
+            {
+                try { await pending.ConfigureAwait(false); }
+                catch (Exception ex) { loserErrors.Add(ex); }
+            }
+        }
+        var xSaved = await repo.LoadAsync(xKey, ct).ConfigureAwait(false);
+        Program.CheckEq("两个实例并发同一幂等键只加一次", xSaved?.State.Coins, 3L);
+        Program.Check("落后的那一次失败得干净（不是静默成功）",
+            loserErrors.Count <= 1 && loserErrors.TrueForAll(e => e is StateConflictException));
+
+        // 客户端重试收敛：换一个实例重发同一个键，拿回原结果而不是再扣一次
+        await using (var retry = new ActorSystem((k, c) => new PlayerActor(k, repo, c, TimeSpan.FromMinutes(10))))
+        {
+            Program.CheckEq("跨实例重试收敛到原结果",
+                (await retry.AskAsync<CoinsDto>(xId, new AddCoins(3, "x-node-1"), ct: ct).ConfigureAwait(false)).Coins, 3L);
+        }
+        xSaved = await repo.LoadAsync(xKey, ct).ConfigureAwait(false);
+        Program.CheckEq("重试之后库里仍然只有一次", xSaved?.State.Coins, 3L);
+
         // 探针自己的库保持干净，下一轮从零开始
         client.DropDatabase(db);
     }

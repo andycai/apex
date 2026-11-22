@@ -10,6 +10,7 @@ using NexTs.Demo.Generated;
 using NexTs.Demo.Proto;
 using NexTs.Persistence;
 using NexTs.Protocol;
+using NexTs.Time;
 using NexTs.Server;
 using NexTs.Transport.Tcp;
 
@@ -295,24 +296,56 @@ internal static partial class Program
         CheckEq("[35] 库里也是两笔", plainDb?.State.Coins, 2L);
         CheckEq("[35] 不带键时不写账本", plainDb?.State.AppliedOps?.Count ?? -1, 0);
 
-        // ── 账本有界：写满上限再多几条，只留最近的，且每一笔都真的生效 ──
-        var boundRepo = new ProbeRepository();
-        var (boundServer, boundPort) = await StartEconomyServerAsync(boundRepo);
-        long boundUid;
+        // ── 硬上限：同一时刻里超过上限的极端热点只能舍弃最旧的（直接驱动 Actor，1024+ 次走 socket 太慢）──
+        var capClock = new ManualClock();
+        var capRepo = new ProbeRepository();
+        var capId = ActorId.Player(3101);
         int count = PlayerState.MaxAppliedOps + 6;
-        using (var client = new FrameClient(boundPort))
+        await using (var capSystem = new ActorSystem(
+            (k, c) => new PlayerActor(k, capRepo, capClock, TimeSpan.FromMinutes(10))))
         {
-            boundUid = await LoginAsync(client, "ledger-bound", 80).ConfigureAwait(false);
             for (int i = 0; i < count; i++)
-                await AddCoinsAsync(client, 100 + i, 1, $"bound-{i}").ConfigureAwait(false);
+                await capSystem.AskAsync<CoinsDto>(capId, new AddCoins(1, $"bound-{i}")).ConfigureAwait(false);
+            var ops = (await capRepo.CurrentAsync(capId).ConfigureAwait(false))?.State.AppliedOps;
+            CheckEq("[36] 账本不超过上限", ops?.Count ?? -1, PlayerState.MaxAppliedOps);
+            Check("[36] 最近一条还在账本里", ops?.ContainsKey($"bound-{count - 1}") == true);
+            Check("[36] 最旧的一条已被淘汰", ops?.ContainsKey("bound-0") == false);
         }
-        await boundServer.DisposeAsync().ConfigureAwait(false);
+        var capDb = await capRepo.CurrentAsync(capId).ConfigureAwait(false);
+        CheckEq("[36] 每一笔都落库", capDb?.State.Coins, (long)count);
+    }
 
-        var boundDb = await boundRepo.CurrentAsync(ActorId.Player(boundUid)).ConfigureAwait(false);
-        var ops = boundDb?.State.AppliedOps;
-        CheckEq("[36] 账本不超过上限", ops?.Count ?? -1, PlayerState.MaxAppliedOps);
-        Check("[36] 最近一条还在账本里", ops?.ContainsKey($"bound-{count - 1}") == true);
-        Check("[36] 最旧的一条已被淘汰", ops?.ContainsKey("bound-0") == false);
-        CheckEq("[36] 每一笔都真的生效", boundDb?.State.Coins, (long)count);
+    /// <summary>
+    /// [55] 账本的有界性必须是「覆盖重发窗口」而不是「覆盖最近 N 条」。
+    /// 旧实现（64 条）在一个忙碌玩家身上只能覆盖几十秒：窗口内最早那笔重发会被当成新操作，
+    /// 钱多加一次、账本看上去还正常。这条判据就是那个场景。
+    /// </summary>
+    private static async Task IdempotencyLedgerCoversRetryWindowAsync()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var repo = new ProbeRepository();
+        var id = ActorId.Player(3201);
+        const int ops = 200;   // 旧实现的 64 条上限在这里必然破
+
+        await using var system = new ActorSystem(
+            (k, c) => new PlayerActor(k, repo, clock, TimeSpan.FromMinutes(10)));
+        for (int i = 0; i < ops; i++)
+            await system.AskAsync<CoinsDto>(id, new AddCoins(1, $"win-{i}")).ConfigureAwait(false);
+
+        CheckEq("[55] 窗口内最早一笔仍在账本里",
+            (await repo.CurrentAsync(id).ConfigureAwait(false))?.State.AppliedOps?.ContainsKey("win-0"), true);
+        CheckEq("[55] 重放最早一笔返回当初的结果（1），不是当前余额（200）",
+            (await system.AskAsync<CoinsDto>(id, new AddCoins(1, "win-0")).ConfigureAwait(false)).Coins, 1L);
+        CheckEq("[55] 重放没有再加币",
+            (await repo.CurrentAsync(id).ConfigureAwait(false))?.State.Coins, (long)ops);
+
+        // 窗口过期：条目允许被淘汰，新操作照常执行，账本只留窗口内的。
+        clock.Advance(TimeSpan.FromMilliseconds(PlayerState.AppliedOpsWindowMs + 1_000));
+        CheckEq("[55] 窗口过期后新操作照常执行",
+            (await system.AskAsync<CoinsDto>(id, new AddCoins(1, "after-window")).ConfigureAwait(false)).Coins,
+            (long)ops + 1);
+        var after = await repo.CurrentAsync(id).ConfigureAwait(false);
+        CheckEq("[55] 过期条目被淘汰，只留窗口内的那一条", after?.State.AppliedOps?.Count ?? -1, 1);
+        Check("[55] 留下的是新的那一条", after?.State.AppliedOps?.ContainsKey("after-window") == true);
     }
 }
