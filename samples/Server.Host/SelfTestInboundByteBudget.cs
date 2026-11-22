@@ -66,12 +66,7 @@ internal static partial class Program
         server.Error += ex => { lock (notices) notices.Add("ERR:" + ex.GetType().Name + ":" + ex.Message); };
         server.Serializers.Register(bigMsgId, Encoding.UTF8.GetBytes, p => Encoding.UTF8.GetString(p.Span));
         server.Serializers.RegisterAll();
-        int executed = 0;
-        server.Router.Register(bigMsgId, new RpcProbeHandler((_, _) =>
-        {
-            Interlocked.Increment(ref executed);
-            return ValueTask.FromResult<object?>(null);
-        }));
+        server.Router.Register(bigMsgId, new RpcProbeHandler((_, _) => ValueTask.FromResult<object?>(null)));
         server.Router.RegisterGenerated();
         // 每个大帧都卡 300ms：积压是确定性的，不依赖线程调度谁先跑
         server.Middlewares.Add(new SlowMiddleware(bigMsgId, TimeSpan.FromMilliseconds(300)));
@@ -122,19 +117,53 @@ internal static partial class Program
             }
             Check("[37] 字节超限后连接被服务端关闭", closedByServer, "(客户端仍可读 = 半死连接)");
 
-            // 超限那一帧不能先入队再断：入队了 RunAsync 照样会把它交给 handler，
-            // 「这条连接被断开」就变成「断开，但这一帧执行了」。预算 32KB / 每帧 10KB，
-            // 所以最多只有 3 帧能被执行。
-            var settle = DateTime.UtcNow.AddSeconds(5);
-            int lastSeen = -1;
-            while (DateTime.UtcNow < settle)
+            // 字节预算管的是**队列占用**，出队后额度就还回来了，所以「一共执行了几帧」不是判据。
+            // 真正的判据是：那一帧如果连入队都不该发生，它就一次都不能被执行。
+            // 把预算压到一帧装不下，超限就落在唯一那一帧上，结论可与调度无关。
+            var tightTransport = new TcpServerTransport(IPAddress.Loopback, 0);
+            int tightExecuted = 0;
+            var tight = new ServerHost(tightTransport, new ServerOptions
             {
-                if (Volatile.Read(ref executed) == lastSeen) break;
-                lastSeen = Volatile.Read(ref executed);
+                InboundQueueCapacity = 64,
+                InboundQueueBytes = frameBytes / 2,     // 小于一帧：任何一帧都会撞闸
+                RpcTimeout = TimeSpan.FromSeconds(2),
+                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
+            });
+            var tightNotices = new List<string>();
+            tight.Notice += text => { lock (tightNotices) tightNotices.Add(text); };
+            tight.Serializers.Register(bigMsgId, Encoding.UTF8.GetBytes, p => Encoding.UTF8.GetString(p.Span));
+            tight.Serializers.RegisterAll();
+            tight.Router.Register(bigMsgId, new RpcProbeHandler((_, _) =>
+            {
+                Interlocked.Increment(ref tightExecuted);
+                return ValueTask.FromResult<object?>(null);
+            }));
+            tight.Router.RegisterGenerated();
+            await tight.StartAsync().ConfigureAwait(false);
+            try
+            {
+                using var solo = new FrameClient(tightTransport.BoundPort);
+                await solo.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("tight-budget"))).ConfigureAwait(false);
+                await solo.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "tight login")
+                    .ConfigureAwait(false);
+                await solo.SendAsync(FrameCodec.ToArray(new Frame(FrameFlags.RpcRequest, bigMsgId, 300, big)))
+                    .ConfigureAwait(false);
+                var tightDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (DateTime.UtcNow < tightDeadline)
+                {
+                    lock (tightNotices) if (tightNotices.Any(n => n.Contains("字节超限"))) break;
+                    await Task.Delay(20).ConfigureAwait(false);
+                }
                 await Task.Delay(300).ConfigureAwait(false);
+                Check("[37] 一撞闸的那一帧从未被执行", Volatile.Read(ref tightExecuted) == 0,
+                    $"(已执行 {Volatile.Read(ref tightExecuted)} 帧)");
+                bool tightOverflow;
+                lock (tightNotices) tightOverflow = tightNotices.Any(n => n.Contains("字节超限"));
+                Check("[37] 一帧就超预算时同样判定为慢消费者", tightOverflow,
+                    $"({string.Join(" | ", tightNotices)})");
             }
-            Check("[37] 超限之后不再执行新帧", Volatile.Read(ref executed) <= 3,
-                $"(已执行 {Volatile.Read(ref executed)} 帧，字节预算只够 3 帧)");
+            finally { await tight.DisposeAsync().ConfigureAwait(false); }
 
             // 同一台服务器不能被一条超限连接拖垮：新连接照常登录并做业务
             using (var next = new FrameClient(transport.BoundPort))
