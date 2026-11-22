@@ -188,4 +188,71 @@ internal static partial class Program
         }
     }
 
+    /// <summary>
+    /// [56] 重连风暴：一批客户端在同一瞬间发起登录，全部要能登进来。
+    /// 未认证名额按百分比算、下限为 1 时，这台服务的名额就是 1：第二条连接的登录直接被拒。
+    /// 而断网恢复、停服重启之后，几十个真客户端就是这么同时回来的——
+    /// 拒绝看起来和「入口坏了」一模一样，客户端只会反复重试、越堵越死。
+    /// </summary>
+    private static async Task LoginStormAsync()
+    {
+        const int clients = 8;
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        var notices = new List<string>();
+        var server = new ServerHost(transport, new ServerOptions
+        {
+            // 总数足够：要看的是「未认证」那一档，不是 MaxConnections 本身
+            MaxConnections = clients + 8,
+            UnauthenticatedTimeout = TimeSpan.FromSeconds(30),
+            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            ActorFactory = (id, clock) => new PlayerActor(
+                id, new InMemoryStateRepository<PlayerState>(), clock),
+        });
+        server.Error += _ => { };
+        if (server.Actors is not null) server.Actors.ActorError += (_, _) => { };
+        server.Notice += text => { lock (notices) notices.Add(text); };
+        server.Serializers.RegisterAll();
+        server.Router.RegisterGenerated();
+        await server.StartAsync().ConfigureAwait(false);
+        try
+        {
+            int port = transport.BoundPort;
+            var connections = new List<FrameClient>();
+            try
+            {
+                // 先全部连上（此刻全部是未认证），再同时登录：这才是风暴的形状。
+                // 一条一条连、一条一条登是测不出来的——那时前一条已经认证完了。
+                for (int i = 0; i < clients; i++) connections.Add(new FrameClient(port));
+
+                var logins = new Task<bool>[connections.Count];
+                for (int i = 0; i < connections.Count; i++)
+                {
+                    var conn = connections[i];
+                    int n = i;
+                    logins[i] = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await conn.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred($"storm-{n}"))).ConfigureAwait(false);
+                            var res = await conn.WaitForAsync(
+                                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes").ConfigureAwait(false);
+                            return LoginRes.Parser.ParseFrom(res.Payload.ToArray()).PlayerId != 0;
+                        }
+                        catch (Exception) { return false; }
+                    });
+                }
+                var ok = await Task.WhenAll(logins).ConfigureAwait(false);
+                Check($"[56] {clients} 条连接同时登录全部成功", ok.All(x => x),
+                    $"({ok.Count(x => x)}/{clients})");
+                bool rejected;
+                lock (notices) rejected = notices.Any(n => n.Contains("未认证连接已达"));
+                Check("[56] 没有连接因未认证名额被拒", !rejected, $"({string.Join(" | ", notices)})");
+            }
+            finally
+            {
+                foreach (var conn in connections) conn.Dispose();
+            }
+        }
+        finally { await server.DisposeAsync().ConfigureAwait(false); }
+    }
 }

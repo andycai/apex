@@ -81,6 +81,11 @@ public sealed class ServerOptions
     /// 否则「不认证 15s 就断」只是把攻击窗口压到 15s——攻击者靠足够多的并发连接照样能把表占满，
     /// 让真玩家登不进来。只读这些名额的连接在认证成功时立刻把它换回普通名额。
     /// </para>
+    /// <para>
+    /// 但它必须容得下「同时正在登录」的正常流量：断网恢复、停服重启后的重连风暴里，
+    /// 几十个真客户端会同时处于未认证状态。按百分比算的小值（小服务上是 1）会把这种风暴
+    /// 变成“一律拒绝”，而拒绝看起来和“服务器入口坏了”一模一样。
+    /// </para>
     /// </summary>
     public int MaxUnauthenticatedConnections { get; init; }
 
@@ -118,11 +123,17 @@ public sealed class ServerOptions
     /// <summary>扫查上述截止时间的周期。与业务无关，只是「多久发现一次」。</summary>
     public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>未认证名额的实际生效值：显式配了就用配置，没配按 MaxConnections 的 10% 算。</summary>
+    /// <summary>
+    /// 未认证名额的实际生效值：显式配了就用配置，没配取 MaxConnections 的 25%（至少 <see cref="MinUnauthenticatedConnections"/>）。
+    /// 下限的意义：百分比在小服务上会退化到 1，而重连风暴里同时处于登录中的真客户端远不止一个。
+    /// 上限永远是 MaxConnections 本身，所以不会把表留空。
+    /// </summary>
+    internal const int MinUnauthenticatedConnections = 32;
+
     internal int EffectiveUnauthenticatedConnections =>
         MaxUnauthenticatedConnections > 0
             ? Math.Min(MaxUnauthenticatedConnections, MaxConnections)
-            : Math.Max(1, MaxConnections / 10);
+            : Math.Min(MaxConnections, Math.Max(MinUnauthenticatedConnections, MaxConnections / 4));
 
     /// <summary>
     /// 未认证连接只允许发这些消息（通常只有登录）。

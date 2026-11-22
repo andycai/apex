@@ -648,6 +648,7 @@ internal static partial class Program
 
         await InboundByteBudgetAsync().ConfigureAwait(false);
         await ConnectionDeadlinesAsync().ConfigureAwait(false);
+        await LoginStormAsync().ConfigureAwait(false);
 
         await IdleAndBudgetAsync().ConfigureAwait(false);
 

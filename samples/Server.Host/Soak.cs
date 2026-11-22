@@ -60,6 +60,10 @@ internal static class Soak
             // 0 = 不限流。压测要的是延迟与内存，不是限流行为（限流本身另有 [19][24] 在测）
             MessagesPerSecondPerConnection = 0,
             MaxConnections = clients + 8,
+            // 压测连接数已知且完全可控：未认证名额就是连接数本身。
+            // 这个名额是用来挡未知扫描器的，不是用来限流压测器的；不显式给的话，
+            // 一大批连接同时登录会被默认百分比名额拒掉，看上去像服务捣了。
+            MaxUnauthenticatedConnections = clients + 8,
             AnonymousMsgIds = new[] { MsgIds.LoginReq },
         };
 
@@ -117,6 +121,7 @@ internal static class Soak
 
         Program.Check("[29] soak 期间无服务端错误", errors.IsEmpty,
             $"({errors.Count} 条，首条：{(errors.TryPeek(out var first) ? first : "")})");
+        Program.Check("[29] 所有连接都登录成功", stats.LoginFailed == 0, $"({stats.LoginFailed} 个失败)");
         Program.Check("[29] 没有连接被服务端判为慢消费者", stats.ServerClosed == 0, $"({stats.ServerClosed} 个)");
         Program.Check("[29] 请求不丢帧（收到 == 发出）", stats.Received == stats.Sent,
             $"(发出 {stats.Sent}，收到 {stats.Received})");
@@ -170,10 +175,22 @@ internal static class Soak
         int port, string account, TimeSpan duration, Stats stats, CancellationToken ct)
     {
         using var conn = new FrameClient(port);
-        await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, Program.Cred(account)), ct)
-            .ConfigureAwait(false);
-        var login = await conn.WaitForAsync(
-            f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes", ct).ConfigureAwait(false);
+        Frame login;
+        try
+        {
+            await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, Program.Cred(account)), ct)
+                .ConfigureAwait(false);
+            login = await conn.WaitForAsync(
+                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes", ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or System.Net.Sockets.SocketException
+                                       or OperationCanceledException)
+        {
+            // 登录没成就直接退出这个 worker：让 soak 在末尾的判据里报「有几个连不进来」，
+            // 而不是用一个未处理异常把整轮测量打断——后者连数字都拿不到。
+            Interlocked.Increment(ref stats.LoginFailed);
+            return;
+        }
         long uid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
         var pending = new ConcurrentDictionary<int, long>();
@@ -310,6 +327,8 @@ internal static class Soak
         public long Received;
         public long Duplicates;
         public long ServerClosed;
+        /// <summary>登录就没成的连接：与「跑到一半被断」分开，否则看输出不知道是入口还是中途。</summary>
+        public long LoginFailed;
 
         public void Record(long ms)
         {
