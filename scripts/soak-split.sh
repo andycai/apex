@@ -41,7 +41,10 @@ healthz() { curl -s --max-time 2 -o /dev/stdout -w '\n%{http_code}' "http://127.
 # 就绪要等到票全部打出来：listening 行早于账号登录，只等端口会拿到不足的票
 i=0
 while [ "$i" -lt 600 ]; do
-  [ "$(grep -c '^interop-token=' "$log" 2>/dev/null || echo 0)" -ge "$clients" ] && break
+  # 用 grep -c 的输出，别接 `|| echo 0`：没有匹配时它会打印 0 并以 1 退出，
+  # 拼接会得到两行，[ ] 直接报 integer expression expected
+  count=$(grep -c '^interop-token=' "$log" 2>/dev/null)
+  [ "${count:-0}" -ge "$clients" ] && break
   sleep 0.1
   i=$((i + 1))
 done
