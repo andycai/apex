@@ -47,9 +47,14 @@ for transport in "" --ws --kcp; do
     rm -f "$out"
 done
 
-# 第 5 步要一个真 mongod，而内存仓储与它无关，所以默认跳过并把跳过的理由打出来。
-# 无 mongod 的机器上仍然一条命令跑到「全部通过」，有 mongod 时乐观锁就真的被验过。
-step "5/5 仓储实测（MongoDB；无 mongod 时 skip）"
-scripts/verify_mongo.sh --optional
+# 第 5 步要一个真 mongod。本地无 mongod 时跳过并把理由打出来（一条命令仍能跑到
+# 「全部通过」）；CI 里跳过按失败算，否则「乐观锁验过吗」这个问题在流水线上永远是空话。
+# 口径与跨仓联调一致：确要放过设 NEXTS_MONGO_ALLOW_SKIP=1。
+step "5/5 仓储实测（MongoDB）"
+if [ -n "${CI:-}${GITHUB_ACTIONS:-}" ] && [ "${NEXTS_MONGO_ALLOW_SKIP:-}" != "1" ]; then
+    scripts/verify_mongo.sh
+else
+    scripts/verify_mongo.sh --optional
+fi
 
 step "全部通过"

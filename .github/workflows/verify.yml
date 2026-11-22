@@ -1,0 +1,48 @@
+name: verify
+
+# 一条命令就是全部：契约 → 架构边界 → 构建 → 三传输自测 → 真库实测。
+# 不在这里拆成多个 job：拆开之后各 job 各跑一份 setup，而它们验的是同一个状态，
+# 且任何一步红都必须拦住合并，没有中途继续的意义。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一个分支连续推送时取消旧的运行：旧的那次验的是已经被覆盖的代码。
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      # verify.sh 的第 5 步要一个真 mongod：乐观锁是唯一的并发正确性保证，
+      # 而内存仓储验不到它。CI 里缺了它按失败算（NEXTS_MONGO_ALLOW_SKIP 才放过）。
+      mongo:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          # 与 csproj 的 TargetFramework 对齐。本机可以装更新的 SDK，
+          # 但流水线只验这一个版本，免得「本机能过、CI 不过」变成两套事实。
+          dotnet-version: '8.0.x'
+
+      # 没有缓存：三传输自测是这份仓库耗时的大头，NuGet 还原不是。
+      # 等它真的成为瓶颈再加，省下来的复杂度比省下来的秒数值钱。
+      - name: verify
+        run: ./scripts/verify.sh
+        env:
+          NEXTS_MONGO_URL: mongodb://127.0.0.1:27017
