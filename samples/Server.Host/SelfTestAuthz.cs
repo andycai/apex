@@ -86,7 +86,39 @@ internal static partial class Program
             Check("[38] 越权广播被拒绝并留下可观测的 Notice", leaked,
                 $"({string.Join(" | ", notices)})");
 
-            // ④ 管理员广播照常送达：闸门没有把功能一起关掉
+            // ④ 撤权立刻生效：运营撤销管理员后不能等到对方重连
+            // 运营后台撤权：Players 里拿到的就是这条连接的会话对象
+            Check("[38] 在线会话可以定位到（撤权/踢人的前提）",
+                server.Players.TryGet(adminUid, out var adminSession) && adminSession is not null);
+            adminSession!.RevokePermission("admin");
+            await admin.SendAsync(MakeProto(MsgIds.GetProfileReq, 3,
+                new GetProfileReq { Uid = adminUid })).ConfigureAwait(false);
+            var revoked = await TryWaitForAsync(admin, f => f.IsError && f.RequestId == 3)
+                .ConfigureAwait(false);
+            Check("[38] 撤权后同一个连接立即失去权限", revoked is not null);
+            adminSession.GrantPermission("admin");
+
+            // ⑤ 带请求号却没有 RpcRequest 标志的帧：既不会回包也不进去重表，
+            //    放过去等于把「同号只执行一次」绕掉，所以必须丢
+            var forged = new Frame(FrameFlags.Notify, MsgIds.GetProfileReq, 7, Array.Empty<byte>());
+            await player.SendAsync(FrameCodec.ToArray(forged)).ConfigureAwait(false);
+            await Task.Delay(300).ConfigureAwait(false);
+            bool malformed;
+            lock (notices) malformed = notices.Any(n => n.Contains("RpcRequest 标志"));
+            Check("[38] 畸形帧（有请求号无 RpcRequest）被丢弃并留 Notice", malformed,
+                $"({string.Join(" | ", notices)})");
+
+            // ⑥ 无人等待的响应帧：正常客户端不会发，出现即信号；且不能被拿去当「免费解析」
+            await player.SendAsync(FrameCodec.ToArray(new Frame(
+                FrameFlags.RpcResponse, MsgIds.GetProfileRes, 9999, Array.Empty<byte>()))).ConfigureAwait(false);
+            await Task.Delay(300).ConfigureAwait(false);
+            bool orphan;
+            lock (notices) orphan = notices.Any(n => n.Contains("无人等待的响应帧"));
+            Check("[38] 无人等待的响应帧留 Notice", orphan, $"({string.Join(" | ", notices)})");
+            Check("[38] 伪造响应帧不会把连接搞断",
+                await StillConnectedAsync(player).ConfigureAwait(false));
+
+            // ⑦ 管理员广播照常送达：闸门没有把功能一起关掉
             await admin.SendAsync(MakeProto(MsgIds.BroadcastNotify, 0,
                 new BroadcastNotify { Text = "admin-broadcast" })).ConfigureAwait(false);
             var push = await player.WaitForAsync(
@@ -101,6 +133,20 @@ internal static partial class Program
             admin?.Dispose();
             await server.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>发一条合法请求并等到应答，就说明连接还活着（对端没把它断掉）。</summary>
+    private static async Task<bool> StillConnectedAsync(FrameClient client)
+    {
+        try
+        {
+            await client.SendAsync(FrameCodec.ToArray(new Frame(
+                FrameFlags.Heartbeat, 0, 0, Array.Empty<byte>()))).ConfigureAwait(false);
+            var pong = await TryWaitForAsync(client, f => (f.Flags & FrameFlags.Heartbeat) != 0)
+                .ConfigureAwait(false);
+            return pong is not null;
+        }
+        catch (Exception) { return false; }
     }
 
     /// <summary>错误帧的 payload 就是 <c>int32 code + UTF8 文本</c>，见 ServerHost.ReplyErrorAsync。</summary>

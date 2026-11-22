@@ -252,6 +252,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                     _ => $"连接 {s.Id} 入站队列字节超限（{s.QueuedBytes}/{s.InboundByteLimit}），判定为慢消费者并断开",
                 });
             };
+            session.OrphanResponse += (s, requestId) => Notice?.Invoke(
+                $"连接 {s.Id} 的 uid={s.UserId} 发来无人等待的响应帧（请求号 {requestId}），已忽略");
+            session.MalformedFrame += (s, inbound) => Notice?.Invoke(
+                $"连接 {s.Id} 的 uid={s.UserId} 发来带请求号 {inbound.RequestId} 却没有 RpcRequest 标志的帧（msg={inbound.MsgId}），已丢弃");
             _sessions[connection.Id] = session;
             _consumptions.Add(session.Consumption);
             _ = session.Consumption.ContinueWith(task =>
@@ -376,6 +380,16 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.Unauthorized,
                         "未认证：请先完成登录").ConfigureAwait(false);
+                return;
+            }
+
+            // 带请求号却没有 RpcRequest 标志的帧既不会回包、也不进去重表，
+            // 等于把「同号只执行一次」整条绕过（handler 照跑，客户端却得不到应答）。
+            // 正常客户端的单向消息请求号是 0（见 RpcManager.NextRequestId 的注释），
+            // 所以这里可以安全地把它当成畸形帧丢掉，而不是猜它想干什么。
+            if (inbound.RequestId != 0 && (flags & FrameFlags.RpcRequest) == 0)
+            {
+                session.ReportMalformedFrame(inbound);
                 return;
             }
 

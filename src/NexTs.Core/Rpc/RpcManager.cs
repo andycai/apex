@@ -101,6 +101,9 @@ public sealed class RpcManager : IDisposable
         return pending.Tcs.TrySetResult(response);
     }
 
+    /// <summary>有人在等这个 RequestId 的应答吗。响应快通路用它决定要不要反序列化。</summary>
+    public bool HasPending(int requestId) => _pending.ContainsKey(requestId);
+
     public bool TryFail(int requestId, Exception error)
     {
         if (!_pending.TryRemove(requestId, out var pending)) return false;

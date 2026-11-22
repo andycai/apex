@@ -56,7 +56,7 @@ public sealed class Session
     /// <summary>当前已排队待处理的字节数。</summary>
     public long QueuedBytes => Interlocked.Read(ref _queuedBytes);
 
-    /// <summary>入站队列字节上限（含当前正在处理的那一帧）。</summary>
+    /// <summary>入站队列字节上限。正在处理的那一帧不计入（取出时即扣减）。</summary>
     public long InboundByteLimit => _maxInboundBytes;
     public IConnection Connection => _connection;
     public ConcurrentDictionary<string, object> State => _state;
@@ -76,6 +76,22 @@ public sealed class Session
 
     /// <summary>入站队列溢出：对端发得比处理快。宿主应该报错并断链，而不是让队列无限长。</summary>
     public event Action<Session, SessionOverflowReason>? Overflow;
+
+    /// <summary>
+    /// 收到一个没人在等的响应帧。正常客户端不会发这种帧；连续出现只可能是在灌伪造应答，
+    /// 所以宿主应当把它当成可观测信号（计数/告警），而不是静默丢弃。
+    /// </summary>
+    public event Action<Session, int>? OrphanResponse;
+
+    internal void ReportOrphanResponse(int requestId) => OrphanResponse?.Invoke(this, requestId);
+
+    internal void ReportMalformedFrame(InboundFrame inbound) => MalformedFrame?.Invoke(this, inbound);
+
+    /// <summary>
+    /// 带 RequestId 却没有 RpcRequest 标志的帧。这类帧既不会回包也不进去重表，
+    /// 等于绕过「同号只执行一次」；正常客户端不会发，直接丢。
+    /// </summary>
+    public event Action<Session, InboundFrame>? MalformedFrame;
 
     internal Session(
         ServerHost server,
@@ -180,9 +196,16 @@ public sealed class Session
             var error = ErrorPayload.Decode(inbound.Payload);
             _rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
         }
-        else
-            _rpc.TryComplete(inbound.RequestId, inbound.MsgId,
-                _serializer.Deserialize(inbound.MsgId, inbound.Payload));
+        // 先确认有人在等这次应答，再反序列化：无人等待的响应帧不需要被解析。
+        // 顺序反了的话，一条连接只要不断发「伪造的响应帧」就能让服务端为它解析任意载荷，
+        // 而这条路径不经过入站队列的字节闸。
+        if (!_rpc.HasPending(inbound.RequestId))
+        {
+            ReportOrphanResponse(inbound.RequestId);
+            return;
+        }
+        _rpc.TryComplete(inbound.RequestId, inbound.MsgId,
+            _serializer.Deserialize(inbound.MsgId, inbound.Payload));
     }
 
     /// <summary>
@@ -243,6 +266,12 @@ public sealed class Session
             throw new ArgumentException("权限名不能为空", nameof(permission));
         _permissions.Add(permission);
     }
+
+    /// <summary>
+    /// 收回权限。运营后台撤销某个管理员之后必须能立刻生效——只靠「下次登录重新授一遍」
+    /// 意味着一次撤权要等到对方重连才落地，而恶意或误操作的管理员不会主动重连。
+    /// </summary>
+    public void RevokePermission(string permission) => _permissions.Remove(permission);
 
     /// <summary>是否拥有该权限。<c>MessagePermissions</c> 的守卫用它做判定。</summary>
     public bool HasPermission(string permission) =>

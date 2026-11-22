@@ -63,6 +63,18 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
         // 框架层 401 留给「没登录就发业务消息」那种闸门拒绝。
         if (claims.Uid == 0) return new LoginRes { Error = ErrorCode.TokenExpired };
 
+        // 已认证的连接不能换成另一个 uid。框架也会拒，但必须在这里先拒：
+        // 下面两步有副作用（推进会话代、累加 LoginCount），
+        // 顺序反过来的话，一次越权尝试会先把目标账号的会话票挤下线，然后才被框架拒掉。
+        if (session.UserId != 0 && session.UserId != claims.Uid)
+        {
+            Console.WriteLine(
+                $"[handler] 拒绝换号登录：连接已认证为 uid={session.UserId}，令牌是 uid={claims.Uid}");
+            // 抛而不是回 LoginRes：换号是协议违规，不是「登录业务失败」，
+            // 客户端需要的是框架层的 401（这条连接的既有身份不能被悄悄改写）。
+            throw new UnauthenticatedException("已认证的连接不能换成另一个 uid");
+        }
+
         var options = session.Server.Options;
         DateTimeOffset now = options.Clock.UtcNow;
         DateTimeOffset expiresAt = now + options.SessionTicketLifetime;
