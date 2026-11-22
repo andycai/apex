@@ -124,6 +124,11 @@ internal static partial class Program
                 if (sep > 0) creds.Add((line[..sep], line[(sep + 1)..]));
             }
             if (creds.Count == 0) throw new ArgumentException($"票据文件里没有可用行：{loadTokens}", nameof(args));
+            // 300 条连接同时建、每条都阻塞在 connect 上：线程池从 8 个线程慢慢爬，
+            // 爬的过程中有 worker 还没开始干活就撞上 3s 登录窗口——那是测量端排队，不是服务端。
+            // 所以把最小线程数一次抬到连接数以上，别让工具自己的饥饿写进被测对象的延迟里。
+            ThreadPool.GetMinThreads(out int minWorker, out int minIo);
+            ThreadPool.SetMinThreads(Math.Max(minWorker, loadClients + 16), Math.Max(minIo, loadClients + 16));
             await Soak.RunClientAsync(loadPort, loadSeconds, loadClients, creds).ConfigureAwait(false);
             Console.WriteLine(_failures == 0 ? "== load 通过 ==" : $"== load 失败：{_failures} 项 ==");
             return _failures == 0 ? 0 : 1;
@@ -197,8 +202,16 @@ internal static partial class Program
             wsTransport.AcceptError += ex => Console.WriteLine($"[accept-error] {ex.GetType().Name}: {ex.Message}");
         if (kcpTransport is not null)
             kcpTransport.TransportError += ex => Console.WriteLine($"[transport-error] {ex.GetType().Name}: {ex.Message}");
+        // 未认证名额默认是 MaxConnections 的 25%（1024 → 256）。300 个玩家同时重连时，
+        // 超出的那些会在登录前就被拒——实测（scripts/soak-split.sh，300 连接）50/300 登录失败，
+        // 而拒绝在客户端看起来就是「入口坏了」。容量假设属于部署方，所以留一个显式旋钮：
+        // 重连风暴演练与跨进程压测都要把它设到 >= 同时登录的连接数。
+        int maxUnauthenticated = int.TryParse(Environment.GetEnvironmentVariable("MAX_UNAUTH"), out int mu) && mu > 0
+            ? mu
+            : 0;
         var options = new ServerOptions
         {
+            MaxUnauthenticatedConnections = maxUnauthenticated,
             RpcTimeout = TimeSpan.FromSeconds(2),
             ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200)),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),

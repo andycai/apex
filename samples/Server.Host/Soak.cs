@@ -181,8 +181,11 @@ internal static class Soak
         long allocEnd = GC.GetTotalAllocatedBytes(precise: true);
         long allocBytes = allocEnd - allocStart;
         long frames = Math.Max(1, stats.Sent + stats.Received);
-        Console.WriteLine($"  发出 {stats.Sent} / 收到 {stats.Received} / 登录失败 {stats.LoginFailed}");
+        Console.WriteLine($"  发出 {stats.Sent} / 收到 {stats.Received} / 登录失败 {stats.LoginFailed}" +
+                          $"（超时 {stats.LoginTimeout} / 拒连 {stats.LoginRefused} / 其它 {stats.LoginFailed - stats.LoginTimeout - stats.LoginRefused}）");
         Console.WriteLine($"  吞吐 {stats.Sent / (double)seconds:F0} msg/s");
+        var (p50, p99, max, samples) = stats.Percentiles();
+        Console.WriteLine($"  延迟 p50 {p50:F1}ms  p99 {p99:F1}ms  max {max:F1}ms（{samples} 样本）");
         Console.WriteLine($"  客户端分配 {(allocBytes / 1024.0 / 1024.0):F1}MB / 每帧 {(double)allocBytes / frames:F0}B");
         Program.Check("[66] load 场景所有连接都登录成功", stats.LoginFailed == 0, $"({stats.LoginFailed} 个失败)");
         Program.Check("[66] load 场景请求不丢帧", stats.Received == stats.Sent,
@@ -223,10 +226,13 @@ internal static class Soak
         int port, string account, TimeSpan duration, Stats stats, CancellationToken ct,
         string? externalToken = null)
     {
-        using var conn = new FrameClient(port);
+        FrameClient conn;
         Frame login;
         try
         {
+            // 连接本身也要在 try 里：300 条连接同时建的时候内核会拒掉几条（backlog/端口），
+            // 而一条拒连曾把整轮测量打断——那时连「有几个连不进来」这个数字都拿不到。
+            conn = new FrameClient(port);
             // 外部票据：跨进程压测时客户端没有签名密钥（密钥在服务进程里随机生成），
             // 只能拿服务端自己打印的那张。同一进程内（soak）就用本地签的。
             var loginReq = externalToken is null
@@ -247,9 +253,13 @@ internal static class Soak
         {
             // 登录没成就直接退出这个 worker：让 soak 在末尾的判据里报「有几个连不进来」，
             // 而不是用一个未处理异常把整轮测量打断——后者连数字都拿不到。
+            if (ex is TimeoutException) Interlocked.Increment(ref stats.LoginTimeout);
+            else if (ex is System.Net.Sockets.SocketException) Interlocked.Increment(ref stats.LoginRefused);
             Interlocked.Increment(ref stats.LoginFailed);
             return;
         }
+        // 登录成功之后才接管释放：连接是在 try 里建的，失败路径没有可释放的东西
+        using var _conn = conn;
         long uid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
         var pending = new ConcurrentDictionary<int, long>();
@@ -388,6 +398,10 @@ internal static class Soak
         public long ServerClosed;
         /// <summary>登录就没成的连接：与「跑到一半被断」分开，否则看输出不知道是入口还是中途。</summary>
         public long LoginFailed;
+        /// <summary>登录窗口内没等到应答：多半是测量端自己排队，不是服务端拒了你。</summary>
+        public long LoginTimeout;
+        /// <summary>连接就被拒了：入口/名额/上限问题，与服务端负载无关。</summary>
+        public long LoginRefused;
 
         public void Record(long ms)
         {
