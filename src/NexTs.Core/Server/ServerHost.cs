@@ -205,7 +205,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private readonly ITransport _transport;
     private readonly ServerOptions _options;
     private readonly ConcurrentDictionary<long, Session> _sessions = new();
-    private int _connectionCount;
+    private readonly ServerMetrics _metrics = new();
     private readonly object _stopGate = new();
     private readonly HashSet<Task> _consumptions = new();
     private bool _stopping;
@@ -237,6 +237,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     /// <summary>玩家归属判定；未配置 <see cref="ServerOptions.NodeId"/> 时为 null。</summary>
     public PlayerRouter? Ownership { get; }
+
+    /// <summary>
+    /// 读一次计数快照。只读：给 /healthz、周期日志与告警用，不提供任何写入口。
+    /// 各计数各自读，所以不保证同一瞬间的原子快照，但每个数本身都是准的。
+    /// </summary>
+    public ServerCounters Snapshot() => _metrics.Snapshot();
 
     public event Action<Exception>? Error;
 
@@ -420,10 +426,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         {
             if (_stopping) { connection.Close(); return; }
             // 连接数是这里唯一能拦的地方：超限就当场关，不建 session、不入字典。
-            // 用 Interlocked 而不是 Count：读 Count 到真正赋值之间，多条连接可以同时通过检查。
-            if (Interlocked.Increment(ref _connectionCount) > _options.MaxConnections)
+            // 「+1 并判断」必须在 metrics 里一次做完，否则多条连接会同时看到同一个空位。
+            if (!_metrics.TryOpen(_options.MaxConnections))
             {
-                Interlocked.Decrement(ref _connectionCount);
+                _metrics.RejectedOverflow();
                 Notice?.Invoke($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
                 connection.Close();
                 return;
@@ -436,7 +442,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 int budget = _options.EffectiveUnauthenticatedConnections;
                 if (budget < _options.MaxConnections && CountUnauthenticated() >= budget)
                 {
-                    Interlocked.Decrement(ref _connectionCount);
+                    _metrics.ConnectionClosed();
+                    _metrics.RejectedUnauthenticated();
                     Notice?.Invoke(
                         $"未认证连接已达 {budget} 个（MaxConnections={_options.MaxConnections} 的未认证名额），拒绝连接 {connection.Id}");
                     connection.Close();
@@ -453,6 +460,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             session.Overflow += (s, reason) =>
             {
                 // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
+                _metrics.SlowConsumerDropped();
                 Detach(s);
                 Notice?.Invoke(reason switch
                 {
@@ -525,7 +533,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private void Detach(Session session)
     {
         if (!_sessions.TryRemove(session.Id, out _)) return;
-        Interlocked.Decrement(ref _connectionCount);
+        _metrics.ConnectionClosed();
         if (session.UserId != 0)
             Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接
         session.Complete();
@@ -590,6 +598,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             // 心跳也要占额度——否则它在限速之外，一条连接光刷心跳就能把带宽和 CPU 打满。
             if (!session.TryConsumeMessage())
             {
+                // 429 有两条出口（这里的令牌桶 + handler 抛出的限速异常），两边都要计数，
+                // 否则「到底拒了多少」这个问题只有一半答案。
+                _metrics.RateLimited();
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.RateLimited, "请求过于频繁").ConfigureAwait(false);
@@ -714,8 +725,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             // 必须放手：不放的话这个 (uid, 连接, MsgId, RequestId) 会永远停在「执行中」，
             // 客户端重发只能等到 RPC 超时——比根本没做去重更糟。
             if (dedupeKey is { } failedKey) _dedupe!.Forget(failedKey);
+            var code = CodeOf(ex);
+            if (code == ErrorCodes.RateLimited) _metrics.RateLimited();
             if ((flags & FrameFlags.RpcRequest) != 0)
-                await session.ReplyErrorAsync(inbound.RequestId, CodeOf(ex), Describe(ex)).ConfigureAwait(false);
+                await session.ReplyErrorAsync(inbound.RequestId, code, Describe(ex)).ConfigureAwait(false);
         }
     }
 }

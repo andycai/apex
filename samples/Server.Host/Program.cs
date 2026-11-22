@@ -229,6 +229,10 @@ internal static partial class Program
             }
 
             Console.WriteLine("== serve 模式：等待联调，Ctrl-C 结束 ==");
+            // 运维面：只读探针 + 每 10 秒一行统计。
+            // 探针起不来（端口被占）只打一行日志——卫生检查坏了不该让游戏服起不来。
+            using var health = HealthProbe.Start(server, boundPort, Console.WriteLine);
+            using var stats = StatsReporter.Start(server, Console.WriteLine);
             try
             {
                 await Task.Delay(Timeout.Infinite, stop.Token).ConfigureAwait(false);
@@ -878,6 +882,7 @@ internal static partial class Program
 
         await RpcIsolationAsync();
         await FrameSizeLimitAsync();
+        await MetricsSnapshotAsync();
         await RpcNestedCallAsync();
         await RpcResponseBoundariesAsync();
         await TicketSweepAsync();
