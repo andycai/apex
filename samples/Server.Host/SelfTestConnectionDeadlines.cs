@@ -56,6 +56,8 @@ internal static partial class Program
                 }
                 catch (IOException) { closedByServer = true; }
                 catch (SocketException) { closedByServer = true; }
+                // 4 秒还没被关：判据就是「没断」，不要让它以超时异常终止自测。
+                catch (TimeoutException) { }
                 Check("[42] 只连不发的连接被服务端断开", closedByServer, "(客户端仍可读 = 半开连接一直占着名额)");
                 // 没断开就没有「名额归还」可谈；再往下走只会撞连接上限并抛异常，判据已经给出了。
                 if (!closedByServer) return;
