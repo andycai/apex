@@ -65,13 +65,19 @@
   业务规则（按时间窗拒绝旧请求）才能上线：现在窗口外的重放会当成新操作执行。
   （替换掉原来的「上限 64 条、按条数淘汰」：那个版本在忙碌玩家身上几十秒就写满，
   重发窗口里最早的键被静默挤掉，同一操作重发就会重复生效。判据 [55]。）
-- 没有发布产物验证：只有 `dotnet run`，没有 `dotnet publish` + 目标运行时（Linux
-  x64/arm64、AOT 与 trimming）下的启动、自测与压测证据。`NexTs.SourceGenerator` 的
-  生成式注册（`RegisterGenerated`）在 AOT 下是必需的，但尚无 AOT 发布件跑通的记录。
-- 长稳与容量数字：有了单机回环的容量表（`scripts/capacity.sh` → README「容量基线」：
-  8/64/256 连接 × 60s，吞吐 5–6 万 msg/s、p99 21/124/461ms），但**不是**长稳：
-  没跑过 ≥1 小时的浸泡，也没有真网卡/跨机、没有在 Mongo 存储下的容量数字。
-  表里的绝对值有约一倍抖动（同一配置两次 60s 分别 6.1 万与 11.1 万 msg/s），只能看趋势。
+- 发布产物：**Native AOT 已跑通**（`scripts/aot.sh`：发布 + 用同一套断言跑发布件，336 条全绿，
+  单文件 25MB vs JIT 目录 209MB；8 连接浸泡 28 万 msg/s vs JIT 8.6 万）。AOT 下 JSON 必须走
+  source-gen 元数据（`samples/Server.Host/DemoJson.cs`），漏登记的表现是每次落库都抛
+  `Reflection-based serialization has been disabled` 然后 Actor 逐个停机——已记在
+  `docs/mozi/agent-notes/implemented/architecture/2026-11-22-aot-json-source-gen.md`。
+  仍未验：**MongoDB 存储在 AOT 下**（`MongoDB.Driver`/`MongoDB.Bson` 报 IL3053/IL2104，BSON 反射
+  序列化裁剪后是否可用没实测）、IL2CPP（Unity 侧）、Linux 交叉发布（本机只验了 osx-arm64）。
+- 长稳：单机回环 1 小时已跑过（AOT 发布件、8 连接、内存仓储，`/tmp/soak3600c.log` 形态的日志）：
+  5.26 亿帧、平均 146091 msg/s、p50 1.0ms / p99 9.0ms / max 450ms，托管堆 0.7MB → 2.7MB、
+  RSS 22.5MB → 25.4MB，收尾后 Session 绑定表与 Actor 容器都回落到 0，零服务端错误。
+  但这轮**中途机器被外部负载压到 load 61**（同机上 Unity 与其他代理），吞吐在 5 万–22 万之间
+  跟着外部负载走，所以那个平均数不是容量数字，只能当「长跑不劣化、不泄漏」的证据。
+  仍未验：≥100 连接的长跑、Mongo 存储下的长跑、真网卡/跨机。
 - 没有监控与告警出口：`NexTs.Core` 只暴露 `Notice`、`PersistError` 两个事件和
   `ConnectionCount`/`OrphanResponseCount` 之类的属性（`ServerHost`、`Session`、`NetSession`），
   没有指标快照结构、没有 /healthz、没有告警规则。经济提交失败（`IActor.CommitError`）、
@@ -84,10 +90,12 @@
 1. Mongo 故障注入矩阵：副本集切主、写关注不足、网络分区各一次，每次给出
    「提交失败的请求收到 500 而不是成功」+「重启后余额与账本自洽」两条实测结论。
 2. 幂等键的时间窗规则落地并有测试：超出保留窗口的键必须被拒绝（而不是重放执行）。
-3. `dotnet publish -c Release -r linux-x64`（以及一个 AOT 目标）跑通默认自测
-   （不带 `--serve` 时 `samples/Server.Host` 就是自测），记录耗时与产物大小。
-4. 长稳压测基线：≥1 小时、≥100 连接、Mongo 存储，输出 msg/s、P50/P99 延迟、RSS 斜率、
-   0 未处理异常；与 README「容量基线」那张 60s 表对照，给出「长时间下是否劣化」的结论。
+3. ~~`dotnet publish -c Release -r linux-x64`（以及一个 AOT 目标）跑通默认自测~~ —— AOT 在本机
+   osx-arm64 上已过（`scripts/aot.sh`）。**剩余**：Linux x64 交叉发布跑通自测，以及 AOT 下用
+   `--mongo` 跑 `--mongo-probe`。
+4. 长稳压测基线：≥1 小时已过（8 连接、内存仓储，见上）；**剩余**：≥100 连接、Mongo 存储、
+   以及一台没有别的任务抢核的机器（上一轮外部 load 到 61，吞吐不可引用）。输出还要包含
+   RSS 斜率与「与 README 那张 60s 表对照是否劣化」。
 5. 指标快照 + /healthz：`ServerHost` 暴露一个只读快照（连接数、入站溢出次数按原因分、
    RPC 错误按 code 分、Actor 提交失败数、在途请求数），并有一条自测断言「溢出一次，
    快照里对应计数 +1」。
