@@ -54,6 +54,16 @@ public sealed class KcpServerTransport : ITransport
     private ITransportSink? _sink;
     private CancellationTokenSource? _stopCts;
 
+    /// <summary>
+    /// 同时在线的 KCP 连接上限。<see cref="int.MaxValue"/> = 不限（旧行为）。
+    ///
+    /// TCP 那条路有 ServerHost.MaxConnections 兜着，KCP 没有：UDP 没有握手，
+    /// 任何源地址发来一个合法包头就会在 kcp2k 里建出连接，而这些连接在
+    /// 上层「认证」之前就已经进了 <c>_connections</c>，并被 <see cref="PumpLoop"/>
+    /// 每 2ms 遍历一次。上限必须在建表这一步就拦，不能等 ServerHost 事后关。
+    /// </summary>
+    public int MaxConnections { get; init; } = 1024;
+
     public KcpServerTransport(IPAddress address, int port, KcpConfig? config = null)
     {
         _endPoint = new IPEndPoint(address, port);
@@ -185,6 +195,15 @@ public sealed class KcpServerTransport : ITransport
 
         // 连接 id 由 kcp2k 按对端端点哈希分配，会复用；框架侧另发一个单调递增的 id，
         // 这样「旧连接的迟到回调」永远不会打在新连接上。
+        // 建表之前判上限：进了 _connections 就已经开始吃每 2ms 一次的遍历，
+        // 「先收下再让上层关」等于让对端决定我们扫多少条。
+        if (_connections.Count >= MaxConnections)
+        {
+            server.Disconnect(connectionId);
+            TransportError?.Invoke(new InvalidOperationException(
+                $"KCP 连接数已达上限 {MaxConnections}，拒绝连接 {connectionId}"));
+            return;
+        }
         var connection = new KcpConnection(Interlocked.Increment(ref _nextId), connectionId, server.connections[connectionId].reliableMax, this, sink);
         _connections[connectionId] = connection;
         sink.OnConnected(connection);
