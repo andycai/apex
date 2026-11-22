@@ -95,7 +95,7 @@ internal static partial class Program
             capped.RejectedOverflow >= 1 && capped.Connections == 1, $"({capped})");
 
         // /healthz 的响应体必须带同一份数字（探针只是读，不是另一个计数器）
-        string json = HealthProbe.Json(capped, 1234);
+        string json = HealthProbe.Json(capped, 1234, draining: mServer.IsDraining);
         Check("[57] /healthz 的 JSON 与快照一致",
             json.Contains($"\"connections\":{capped.Connections}", StringComparison.Ordinal)
             && json.Contains($"\"rejectedOverflow\":{capped.RejectedOverflow}", StringComparison.Ordinal)

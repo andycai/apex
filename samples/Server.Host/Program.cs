@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Net.Sockets;
@@ -224,8 +225,24 @@ internal static partial class Program
             // 票由进程内随机密钥签出，客户端造不出来 —— 只能由这里交出去，所以必须打印。
             // 端口用 0 让系统分配，联调装置从上面的 listening 行里解析。
             using var stop = new CancellationTokenSource();
-            Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => stop.Cancel();
+            // SIGTERM 必须自己接：走 ProcessExit 时运行时只给很短的窗口就终止进程，排空被拦腰截断，
+            // 而且退出码仍是 0——部署系统发的正是 SIGTERM，这正是「支持优雅停机」最容易假成的地方。
+            // SIGINT（Ctrl-C）留给 Console.CancelKeyPress：.NET 的 Console 自己装了 SIGINT 处理，
+            // 再注册一条 PosixSignal 会被它吞掉（实测：注册了也不再回调，进程停在那里不动）。
+            void BeginShutdown(string reason)
+            {
+                Console.WriteLine($"== 收到 {reason}，开始摘流 ==");
+                stop.Cancel();
+            }
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; BeginShutdown("SIGINT"); };
+            using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+            {
+                context.Cancel = true;
+                BeginShutdown("SIGTERM");
+            });
+            // 摘流窗口：给出时间让探针被轮询到、让负载均衡把本节点从池里去掉。
+            // 默认 0 = 不等待（本地调试/单机），生产上设 DRAIN_GRACE_MS=5000。
+            int graceMs = int.TryParse(Environment.GetEnvironmentVariable("DRAIN_GRACE_MS"), out int g) && g > 0 ? g : 0;
             foreach (var accountName in new[] { "interop" })
             {
                 Console.WriteLine(
@@ -236,6 +253,7 @@ internal static partial class Program
             // 单进程是硬前提，不是「暂时够用」：去重表、Players、ActorSystem 都在进程内，
             // 再起一个实例会静默地各跑一份。写在这里而不是只写进 README：运维看的是控制台。
             Console.WriteLine("单进程假设：去重表/Players/Actor 均在进程内，不要同机再起第二个实例（见 README 多实例部署）");
+            Console.WriteLine($"停机：SIGINT/SIGTERM → 摘流（/healthz 回 503）→ 等 {graceMs}ms → 停传输并排空在途");
             // 运维面：只读探针 + 每 10 秒一行统计。
             // 探针起不来（端口被占）只打一行日志——卫生检查坏了不该让游戏服起不来。
             using var health = HealthProbe.Start(server, boundPort, Console.WriteLine);
@@ -249,8 +267,22 @@ internal static partial class Program
                 // 收到信号，正常退出
             }
 
-            await server.StopAsync().ConfigureAwait(false);
-            return 0;
+            // 先摘流（探针立刻 503），再等负载均衡观察到，最后才停传输。
+            server.BeginDraining();
+            if (graceMs > 0) await Task.Delay(graceMs).ConfigureAwait(false);
+            try
+            {
+                await server.StopAsync().ConfigureAwait(false);
+                Console.WriteLine("== 排空完成 ==");
+                return 0;
+            }
+            catch (TimeoutException)
+            {
+                // 排空有界：超时不是「再等一会儿」，是有在途写入没落库。退出码必须让编排看得见，
+                // 否则滚动重启会在丢数据的同时报成功。
+                Console.WriteLine("== 排空超时：仍有在途写入未完成 ==");
+                return 2;
+            }
         }
 
         const string account = "tom";
@@ -893,6 +925,7 @@ internal static partial class Program
         await RpcNestedCallAsync();
         await RpcResponseBoundariesAsync();
         await TicketSweepAsync();
+        await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(_failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{_failures} 项 ==");

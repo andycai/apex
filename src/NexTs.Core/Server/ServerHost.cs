@@ -208,7 +208,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private readonly ServerMetrics _metrics = new();
     private readonly object _stopGate = new();
     private readonly HashSet<Task> _consumptions = new();
-    private bool _stopping;
+    private volatile bool _stopping;
     private bool _inputClosed;
     private Session[]? _stoppingSessions;
     private Task? _draining;
@@ -243,6 +243,22 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     /// 各计数各自读，所以不保证同一瞬间的原子快照，但每个数本身都是准的。
     /// </summary>
     public ServerCounters Snapshot() => _metrics.Snapshot();
+
+    /// <summary>
+    /// 是否已开始摘流。编排系统（/healthz、负载均衡）据此把本节点从池里摘掉，
+    /// 而不是等传输层真的关掉——这中间那几个 RTT 正是「新连接打到正在退出的进程上」的窗口。
+    /// </summary>
+    public bool IsDraining => _stopping;
+
+    /// <summary>
+    /// 摘流：只置标志，不停传输也不排空。给编排系统一个观察窗（先让探针回 503、让负载均衡
+    /// 把节点摘掉），随后再调 <see cref="StopAsync"/> 停传输并排空。重复调用无副作用。
+    /// 摘流期间已经连上的连接照常收发：砍掉它们等于把正在玩的人踢下线，那不是停机，是事故。
+    /// </summary>
+    public void BeginDraining()
+    {
+        lock (_stopGate) _stopping = true;
+    }
 
     public event Action<Exception>? Error;
 

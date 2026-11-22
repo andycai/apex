@@ -51,11 +51,14 @@ internal static class HealthProbe
                 }
 
                 bool found = ctx.Request.Url?.AbsolutePath == "/healthz";
-                var body = found ? Json(host.Snapshot(), gamePort) : "{\"error\":\"not found\"}";
+                // 摘流中必须在响应上看得见：负载均衡看的是状态码，人看的是 draining 字段。
+                // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
+                bool draining = host.IsDraining;
+                var body = found ? Json(host.Snapshot(), gamePort, draining) : "{\"error\":\"not found\"}";
                 var bytes = Encoding.UTF8.GetBytes(body);
                 try
                 {
-                    ctx.Response.StatusCode = found ? 200 : 404;
+                    ctx.Response.StatusCode = found ? StatusFor(draining) : 404;
                     ctx.Response.ContentType = "application/json";
                     ctx.Response.ContentLength64 = bytes.Length;
                     await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
@@ -74,8 +77,11 @@ internal static class HealthProbe
         return new Stopper(cts, listener, loop);
     }
 
-    internal static string Json(ServerCounters c, int gamePort) =>
-        $"{{\"ok\":true,\"gamePort\":{gamePort}," +
+    internal static int StatusFor(bool draining) => draining ? 503 : 200;
+
+    internal static string Json(ServerCounters c, int gamePort, bool draining) =>
+        $"{{\"ok\":{(draining ? "false" : "true")},\"draining\":{(draining ? "true" : "false")}," +
+        $"\"gamePort\":{gamePort}," +
         $"\"connections\":{c.Connections},\"accepted\":{c.Accepted}," +
         $"\"rejectedOverflow\":{c.RejectedOverflow},\"rejectedUnauthenticated\":{c.RejectedUnauthenticated}," +
         $"\"rateLimited\":{c.RateLimited},\"slowConsumerDropped\":{c.SlowConsumerDropped}}}";

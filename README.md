@@ -221,7 +221,8 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 - Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），并已在真库（MongoDB 7.0）上跑过
   `./scripts/verify_mongo.sh`：两条写入分支、20 并发只一个成功、死端口 1s 放弃；
   仍需补的是按 `ActorId.Kind` 分集合、写关注级别、索引与归档
-- Actor 迁移 / 跨服路由（当前单进程 ActorSystem）、停服灰度与状态回放
+- Actor 迁移 / 跨服路由（当前单进程 ActorSystem）、停服后的状态重建
+  （停机本身已做：见[停机（SIGTERM / Ctrl-C）](#停机sigterm--ctrl-c)）
 - 服务间内部 RPC 重试 / 熔断 / 超时分级；OpenTelemetry 打点
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
 - 去重是单进程内存表：多实例部署时，重发落到另一台机器仍会执行两次（详见[多实例部署（当前不支持）](#多实例部署当前不支持)）
@@ -258,7 +259,7 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 第 5 步需要一个真 mongod（`NEXTS_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
-已实测覆盖（`samples/Server.Host` 自测 [0]–[56]）：契约元数据与 proto 对齐、粘包/半包拆帧、
+已实测覆盖（`samples/Server.Host` 自测 [0]–[65]）：契约元数据与 proto 对齐、粘包/半包拆帧、
 推送、并发 Actor 串行、断线重连、空闲回收重建、热更、RPC 超时、仓储快照、
 激活失败不僵尸、RPC 响应对不上 MsgId 时拒绝、停服排空在途写入、
 邮箱/入站队列的有界与背压、连接数上限、内部错误不回灌、令牌身份、落库版本冲突、单连接限速、重发去重、
@@ -337,3 +338,32 @@ AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射�
 
 没覆盖：MongoDB 存储在 AOT 下未验（`MongoDB.Driver` / `MongoDB.Bson` 在裁剪后能否用 BSON 反射序列化
 没有实测，发布时会报 IL3053/IL2104）；IL2CPP（Unity 侧）产物未验。
+
+### 停机（SIGTERM / Ctrl-C）
+
+```bash
+DRAIN_GRACE_MS=5000 ./Server.Host --serve   # 生产：给负载均衡 5 秒把本节点摘掉
+./scripts/drain.sh                          # 端到端证据：真进程 + 真信号 + 真退出码
+```
+
+顺序是固定的三段，缺一段就会在滚动重启时丢数据或踢人：
+
+1. **摘流**：`server.BeginDraining()` 置标志。`/healthz` 当场回 **503**（body 里 `ok:false`、
+   `draining:true`），`OnConnected` 当场关掉新连接，**已连上的会话照常收发**——
+   摘流不是停机，砍连接等于把正在玩的人踢下线。
+2. **等观察窗**：`DRAIN_GRACE_MS`（默认 0，本地调试用；生产设 5000 左右）。
+   这段时间存在的唯一理由是负载均衡的探针轮询有间隔，不给自己留窗口等于摘流白做。
+3. **停传输并排空**：`server.StopAsync()` 停监听、`Complete()` 所有会话、
+   等消费链在 `ShutdownDrainTimeout`（默认 5s）内跑完，再关 Actor 容器。
+
+退出码：**0 = 排空完成**，**2 = 排空超时（仍有在途写入未落库）**。
+2 必须让编排看见，否则滚动重启会在丢数据的同时报成功。
+
+SIGTERM 是显式注册的（`PosixSignalRegistration`），不走 `ProcessExit`：后者只给运行时一个很短的窗口，
+排空会被拦腰截断，而退出码仍然是 0——这是「支持优雅停机」最容易假成的地方。SIGINT（Ctrl-C）仍走
+`Console.CancelKeyPress`，因为 .NET 的 Console 自己装了 SIGINT 处理，再注册一条 `PosixSignal` 会被它
+吞掉（实测：注册了也不再回调，进程停在那里不动）。
+
+未覆盖：排空超时（退出码 2）没有端到端证据——要造一个超过 5 秒的在途 handler，
+目前只有 `[RStop]` 证明超时确实抛 `TimeoutException`。SIGINT 在脚本里测不出来：
+非交互 shell 用 `&` 起的进程按 POSIX 继承 `SIGINT=SIG_IGN`。

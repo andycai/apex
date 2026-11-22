@@ -37,7 +37,7 @@ if ! "${BIN}" >"$out" 2>&1; then
     exit 1
 fi
 pass=$(grep -cE '^  PASS' "$out")
-echo "[aot] PASS ${pass}（JIT 的基线是 336；不等说明发布件少了什么）"
+echo "[aot] PASS ${pass}（应与 JIT 自测的条数一致；不等说明发布件少了什么）"
 rm -f "$out"
 if [ "$pass" -lt 300 ]; then
     echo "[aot] 断言条数 ${pass} 明显少于基线，拒绝当通过"
