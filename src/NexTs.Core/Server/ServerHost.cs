@@ -94,6 +94,27 @@ public sealed class ServerOptions
     /// </summary>
     public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// 顶号时先推给旧连接的那一帧（uid -> Frame）；返回 null 或留空 = 只断开、不推送。
+    /// <para>
+    /// core 不认识业务消息（<c>LoginPush</c> 属于契约层），所以这一帧由宿主提供。
+    /// 必须「先推再断」：直接关连接，客户端只会看到一次断线，把它当成网络抖动自动重连，
+    /// 于是两台设备来回互踢——而玩家看到的只是「一直在重连」。
+    /// </para>
+    /// </summary>
+    public Func<long, Frame>? DuplicateLoginNotice { get; init; }
+
+    /// <summary>
+    /// 同账号再次登录时把旧连接踢掉（顶号）。默认关：关着时同一账号允许多条连接共存
+    /// ——自测与内部工具靠它压同一个玩家的 actor，行为与改动前一致。
+    /// <para>
+    /// 线上应当打开：两条连接都「活着」时，旧连接仍带着 UserId、仍能通过鉴权，
+    /// 而 <c>Players</c> 指向新连接，两边各写一半状态。打开后与
+    /// <see cref="DuplicateLoginNotice"/> 配合：先推通知再断。
+    /// </para>
+    /// </summary>
+    public bool KickDuplicateLogins { get; init; }
+
     /// <summary>扫查上述截止时间的周期。与业务无关，只是「多久发现一次」。</summary>
     public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
 
@@ -435,7 +456,31 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     public void CompleteLogin(Session session, long uid)
     {
         session.MarkAuthenticated(uid);
+        // 顶号：同账号还有一条活着的连接时，它必须先收到顶号通知再被断开。
+        // 只覆盖绑定、不踢旧连接的话，两条连接都「活着」：旧连接仍带着 UserId、
+        // 仍能通过鉴权，而 Players 里指向新连接 —— 两边的 actor 状态与推送各走一半。
+        if (_options.KickDuplicateLogins
+            && Players.TryGet(uid, out var existing) && existing is not null && !ReferenceEquals(existing, session))
+            _ = KickDuplicateLoginAsync(existing, uid);
         Players.Bind(uid, session);
+    }
+
+    /// <summary>顶号的执行者：推送（可选）→ 摘出会话 → 关连接。推送失败不影响断开。</summary>
+    private async Task KickDuplicateLoginAsync(Session existing, long uid)
+    {
+        try
+        {
+            if (_options.DuplicateLoginNotice is { } notice)
+                await existing.SendFrameAsync(notice(uid)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // 推不出去也算踢掉：旧连接无论如何都要走，否则顶号就变成「两条都在」。
+            Error?.Invoke(ex);
+        }
+        Notice?.Invoke($"uid={uid} 在另一条连接上重新登录，旧连接 {existing.Id} 收到顶号通知后断开");
+        Detach(existing);
+        existing.Connection.Close();
     }
 
     /// <summary>

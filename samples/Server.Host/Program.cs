@@ -177,6 +177,11 @@ internal static partial class Program
             {
                 [MsgIds.BroadcastNotify] = AdminPermission,
             },
+            // 顶号只发给真在服务的那条：主自测里同一个账号会故意在多条连接上并发压同一个
+            // actor（[4] 那几条），打开会把它们互相踢掉，判据就变成在测错误的东西。
+            KickDuplicateLogins = serve,
+            DuplicateLoginNotice = _ => new Frame(FrameFlags.Notify, MsgIds.LoginPush, 0,
+                new LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         };
         var server = new ServerHost(transport, options);
         // 凭据校验器由宿主注入：handler 只认「令牌里的 uid」，不认客户端自报的账号
@@ -647,6 +652,8 @@ internal static partial class Program
         await IdleAndBudgetAsync().ConfigureAwait(false);
 
         await SendTimeoutAsync().ConfigureAwait(false);
+
+        await DuplicateLoginAsync().ConfigureAwait(false);
         await TokenRevocationAsync().ConfigureAwait(false);
         await TlsTransportAsync().ConfigureAwait(false);
         await PermissionBoundaryAsync().ConfigureAwait(false);
