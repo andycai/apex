@@ -174,6 +174,51 @@ internal static partial class Program
         Check("[31] 停机不会把不确定的内存状态写回库", !disposeThrew);
     }
 
+    /// <summary>
+    /// [41] 幂等键是客户端给的、要原样进文档当字段名的字符串，形状必须由服务端判。
+    /// 不判的话：`.` / `$` 进 BSON 是保留字节，几 KB 的键直接把状态文档撑大。
+    /// </summary>
+    private static async Task IdemKeyValidationAsync()
+    {
+        Check("[41] 正常键（UUID 形状）通过", PlayerActor.IsValidIdemKey("3f2a9c11-8b04-4a4e-9d1f-77aa00bb11cc"));
+        Check("[41] 下划线/冒号/点号仍然可用", PlayerActor.IsValidIdemKey("order:2026-11-22.01"));
+        Check("[41] 空键表示「不要幂等保护」", PlayerActor.IsValidIdemKey(string.Empty));
+        Check("[41] 超过 64 字节的键被拒", !PlayerActor.IsValidIdemKey(new string('a', 65)));
+        Check("[41] 含空格的键被拒", !PlayerActor.IsValidIdemKey("op 1"));
+        Check("[41] 含换行的键被拒", !PlayerActor.IsValidIdemKey("op\n1"));
+        Check("[41] 以 $ 开头的键被拒", !PlayerActor.IsValidIdemKey("$where"));
+
+        var repo = new ProbeRepository();
+        var (server, port) = await StartEconomyServerAsync(repo);
+        try
+        {
+            using var client = new FrameClient(port);
+            await LoginAsync(client, "idem-key-shape", 70).ConfigureAwait(false);
+
+            await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 71,
+                new AddCoinsReq { Delta = 5, IdemKey = "$where" })).ConfigureAwait(false);
+            var bad = await TryWaitForAsync(client, f => f.RequestId == 71).ConfigureAwait(false);
+            Check("[41] 非法幂等键回业务错误码 400",
+                bad is { IsError: false } &&
+                AddCoinsRes.Parser.ParseFrom(bad.Value.Payload.ToArray()).Code == 400,
+                $"(flags={(bad is null ? "无响应" : bad.Value.Flags.ToString())})");
+
+            await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 72,
+                new AddCoinsReq { Delta = 5, IdemKey = new string('a', 200) })).ConfigureAwait(false);
+            var tooLong = await TryWaitForAsync(client, f => f.RequestId == 72).ConfigureAwait(false);
+            Check("[41] 超长幂等键同样回 400",
+                tooLong is { IsError: false } &&
+                AddCoinsRes.Parser.ParseFrom(tooLong.Value.Payload.ToArray()).Code == 400);
+
+            // 被拒的请求一次都不该摸到状态：余额仍是 0，库里也没有文档
+            var inDb = await repo.CurrentAsync(ActorId.Player(DemoUids.Of("idem-key-shape")))
+                .ConfigureAwait(false);
+            Check("[41] 非法键没有改动任何状态", inDb is null || inDb.Value.State.Coins == 0,
+                $"(coins={inDb?.State.Coins.ToString() ?? "无文档"})");
+        }
+        finally { await server.DisposeAsync().ConfigureAwait(false); }
+    }
+
     /// <summary>[33] 幂等键跨连接：断线重连后重发同一笔操作，不能加两次。</summary>
     private static async Task IdempotencySurvivesReconnectAsync()
     {

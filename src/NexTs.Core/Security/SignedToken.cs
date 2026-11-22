@@ -134,7 +134,12 @@ public sealed class SignedToken
         if (!SignatureMatches(_key, payload, parts[3]) && !AnyRetiredKeyMatches(payload, parts[3]))
             return default;
 
-        if (DateTimeOffset.FromUnixTimeSeconds(expiresUnix) + _clockSkew < _clock.UtcNow)
+        var expiresAt = DateTimeOffset.FromUnixTimeSeconds(expiresUnix);
+        if (expiresAt + _clockSkew < _clock.UtcNow)
+            return default;
+        // 签发端的有效期上限，验签端必须独立再判一次：上限是「别签一张活过撤销机制的票」，
+        // 而轮换期间旧密钥仍在验签——只靠签发端守，等于把这条约束交给「签发代码没被改过」。
+        if (expiresAt - _clock.UtcNow > _maxLifetime + _clockSkew)
             return default;
 
         return new TokenClaims(uid, sessionId);

@@ -151,6 +151,11 @@ public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsRe
         long uid = ActorsOf.UidOf(session);
         if (uid == 0) return new AddCoinsRes { Code = 401 }; // 未登录
 
+        // 幂等键是客户端给的、要原样进文档当字段名的东西：形状不对就在这里拒掉，
+        // 而不是让它带着 `.` / `$` / 几 KB 的随机串走进存储层。
+        if (!PlayerActor.IsValidIdemKey(req.IdemKey))
+            return new AddCoinsRes { Code = 400 };           // 幂等键非法
+
         var result = await ActorsOf.Get(session)
             .AskAsync<CoinsDto>(ActorId.Player(uid), new AddCoins(req.Delta, req.IdemKey), ct: ct)
             .ConfigureAwait(false);

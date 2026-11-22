@@ -59,6 +59,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     // 与 _activationError 分开：激活失败是「没读到状态」，提交失败是「写没写进去不确定」。
     // 两者都必须封死实例，但只有后者禁止 StopAsync 再 flush 一次。
     private Exception? _commitError;
+    private StateConflictException? _flushConflict;
 
     public ActorId Id { get; }
     public DateTime LastActiveUtc { get; private set; }
@@ -180,7 +181,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 // （默认 persist 5s / idle 10min，回收 100% 不会触发）。soak 的 [29] 钉的就是这条。
                 if (item is FlushItem)
                 {
-                    await FlushAsync(ct).ConfigureAwait(false);
+                    // 版本冲突一旦出现就会永远撞同一堵墙：定时器每轮重试一次，日志每分钟
+                    // 刷十几次，而库里那份别人写的状态始终不会被推翻。停掉定时重试，
+                    // 把「最终落库失败」留给 StopAsync 去暴露（它仍会真的试一次并抛出）。
+                    if (_flushConflict is null) await FlushAsync(ct).ConfigureAwait(false);
                     continue;
                 }
                 LastActiveUtc = _clock.UtcNow.UtcDateTime;
@@ -252,6 +256,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         catch (StateConflictException ex)
         {
             _lastPersistError = ex;
+            _flushConflict = ex;
             PersistError?.Invoke(Id, ex);
         }
         catch (Exception ex)

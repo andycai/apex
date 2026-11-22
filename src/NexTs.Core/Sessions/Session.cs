@@ -163,20 +163,21 @@ public sealed class Session
                 Server.ProcessRpcResponse(this, inbound);
                 continue;
             }
+            // 字节闸在入队之前：先入队再判超限，那一帧已经躺在队列里，RunAsync 仍会把它
+            // 交给 handler——「断开」就变成了「断开但这次照样执行」。
+            if (Interlocked.Add(ref _queuedBytes, inbound.Payload.Length) > _maxInboundBytes)
+            {
+                Interlocked.Add(ref _queuedBytes, -inbound.Payload.Length);
+                Overflow?.Invoke(this, SessionOverflowReason.Bytes);
+                _connection.Close();
+                return;
+            }
             if (!_inbound.Writer.TryWrite(inbound))
             {
                 // 满了就是慢消费者：断链让它自己重连，而不是把内存交给对端控制。
                 // 注意不能改成丢包——丢一帧会让后续请求永远等不到响应。
+                Interlocked.Add(ref _queuedBytes, -inbound.Payload.Length);
                 Overflow?.Invoke(this, SessionOverflowReason.Frames);
-                _connection.Close();
-                return;
-            }
-            // 字节闸在 TryWrite 之后判定：先入队才能统计准，而超限时队列里已经多了一帧，
-            // 这一步既不影响结果（反正要断），也让「超出多少」可观测。
-            if (Interlocked.Add(ref _queuedBytes, inbound.Payload.Length) > _maxInboundBytes)
-            {
-                // 帧数没满、体积超了：同样不能丢包，只能断链。
-                Overflow?.Invoke(this, SessionOverflowReason.Bytes);
                 _connection.Close();
                 return;
             }
@@ -250,10 +251,11 @@ public sealed class Session
         LastActiveUtc = _clock.UtcNow.UtcDateTime;
     }
 
-    private readonly HashSet<string> _permissions = new HashSet<string>(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _permissions =
+        new(StringComparer.Ordinal);
 
     /// <summary>本连接已获得的权限。空集 = 只有「登录了」这一条事实，没有任何管理权。</summary>
-    public IReadOnlyCollection<string> Permissions => _permissions;
+    public IReadOnlyCollection<string> Permissions => _permissions.Keys.ToArray();
 
     /// <summary>
     /// 授予权限。只能由服务端可信逻辑调用（登录处理里根据令牌 uid 查出的角色），
@@ -264,18 +266,18 @@ public sealed class Session
     {
         if (string.IsNullOrWhiteSpace(permission))
             throw new ArgumentException("权限名不能为空", nameof(permission));
-        _permissions.Add(permission);
+        _permissions[permission] = 1;
     }
 
     /// <summary>
     /// 收回权限。运营后台撤销某个管理员之后必须能立刻生效——只靠「下次登录重新授一遍」
     /// 意味着一次撤权要等到对方重连才落地，而恶意或误操作的管理员不会主动重连。
     /// </summary>
-    public void RevokePermission(string permission) => _permissions.Remove(permission);
+    public void RevokePermission(string permission) => _permissions.TryRemove(permission, out _);
 
     /// <summary>是否拥有该权限。<c>MessagePermissions</c> 的守卫用它做判定。</summary>
     public bool HasPermission(string permission) =>
-        !string.IsNullOrEmpty(permission) && _permissions.Contains(permission);
+        !string.IsNullOrEmpty(permission) && _permissions.ContainsKey(permission);
 
     public async ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)
     {

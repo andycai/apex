@@ -91,9 +91,18 @@ public sealed class ActorSystem : IAsyncDisposable
                     if (actor.ActivationError is not null || actor.CommitError is not null)
                     {
                         // 清理和新准入共用锁；最后一次退出后，可能已有新调用占用同一槽位。
+                        var retired = false;
                         lock (_admission)
                             if (Volatile.Read(ref slot.Users) == 0)
-                                _actors.TryRemove(new KeyValuePair<ActorId, Slot>(id, slot));
+                                retired = _actors.TryRemove(new KeyValuePair<ActorId, Slot>(id, slot));
+                        // 掩出字典只是不再复用它，不等于它已经停下：它的主循环和 PeriodicTimer
+                        // 还在跑，会把那份「不确定」的内存状态在库恢复后写回去，而且是背着容器写的。
+                        // StopAsync 会 await 主循环，所以不能放在 _admission 里。
+                        if (retired)
+                        {
+                            try { await actor.StopAsync().ConfigureAwait(false); }
+                            catch (Exception ex) { ActorError?.Invoke(id, ex); }
+                        }
                     }
                 }
             }

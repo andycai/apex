@@ -4,6 +4,8 @@
 // 都能调管理侧接口（广播给所有在线玩家、发币、改配置），而这类越权既不报错也不报警。
 
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using NexTs.Demo.Generated;
 using NexTs.Demo.Proto;
 using NexTs.Persistence;
@@ -185,6 +187,15 @@ internal static partial class Program
         var tampered = tokenFromNewKey.Substring(0, tokenFromNewKey.Length - 2) + "AA";
         CheckEq("[39] 篡改签名在轮换窗口内同样被拒",
             duringRotation.VerifyClaims(tampered).Uid, 0L);
+
+        // 验签端必须独立再判一次有效期上限：只靠签端守，等于把「别签一张活过撤销机制的票」
+        // 交给「签发代码没被改过」。轮换窗口里旧密钥还在验签，一张 100 年的票能一直用下去。
+        var longPayload = $"7003.{DateTimeOffset.UtcNow.AddYears(100).ToUnixTimeSeconds()}.7";
+        var longMac = Convert.ToBase64String(
+                HMACSHA256.HashData(oldKey, Encoding.UTF8.GetBytes(longPayload)))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        CheckEq("[39] 有效期超过上限的票即使签名正确也被拒",
+            duringRotation.VerifyClaims(longPayload + "." + longMac).Uid, 0L);
 
         try
         {

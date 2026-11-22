@@ -145,6 +145,27 @@ internal static partial class Program
             CheckEq("[31] 失败实例未执行新业务且脏状态保存", restored?.State.Coins, 17L);
         }
 
+        // 提交失败 → 容器把实例换掉。换掉 ≠ 已经停下：那份「到底写没写进去」的内存状态
+        // 若还挂在定时器上，库一恢复它就会把不确定写成确定，而且是背着容器写的。
+        var zombieRepo = new ProbeRepository();
+        var zombieKey = ActorId.Player(7102);
+        await using (var zombies = new ActorSystem((key, c) => new PlayerActor(key, zombieRepo, c,
+            persistInterval: TimeSpan.FromMilliseconds(20))))
+        {
+            zombieRepo.FailSaves = true;
+            Exception? commitFailure = null;
+            try { await zombies.AskAsync<CoinsDto>(zombieKey, new AddCoins(5, "zombie-1")); }
+            catch (Exception ex) { commitFailure = ex; }
+            Check("[40] 提交失败穿到调用方", commitFailure is IOException);
+
+            var afterFailure = Volatile.Read(ref zombieRepo.Saves);
+            await Task.Delay(300);
+            CheckEq("[40] 被换掉的实例不再定时重试落库", Volatile.Read(ref zombieRepo.Saves), afterFailure);
+
+            zombieRepo.FailSaves = false;
+            var reloaded = await zombies.AskAsync<CoinsDto>(zombieKey, new AddCoins(0, string.Empty));
+            CheckEq("[40] 那次失败的加币没有落进库", reloaded.Coins, 0L);
+        }
     }
 
     private sealed class ActivationRemovalActor : IActor

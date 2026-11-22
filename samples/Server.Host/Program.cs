@@ -619,6 +619,7 @@ internal static partial class Program
         await IdempotencySurvivesReconnectAsync().ConfigureAwait(false);
         await IdempotencySurvivesRestartAsync().ConfigureAwait(false);
         await IdempotencyLedgerIsOptInAndBoundedAsync().ConfigureAwait(false);
+        await IdemKeyValidationAsync().ConfigureAwait(false);
 
         await StaleVersionCannotOverwriteAsync().ConfigureAwait(false);
 

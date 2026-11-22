@@ -66,7 +66,12 @@ internal static partial class Program
         server.Error += ex => { lock (notices) notices.Add("ERR:" + ex.GetType().Name + ":" + ex.Message); };
         server.Serializers.Register(bigMsgId, Encoding.UTF8.GetBytes, p => Encoding.UTF8.GetString(p.Span));
         server.Serializers.RegisterAll();
-        server.Router.Register(bigMsgId, new RpcProbeHandler((_, _) => ValueTask.FromResult<object?>(null)));
+        int executed = 0;
+        server.Router.Register(bigMsgId, new RpcProbeHandler((_, _) =>
+        {
+            Interlocked.Increment(ref executed);
+            return ValueTask.FromResult<object?>(null);
+        }));
         server.Router.RegisterGenerated();
         // 每个大帧都卡 300ms：积压是确定性的，不依赖线程调度谁先跑
         server.Middlewares.Add(new SlowMiddleware(bigMsgId, TimeSpan.FromMilliseconds(300)));
@@ -116,6 +121,20 @@ internal static partial class Program
                 catch (OperationCanceledException) { }
             }
             Check("[37] 字节超限后连接被服务端关闭", closedByServer, "(客户端仍可读 = 半死连接)");
+
+            // 超限那一帧不能先入队再断：入队了 RunAsync 照样会把它交给 handler，
+            // 「这条连接被断开」就变成「断开，但这一帧执行了」。预算 32KB / 每帧 10KB，
+            // 所以最多只有 3 帧能被执行。
+            var settle = DateTime.UtcNow.AddSeconds(5);
+            int lastSeen = -1;
+            while (DateTime.UtcNow < settle)
+            {
+                if (Volatile.Read(ref executed) == lastSeen) break;
+                lastSeen = Volatile.Read(ref executed);
+                await Task.Delay(300).ConfigureAwait(false);
+            }
+            Check("[37] 超限之后不再执行新帧", Volatile.Read(ref executed) <= 3,
+                $"(已执行 {Volatile.Read(ref executed)} 帧，字节预算只够 3 帧)");
 
             // 同一台服务器不能被一条超限连接拖垮：新连接照常登录并做业务
             using (var next = new FrameClient(transport.BoundPort))
