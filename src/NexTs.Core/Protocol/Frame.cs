@@ -148,7 +148,11 @@ public sealed class FrameAssembler
     private void EnsureSpace(int extra)
     {
         int used = _end - _start;
-        if (_start > 0 && used + extra > _buffer.Length)
+        // 判据必须看写入位置 _end，不是剩余量 used，否则会跳过压缩直接写越界：
+        // _start=10253、_end=16384、buffer=16384 时 used+extra 还装得下，
+        // 但写入点已经在末尾——那一笔 CopyTo 抛「Destination is too short」，
+        // 读循环把它当成非法帧，把一条好好的连接断掉。
+        if (_start > 0 && _end + extra > _buffer.Length)
         {
             Buffer.BlockCopy(_buffer, _start, _buffer, 0, used);
             _start = 0;

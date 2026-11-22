@@ -32,6 +32,13 @@ public sealed class ServerOptions
     /// <summary>每条连接的入站队列上限；写满说明对端发得比处理快，断链而不是无限缓冲。</summary>
     public int InboundQueueCapacity { get; init; } = 1024;
 
+    /// <summary>
+    /// 每条连接入站队列的字节上限（帧数之外的第二道闸）。
+    /// 只数帧数拦不住「1024 个满尺寸帧」：<see cref="MaxFrameSize"/> 放宽到 1MB 时，
+    /// 一条连接就能让服务端为它留 1GB。默认 8MB ≈ 正常客户端几十秒的积压量。
+    /// </summary>
+    public long InboundQueueBytes { get; init; } = 8L * 1024 * 1024;
+
     /// <summary>同时在线连接上限；超过直接拒连。</summary>
     public int MaxConnections { get; init; } = 1024;
 
@@ -219,13 +226,19 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             var session = new Session(
                 this, connection, Serializers, _options.Clock, ProcessAsync,
                 _options.MaxFrameSize, _options.RpcTimeout, _options.InboundQueueCapacity,
+                _options.InboundQueueBytes,
                 _options.MessagesPerSecondPerConnection, _options.MessageBurst);
             session.HandlerError += (_, ex) => Error?.Invoke(ex);
-            session.Overflow += s =>
+            session.Overflow += (s, reason) =>
             {
                 // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
                 Detach(s);
-                Notice?.Invoke($"连接 {s.Id} 入站队列已满（{s.InboundCapacity}），判定为慢消费者并断开");
+                Notice?.Invoke(reason switch
+                {
+                    SessionOverflowReason.Frames
+                        => $"连接 {s.Id} 入站队列已满（{s.InboundCapacity} 帧），判定为慢消费者并断开",
+                    _ => $"连接 {s.Id} 入站队列字节超限（{s.QueuedBytes}/{s.InboundByteLimit}），判定为慢消费者并断开",
+                });
             };
             _sessions[connection.Id] = session;
             _consumptions.Add(session.Consumption);

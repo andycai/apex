@@ -10,6 +10,15 @@ namespace NexTs.Sessions;
 
 public readonly record struct InboundFrame(FrameFlags Flags, int MsgId, int RequestId, byte[] Payload);
 
+/// <summary>入站队列溢出的原因。<see cref="Frames"/> = 处理得比收得慢，<see cref="Bytes"/> = 帧很大且积压很多。</summary>
+public enum SessionOverflowReason
+{
+    /// <summary>排队帧数达到 <c>InboundQueueCapacity</c>。</summary>
+    Frames,
+    /// <summary>排队字节数超过 <c>InboundQueueBytes</c>。</summary>
+    Bytes,
+}
+
 /// <summary>
 /// 一条连接的上下文。每个 Session 一条 Channel，单 reader 顺序消费：
 /// 连接之间并行，同一连接内消息严格有序（登录包一定先于业务包处理）。
@@ -24,6 +33,9 @@ public sealed class Session
     private readonly Func<Session, InboundFrame, ValueTask> _onFrame;
     private readonly Channel<InboundFrame> _inbound;
     private readonly int _inboundCapacity;
+    private readonly long _maxInboundBytes;
+    /// <summary>已排队但还没处理完的帧字节数；与 Channel 的计数分开维护，因为 Channel 只数条数。</summary>
+    private long _queuedBytes;
     private readonly FrameAssembler _assembler;
     private readonly SemaphoreSlim _sendGate = new(1, 1);
     private readonly ConcurrentDictionary<string, object> _state = new();
@@ -40,6 +52,12 @@ public sealed class Session
     public long Id => _connection.Id;
     /// <summary>入站队列容量，慢消费者报错时带上这个数。</summary>
     public int InboundCapacity => _inboundCapacity;
+
+    /// <summary>当前已排队待处理的字节数。</summary>
+    public long QueuedBytes => Interlocked.Read(ref _queuedBytes);
+
+    /// <summary>入站队列字节上限（含当前正在处理的那一帧）。</summary>
+    public long InboundByteLimit => _maxInboundBytes;
     public IConnection Connection => _connection;
     public ConcurrentDictionary<string, object> State => _state;
     public DateTime LastActiveUtc { get; private set; }
@@ -56,8 +74,8 @@ public sealed class Session
 
     public event Action<Session, Exception>? HandlerError;
 
-    /// <summary>入站队列写满：对端发得比处理快。宿主应该报错并断链，而不是让队列无限长。</summary>
-    public event Action<Session>? Overflow;
+    /// <summary>入站队列溢出：对端发得比处理快。宿主应该报错并断链，而不是让队列无限长。</summary>
+    public event Action<Session, SessionOverflowReason>? Overflow;
 
     internal Session(
         ServerHost server,
@@ -68,6 +86,7 @@ public sealed class Session
         int maxFrameSize,
         TimeSpan defaultRpcTimeout,
         int inboundCapacity,
+        long inboundQueueBytes = 8L * 1024 * 1024,
         double messagesPerSecond = 0,
         int messageBurst = 0)
     {
@@ -86,6 +105,9 @@ public sealed class Session
         if (inboundCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(inboundCapacity), "入站队列容量必须为正数");
         _inboundCapacity = inboundCapacity;
+        if (inboundQueueBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(inboundQueueBytes), "入站队列字节上限必须为正数");
+        _maxInboundBytes = inboundQueueBytes;
         // 有界：慢客户端刷包时丢的是它自己的连接（上层报错），不是整台服务器的内存。
         _inbound = Channel.CreateBounded<InboundFrame>(new BoundedChannelOptions(inboundCapacity)
         {
@@ -100,6 +122,9 @@ public sealed class Session
     {
         await foreach (var inbound in _inbound.Reader.ReadAllAsync().ConfigureAwait(false))
         {
+            // 先减字节再处理：一帧一旦离开队列就不再占额度，否则「一帧处理十分钟」的连接
+            // 会永久吃掉它那份预算。至多一帧在途，这个偏差可以接受。
+            Interlocked.Add(ref _queuedBytes, -inbound.Payload.Length);
             try { await _onFrame(this, inbound).ConfigureAwait(false); }
             catch (Exception ex) { HandlerError?.Invoke(this, ex); }
         }
@@ -126,7 +151,16 @@ public sealed class Session
             {
                 // 满了就是慢消费者：断链让它自己重连，而不是把内存交给对端控制。
                 // 注意不能改成丢包——丢一帧会让后续请求永远等不到响应。
-                Overflow?.Invoke(this);
+                Overflow?.Invoke(this, SessionOverflowReason.Frames);
+                _connection.Close();
+                return;
+            }
+            // 字节闸在 TryWrite 之后判定：先入队才能统计准，而超限时队列里已经多了一帧，
+            // 这一步既不影响结果（反正要断），也让「超出多少」可观测。
+            if (Interlocked.Add(ref _queuedBytes, inbound.Payload.Length) > _maxInboundBytes)
+            {
+                // 帧数没满、体积超了：同样不能丢包，只能断链。
+                Overflow?.Invoke(this, SessionOverflowReason.Bytes);
                 _connection.Close();
                 return;
             }
