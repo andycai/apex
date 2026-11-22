@@ -133,6 +133,31 @@ internal static class MongoProbe
         Program.Check("死端口读失败而不是挂住", deadError is not null);
         Program.Check($"死端口在 1s 超时附近放弃（实际 {sw.ElapsedMilliseconds}ms）", sw.ElapsedMilliseconds < 4000);
 
+        // ── 经济类操作在真库上的两条硬要求（提交先于回包、幂等跨重启）──
+        // 主自测用的是内存仓储，这里换成真 Mongo 再跑一遍：内存仓储不会把「已经回包但没落库」
+        // 暴露出来，真库会——崩溃时的窗口就是它。
+        var ecoId = ActorId.Player(9101);
+        var ecoKey = StateKey.Of(ecoId);
+        await repo.DeleteAsync(ecoKey, ct).ConfigureAwait(false);
+        await using (var firstRun = new ActorSystem((k, c) => new PlayerActor(k, repo, c, TimeSpan.FromMinutes(10))))
+        {
+            Program.CheckEq("真库首次加币",
+                (await firstRun.AskAsync<CoinsDto>(ecoId, new AddCoins(3, "mongo-op-1")).ConfigureAwait(false)).Coins, 3L);
+        }
+        var ecoSaved = await repo.LoadAsync(ecoKey, ct).ConfigureAwait(false);
+        Program.CheckEq("回包那一刻真库里已是新余额", ecoSaved?.State.Coins, 3L);
+        Program.Check("真库里记下了幂等账本",
+            ecoSaved?.State.AppliedOps?.ContainsKey("mongo-op-1") == true);
+
+        // 「进程重启」：新的 ActorSystem 从库里重新加载，账本随状态一起回来
+        await using (var restartRun = new ActorSystem((k, c) => new PlayerActor(k, repo, c, TimeSpan.FromMinutes(10))))
+        {
+            Program.CheckEq("重启后重放同一幂等键不再加币",
+                (await restartRun.AskAsync<CoinsDto>(ecoId, new AddCoins(3, "mongo-op-1")).ConfigureAwait(false)).Coins, 3L);
+        }
+        ecoSaved = await repo.LoadAsync(ecoKey, ct).ConfigureAwait(false);
+        Program.CheckEq("真库里最终只生效一次", ecoSaved?.State.Coins, 3L);
+
         // 探针自己的库保持干净，下一轮从零开始
         client.DropDatabase(db);
     }

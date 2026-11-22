@@ -22,6 +22,12 @@ public interface IActor
 
     /// <summary>激活失败的根因；非 null 说明这个实例已废，容器应该把它换掉而不是继续复用它。</summary>
     Exception? ActivationError { get; }
+
+    /// <summary>
+    /// 提交（同步落库）失败的根因；非 null 说明内存状态可能已经领先于库，
+    /// 继续用它服务等于拿一份来历不明的状态扣款。容器同样必须换掉实例。
+    /// </summary>
+    Exception? CommitError { get; }
 }
 
 /// <summary>
@@ -50,6 +56,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private Exception? _lastPersistError;
     private long _version;
     private Exception? _activationError;
+    // 与 _activationError 分开：激活失败是「没读到状态」，提交失败是「写没写进去不确定」。
+    // 两者都必须封死实例，但只有后者禁止 StopAsync 再 flush 一次。
+    private Exception? _commitError;
 
     public ActorId Id { get; }
     public DateTime LastActiveUtc { get; private set; }
@@ -108,6 +117,37 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     protected abstract ValueTask<object?> HandleAsync(object message, CancellationToken ct);
 
     protected void MarkDirty() => _dirty = true;
+
+    /// <summary>
+    /// 立刻落库，不等下一次定时 flush。**经济类操作必须在回包之前调用它。**
+    ///
+    /// 为什么不能只 MarkDirty：默认定时落库是 5 秒一轮，客户端收到成功响应时数据还在内存里。
+    /// 进程在这几秒内挂掉，这笔加币就静默丢了——客户端认为自己有钱，库里没有，
+    /// 而且没有任何一层能发现（响应已经发过了）。
+    ///
+    /// 只能在 <see cref="HandleAsync"/> 内调用：State 的写入只允许发生在邮箱单 reader 上。
+    ///
+    /// 失败即把实例标记为「状态不确定」并向上抛：不猜「到底写没写进去」。
+    /// 内存与库是否一致已经无从判断，所以之后的所有入口直接失败，
+    /// 由容器换掉实例、下次从库里重载，而不是继续用可能多扣了一次的余额服务。
+    /// </summary>
+    protected async ValueTask CommitAsync(CancellationToken ct)
+    {
+        if (!_dirty) return;
+        try
+        {
+            _version = await _repository.SaveAsync(StateKey.Of(Id), State, _version, ct).ConfigureAwait(false);
+            _dirty = false;
+            _lastPersistError = null;
+        }
+        catch (Exception ex)
+        {
+            _lastPersistError = ex;
+            _commitError = ex;
+            PersistError?.Invoke(Id, ex);
+            throw;
+        }
+    }
 
     protected virtual ValueTask OnDeactivateAsync(CancellationToken ct) => ValueTask.CompletedTask;
 
@@ -227,12 +267,18 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     {
         if (_activationError is not null)
             throw new InvalidOperationException($"Actor {Id} 激活失败，已停止", _activationError);
+        if (_commitError is not null)
+            throw new InvalidOperationException(
+                $"Actor {Id} 提交失败，内存与库可能已不一致，已停止服务（等待从库重载）", _commitError);
     }
 
     public Exception? LastPersistError => _lastPersistError;
 
     /// <summary>激活失败的根因；非 null 说明这个 Actor 已废，所有入口立刻失败而不是挂到超时。</summary>
     public Exception? ActivationError => _activationError;
+
+    /// <summary>提交失败的根因；非 null 说明内存状态不可信，禁止再 flush。</summary>
+    public Exception? CommitError => _commitError;
 
     public async ValueTask TellAsync(object message, CancellationToken ct)
     {
@@ -284,7 +330,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             EnsureStarted();
             _mailbox.Writer.TryComplete();
             await _runTask!.ConfigureAwait(false);
-            if (_activationError is null)
+            // 提交失败过的实例绝不能再 flush：内存里那份状态可能比库多走了一步，
+            // 停机时把它写回去，正好把「不确定」变成「确定写错了」。
+            if (_activationError is null && _commitError is null)
             {
                 await FlushAsync(CancellationToken.None).ConfigureAwait(false);
                 if (_dirty)

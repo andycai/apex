@@ -16,13 +16,13 @@ internal static partial class Program
     private static async Task StaleVersionCannotOverwriteAsync()
     {
         var conflictRepo = new ConflictRepository();
-        var conflictActor = new PlayerActor(ActorId.Player(7001), conflictRepo,
+        var conflictActor = new FlushProbeActor(ActorId.Player(7001), conflictRepo,
             SystemClock.Instance, persistInterval: TimeSpan.FromMilliseconds(80));
         var persistErrors = new List<Exception>();
         conflictActor.PersistError += (_, ex) => { lock (persistErrors) persistErrors.Add(ex); };
 
         var key = ActorId.Player(7001);
-        await conflictActor.TellAsync(new AddCoins(3), CancellationToken.None).ConfigureAwait(false);
+        await conflictActor.TellAsync(new Deposit(3), CancellationToken.None).ConfigureAwait(false);
 
         // 等第一次落库成功（版本 0 -> 1）
         var firstDeadline = DateTime.UtcNow.AddSeconds(5);
@@ -34,7 +34,7 @@ internal static partial class Program
         conflictRepo.InterfereWith(StateKey.Of(key), 1, new PlayerState { Uid = 7001, Coins = 999 });
 
         // 本 Actor 再改一次，下一次落库必须撞冲突而不是把 999 覆盖成 3
-        await conflictActor.TellAsync(new AddCoins(4), CancellationToken.None).ConfigureAwait(false);
+        await conflictActor.TellAsync(new Deposit(4), CancellationToken.None).ConfigureAwait(false);
         var conflictDeadline = DateTime.UtcNow.AddSeconds(5);
         while (DateTime.UtcNow < conflictDeadline)
         {

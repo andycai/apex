@@ -104,6 +104,10 @@ message GetProfileRes {
 // @kind rpc_req @resp AddCoinsRes @range Demo
 message AddCoinsReq {
   int64 delta = 1;
+  // 业务幂等键：客户端为「一次逻辑操作」生成一次（ULID/GUID），
+  // 重发、断线重连、进程重启都必须复用同一个值。空 = 不启用持久幂等，
+  // 只保留按连接的那层去重。
+  string idem_key = 2;
 }
 
 // @kind rpc_resp @range Demo

@@ -15,7 +15,7 @@ internal static partial class Program
         var transport = new HostStopTransport();
         var host = HostWithRepository(transport, repo);
         var id = ActorId.Player(9501);
-        await host.Actors!.AskAsync<CoinsDto>(id, new AddCoins(17));
+        await host.Actors!.AskAsync<CoinsDto>(id, new Deposit(17));
         repo.Fail = true;
         var firstError = await StopFailureAsync(host.StopAsync());
         var secondError = await StopFailureAsync(host.StopAsync());
@@ -35,7 +35,7 @@ internal static partial class Program
         repo = new HostStopRepository { Hold = true };
         transport = new HostStopTransport();
         host = HostWithRepository(transport, repo);
-        await host.Actors!.AskAsync<CoinsDto>(id, new AddCoins(19));
+        await host.Actors!.AskAsync<CoinsDto>(id, new Deposit(19));
         var stopping = host.StopAsync();
         await repo.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
         var concurrent = host.StopAsync();
@@ -51,7 +51,7 @@ internal static partial class Program
         repo = new HostStopRepository();
         transport = new HostStopTransport { FailStop = true };
         host = HostWithRepository(transport, repo);
-        await host.Actors!.AskAsync<CoinsDto>(id, new AddCoins(29));
+        await host.Actors!.AskAsync<CoinsDto>(id, new Deposit(29));
         var inputError = await StopFailureAsync(host.StopAsync());
         Check("[RStop] 输入关闭失败向调用方传播并保留 Actor", inputError is IOException && host.Actors.Count == 1);
         transport.FailStop = false;
@@ -71,7 +71,7 @@ internal static partial class Program
         repo = new HostStopRepository();
         transport = new HostStopTransport();
         host = HostWithRepository(transport, repo);
-        await host.Actors!.AskAsync<CoinsDto>(id, new AddCoins(31));
+        await host.Actors!.AskAsync<CoinsDto>(id, new Deposit(31));
         var consumerFailed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.Error += _ =>
         {
@@ -97,7 +97,7 @@ internal static partial class Program
         {
             RequireAuthentication = false,
             ShutdownDrainTimeout = drainTimeout ?? TimeSpan.FromSeconds(2),
-            ActorFactory = (key, clock) => new PlayerActor(key, repo, clock, TimeSpan.FromHours(1)),
+            ActorFactory = (key, clock) => new FlushProbeActor(key, repo, clock, TimeSpan.FromHours(1)),
         });
 
     private static async Task HostDrainRetryAsync(bool disconnectFirst)
@@ -106,7 +106,7 @@ internal static partial class Program
         var transport = new HostStopTransport();
         var host = HostWithRepository(transport, repo, TimeSpan.FromMilliseconds(120));
         var id = ActorId.Player(disconnectFirst ? 9503 : 9502);
-        await host.Actors!.AskAsync<CoinsDto>(id, new AddCoins(1));
+        await host.Actors!.AskAsync<CoinsDto>(id, new Deposit(1));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -116,7 +116,7 @@ internal static partial class Program
         {
             entered.TrySetResult();
             await release.Task;
-            try { await host.Actors.AskAsync<CoinsDto>(id, new AddCoins(23)); }
+            try { await host.Actors.AskAsync<CoinsDto>(id, new Deposit(23)); }
             finally { finished.TrySetResult(); }
             return null;
         }));

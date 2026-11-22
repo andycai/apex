@@ -123,7 +123,7 @@ public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsRe
         if (uid == 0) return new AddCoinsRes { Code = 401 }; // 未登录
 
         var result = await ActorsOf.Get(session)
-            .AskAsync<CoinsDto>(ActorId.Player(uid), new AddCoins(req.Delta), ct: ct)
+            .AskAsync<CoinsDto>(ActorId.Player(uid), new AddCoins(req.Delta, req.IdemKey), ct: ct)
             .ConfigureAwait(false);
         return new AddCoinsRes { Code = 0, Coins = result.Coins };
     }

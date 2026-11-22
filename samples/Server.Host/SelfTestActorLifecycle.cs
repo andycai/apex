@@ -9,11 +9,11 @@ internal static partial class Program
     private static async Task ActorLifecycleAsync()
     {
         var repo = new LifecycleRepository();
-        var actor = new PlayerActor(ActorId.Player(12345), repo, SystemClock.Instance,
+        var actor = new FlushProbeActor(ActorId.Player(12345), repo, SystemClock.Instance,
             persistInterval: TimeSpan.FromHours(1));
         var profile = await actor.AskAsync<ProfileDto>(new GetProfile());
         CheckEq("[31] 派生构造完成后才激活", profile.Uid, 12345L);
-        await actor.AskAsync<CoinsDto>(new AddCoins(7));
+        await actor.AskAsync<CoinsDto>(new Deposit(7));
         repo.Fail = true;
         Exception? failure = null;
         try { await actor.StopAsync(); } catch (Exception ex) { failure = ex; }
@@ -40,9 +40,9 @@ internal static partial class Program
         CheckEq("[31] 回收完成后才能建立新实例", await next.WaitAsync(TimeSpan.FromSeconds(2)), 2);
 
         var recoverRepo = new LifecycleRepository();
-        await using var recovering = new ActorSystem((key, c) => new PlayerActor(key, recoverRepo, c,
+        await using var recovering = new ActorSystem((key, c) => new FlushProbeActor(key, recoverRepo, c,
             persistInterval: TimeSpan.FromHours(1)));
-        await recovering.AskAsync<CoinsDto>(id, new AddCoins(11));
+        await recovering.AskAsync<CoinsDto>(id, new Deposit(11));
         recoverRepo.Fail = true;
         Exception? stopFailure = null;
         try { await recovering.StopAllAsync(); } catch (Exception ex) { stopFailure = ex; }
@@ -63,11 +63,11 @@ internal static partial class Program
         await using (var idleSystem = new ActorSystem((key, c) =>
         {
             Interlocked.Increment(ref idleCreations);
-            return new PlayerActor(key, idleRepo, c, persistInterval: TimeSpan.FromHours(1));
+            return new FlushProbeActor(key, idleRepo, c, persistInterval: TimeSpan.FromHours(1));
         }, TimeSpan.FromSeconds(1), idleClock))
         {
             idleSystem.ActorError += (_, _) => idleError.TrySetResult();
-            await idleSystem.AskAsync<CoinsDto>(id, new AddCoins(13));
+            await idleSystem.AskAsync<CoinsDto>(id, new Deposit(13));
             idleRepo.Fail = true;
             idleClock.Advance(TimeSpan.FromSeconds(10));
             await idleError.Task.WaitAsync(TimeSpan.FromSeconds(7));
@@ -125,14 +125,14 @@ internal static partial class Program
 
         var failedRepo = new LifecycleRepository();
         var failedClock = new ManualClock();
-        await using (var failedReuse = new ActorSystem((key, c) => new PlayerActor(key,
+        await using (var failedReuse = new ActorSystem((key, c) => new FlushProbeActor(key,
             failedRepo, c, persistInterval: TimeSpan.FromHours(1)), TimeSpan.FromSeconds(1), failedClock))
         {
-            await failedReuse.AskAsync<CoinsDto>(id, new AddCoins(17));
+            await failedReuse.AskAsync<CoinsDto>(id, new Deposit(17));
             failedRepo.Fail = true;
             try { await failedReuse.StopAllAsync(); } catch (AggregateException) { }
             Exception? rejected = null;
-            try { await failedReuse.AskAsync<CoinsDto>(id, new AddCoins(1)); }
+            try { await failedReuse.AskAsync<CoinsDto>(id, new Deposit(1)); }
             catch (Exception ex) { rejected = ex; }
             Check("[31] StopAll 失败保留的实例拒绝新业务", rejected is ObjectDisposedException);
             failedRepo.Fail = false;
@@ -169,6 +169,7 @@ internal static partial class Program
                 return new IOException("injected activation failure");
             }
         }
+        public Exception? CommitError => null;
         public ValueTask TellAsync(object message, CancellationToken ct) => ValueTask.CompletedTask;
         public async ValueTask<T> AskAsync<T>(object message, TimeSpan? timeout = null, CancellationToken ct = default)
         {
@@ -187,6 +188,7 @@ internal static partial class Program
         public ActorId Id { get; }
         public DateTime LastActiveUtc => DateTime.MaxValue;
         public Exception? ActivationError => null;
+        public Exception? CommitError => null;
         public ValueTask TellAsync(object message, CancellationToken ct) => ValueTask.CompletedTask;
         public async ValueTask<T> AskAsync<T>(object message, TimeSpan? timeout = null, CancellationToken ct = default)
         {
@@ -196,6 +198,38 @@ internal static partial class Program
         }
         public Task StopAsync() => Task.CompletedTask;
     }
+
+    /// <summary>
+    /// 只改内存 + 置脏，不提交。
+    /// 这些用例考的是 <see cref="ActorBase{TState}"/> 的定时/停机 flush 这条老路径，
+    /// 与经济类操作的「回包前必须落库」是两个不同契约；用 AddCoins 会把两者搅在一起，
+    /// 于是落库一失败就变成「提交失败」而不是「flush 失败」，断言测的就不是它想测的东西了。
+    /// </summary>
+    private sealed class FlushProbeActor : ActorBase<PlayerState>
+    {
+        public FlushProbeActor(ActorId id, IStateRepository<PlayerState> repository, IClock clock,
+            TimeSpan? persistInterval = null)
+            : base(id, repository, clock, persistInterval) { }
+
+        protected override ValueTask<object?> HandleAsync(object message, CancellationToken ct) => message switch
+        {
+            Deposit deposit => DepositNow(deposit),
+            GetProfile => new ValueTask<object?>(Profile()),
+            _ => throw new InvalidOperationException($"未知探针消息: {message.GetType().Name}"),
+        };
+
+        private ValueTask<object?> DepositNow(Deposit deposit)
+        {
+            State.Coins += deposit.Amount;
+            MarkDirty();
+            return new ValueTask<object?>(new CoinsDto(State.Coins));
+        }
+
+        private ProfileDto Profile()
+            => new(long.Parse(Id.Key), State.Nickname, State.Level, State.Coins, State.LoginCount);
+    }
+
+    private sealed record Deposit(long Amount);
 
     private sealed class LifecycleRepository : IStateRepository<PlayerState>
     {
@@ -219,6 +253,7 @@ internal static partial class Program
         public ActorId Id { get; }
         public DateTime LastActiveUtc { get; }
         public Exception? ActivationError => null;
+        public Exception? CommitError => null;
         public ValueTask TellAsync(object message, CancellationToken ct) => ValueTask.CompletedTask;
         public ValueTask<T> AskAsync<T>(object message, TimeSpan? timeout = null, CancellationToken ct = default)
             => ValueTask.FromResult((T)(object)_number);

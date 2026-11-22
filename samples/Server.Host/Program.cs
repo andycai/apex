@@ -598,6 +598,12 @@ internal static partial class Program
 
         await ReconnectResetsRequestIdsAsync().ConfigureAwait(false);
 
+        await DurableCommitBeforeReplyAsync().ConfigureAwait(false);
+        await CommitFailureIsNotSuccessAsync().ConfigureAwait(false);
+        await IdempotencySurvivesReconnectAsync().ConfigureAwait(false);
+        await IdempotencySurvivesRestartAsync().ConfigureAwait(false);
+        await IdempotencyLedgerIsOptInAndBoundedAsync().ConfigureAwait(false);
+
         await StaleVersionCannotOverwriteAsync().ConfigureAwait(false);
 
         await SessionTicketIsBoundToSessionAsync().ConfigureAwait(false);

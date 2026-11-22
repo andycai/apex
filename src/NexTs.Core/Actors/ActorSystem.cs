@@ -86,7 +86,9 @@ public sealed class ActorSystem : IAsyncDisposable
                 if (Interlocked.Decrement(ref slot.Users) == 0)
                 {
                     idle.TrySetResult();
-                    if (actor.ActivationError is not null)
+                    // 提交失败的实例同样必须换掉：它的内存状态可能落后于库，
+                    // 留着复用就是让下一笔扣款建在错的那份余额上。
+                    if (actor.ActivationError is not null || actor.CommitError is not null)
                     {
                         // 清理和新准入共用锁；最后一次退出后，可能已有新调用占用同一槽位。
                         lock (_admission)
