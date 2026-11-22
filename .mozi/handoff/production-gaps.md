@@ -146,3 +146,26 @@
 在有 (e)(f)(g) 证据之前，本项目适合：**内部联调、单机小规模、非经济敏感玩法**。
 不适合：**公开网络上的大型游戏生产业务**——理由不是功能缺失，而是「未认证资源」与
 「故障下的经济一致性」这两处仍然只有推理，没有实测。
+
+## (g) 停机与灰度
+
+已取证（2026-11-22）：
+
+- 信号：SIGTERM 显式注册（`PosixSignalRegistration`），不再靠 `ProcessExit`；SIGINT 走
+  `Console.CancelKeyPress`。`scripts/drain.sh` 用真进程 + 真 SIGTERM 验到三件事：
+  `/healthz` 运行时 200、摘流窗口内 503、退出码 0 而不是被信号打断的 143。
+- 顺序：`BeginDraining()`（探针 503 + `OnConnected` 关新连接 + 已有会话照常收发）→
+  `DRAIN_GRACE_MS` 观察窗 → `StopAsync()`（停传输、Complete 会话、等在途消费链）→ 关 Actor。
+  自测 `[65]` 八条，含「摘流期间已连上的会话照常收发」与「先摘流再停服，在途写入仍然落库」。
+- 退出码：0 = 排空完成，2 = 排空超时。2 的判定来自 `StopAsync` 抛出的 `TimeoutException`
+  （`[RStop]` 已证明超时确实抛）。
+
+仍未取证：
+
+1. 退出码 2 的端到端证据：需要一个超过 `ShutdownDrainTimeout`（5s）的在途 handler，
+   `--serve` 里没有这种操作。完成条件：`scripts/drain.sh` 增加一条 case，模拟慢 handler
+   使排空超时，断言退出码 2 且日志出现「排空超时」。
+2. 灰度语义本身：摘流窗口假设「负载均衡会在这段时间里把节点摘掉」，本轮没有 LB 参与，
+   也没有「两个实例交替重启、玩家不掉线」的证据。完成条件：两个实例 + 一轮滚动重启，
+   期间客户端持续收发包，断言零失败、零重连。
+3. SIGINT（Ctrl-C）在脚本里测不出来：非交互 shell 用 `&` 起的进程按 POSIX 继承 `SIGINT=SIG_IGN`。
