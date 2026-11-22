@@ -611,6 +611,7 @@ internal static partial class Program
         await ReconnectResetsRequestIdsAsync().ConfigureAwait(false);
 
         await InboundByteBudgetAsync().ConfigureAwait(false);
+        await ConnectionDeadlinesAsync().ConfigureAwait(false);
         await PermissionBoundaryAsync().ConfigureAwait(false);
         await KeyRotationAsync().ConfigureAwait(false);
 

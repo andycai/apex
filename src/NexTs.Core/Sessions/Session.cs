@@ -45,6 +45,10 @@ public sealed class Session
     private double _tokens;
     private long _lastRefillTicks;
     private long _throttledCount;
+    /// <summary>连接建立时刻；未认证截止时间从这里算起。</summary>
+    private readonly DateTime _createdUtc;
+    /// <summary>半包停留起点：拆包器里还有残渣时，最近一次收到字节的时刻。</summary>
+    private DateTime? _stalledSinceUtc;
 
     /// <summary>handler 通过它拿 ActorSystem / PlayerSessionRegistry，不引入 DI 容器。</summary>
     public ServerHost Server { get; }
@@ -61,6 +65,15 @@ public sealed class Session
     public IConnection Connection => _connection;
     public ConcurrentDictionary<string, object> State => _state;
     public DateTime LastActiveUtc { get; private set; }
+
+    /// <summary>连接建立时刻（来自 <see cref="IClock"/>，可被手动推进）。</summary>
+    public DateTime CreatedUtc => _createdUtc;
+
+    /// <summary>
+    /// 半包停留起点：缓冲区里留着一帧的残渣、且最近一次收到字节就在那时。
+    /// null = 现在没有半包悬着。已认证不改变它 —— 半包与身份无关。
+    /// </summary>
+    public DateTime? StalledSinceUtc => _stalledSinceUtc;
 
     /// <summary>认证后的玩家 uid；0 = 未认证。由框架持有，handler 只读。</summary>
     private long _userId;
@@ -111,6 +124,7 @@ public sealed class Session
         _serializer = serializer;
         _clock = clock;
         LastActiveUtc = clock.UtcNow.UtcDateTime;
+        _createdUtc = LastActiveUtc;
         _onFrame = onFrame;
         _defaultRpcTimeout = defaultRpcTimeout;
         _assembler = new FrameAssembler(maxFrameSize);
@@ -182,6 +196,9 @@ public sealed class Session
                 return;
             }
         }
+        // 半包停留计时从「最近一次收到字节」算起：每次进来都重置，凑满一帧就清空。
+        // 不重置的话，一个故意每 10ms 挤一个字节的连接永远不会被判超时。
+        _stalledSinceUtc = _assembler.Buffered > 0 ? _clock.UtcNow.UtcDateTime : null;
     }
 
     internal void Complete()

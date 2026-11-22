@@ -126,6 +126,9 @@ public sealed class FrameAssembler
         _buffer = new byte[Math.Max(initialCapacity, FrameCodec.HeaderSize)];
     }
 
+    /// <summary>缓冲区里还没有被拆成完整帧的字节数；&gt;0 表示正等着一帧的剩余部分（半包）。</summary>
+    public int Buffered => _end - _start;
+
     public void Append(ReadOnlySpan<byte> data)
     {
         if (data.IsEmpty) return;

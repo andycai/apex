@@ -43,6 +43,24 @@ public sealed class ServerOptions
     public int MaxConnections { get; init; } = 1024;
 
     /// <summary>
+    /// 连接必须在这么久之内完成认证，否则断开并归还名额。<see cref="TimeSpan.Zero"/> = 关闭。
+    ///
+    /// 存在的理由：名额是连接建立时就占的，认证发生在之后。没有这个截止时间，
+    /// 一批「连上就不说话」的半开连接就能把 MaxConnections 吃满，把真玩家挡在门外，
+    /// 而唯一信号是一条 Notice 文本。
+    /// </summary>
+    public TimeSpan UnauthenticatedTimeout { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// 一帧只收到一部分、且之后再也没有新字节，最多让它停这么久。<see cref="TimeSpan.Zero"/> = 关闭。
+    /// 字节上限拦的是「半包很大」，拦不住「半包很小但永远不补齐」——那是最便宜的资源占用方式。
+    /// </summary>
+    public TimeSpan PartialFrameTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>扫查上述截止时间的周期。与业务无关，只是「多久发现一次」。</summary>
+    public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
     /// 未认证连接只允许发这些消息（通常只有登录）。
     /// 默认开启：没有它，任何连上来的客户端都能直接发业务消息，
     /// 身份只能靠 handler 自觉检查——只要漏一处就是越权。
@@ -110,6 +128,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private Session[]? _stoppingSessions;
     private Task? _draining;
     private Task? _stopTask;
+    private CancellationTokenSource? _sweepCts;
+    private Task? _sweep;
     private Task? _disposeTask;
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
@@ -150,6 +170,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout 必须为正数");
         if (_options.SessionTicketLifetime <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "SessionTicketLifetime 必须为正数");
+        if (_options.UnauthenticatedTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "UnauthenticatedTimeout 不能为负");
+        if (_options.PartialFrameTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "PartialFrameTimeout 不能为负");
+        if (_options.ConnectionSweepInterval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "ConnectionSweepInterval 必须为正数");
         _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
         _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
             ? new RequestDeduplicator(
@@ -170,7 +196,52 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     public Task StartAsync(CancellationToken ct = default)
     {
         RebuildPipeline();
+        _sweepCts = new CancellationTokenSource();
+        _sweep = SweepLoopAsync(_sweepCts.Token);
         return _transport.StartAsync(ct);
+    }
+
+    private async Task SweepLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(_options.ConnectionSweepInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+                SweepDeadlines();
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
+    /// 断开超过截止时间的连接。判据只看 Session 自己的时间戳与 <see cref="ServerOptions.Clock"/>，
+    /// 所以手动推进时钟就能整段复验，不需要等真实时间。
+    /// </summary>
+    public void SweepDeadlines() => SweepDeadlines(_options.Clock.UtcNow);
+
+    internal void SweepDeadlines(DateTimeOffset now)
+    {
+        if (_options.UnauthenticatedTimeout <= TimeSpan.Zero && _options.PartialFrameTimeout <= TimeSpan.Zero)
+            return;
+        foreach (var session in _sessions.Values)
+        {
+            string? reason = null;
+            if (_options.UnauthenticatedTimeout > TimeSpan.Zero && !session.IsAuthenticated
+                && now.UtcDateTime - session.CreatedUtc >= _options.UnauthenticatedTimeout)
+            {
+                reason = $"连接 {session.Id} 在 {_options.UnauthenticatedTimeout.TotalSeconds:0.#}s 内没有完成认证，断开并归还名额";
+            }
+            else if (_options.PartialFrameTimeout > TimeSpan.Zero && session.StalledSinceUtc is { } stalled
+                && now.UtcDateTime - stalled >= _options.PartialFrameTimeout)
+            {
+                reason = $"连接 {session.Id} 的半包停留超过 {_options.PartialFrameTimeout.TotalSeconds:0.#}s（缓冲区 {session.QueuedBytes} 字节），断开";
+            }
+            if (reason is null) continue;
+            // 先发信号再关：否则观察者看到连接消失时还看不到原因（这是唯一可观测的出口）。
+            Notice?.Invoke(reason);
+            // 再 Detach 后关：Detach 幂等（TryRemove），传输层随后报的 OnDisconnected 不会二次扣名额。
+            Detach(session);
+            session.Connection.Close();
+        }
     }
 
     public Task StopAsync()
@@ -179,6 +250,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         {
             if (_stopTask is { IsCompleted: false } or { IsCompletedSuccessfully: true }) return _stopTask;
             _stopping = true;
+            _sweepCts?.Cancel();
             if (_draining is null)
             {
                 // 断链会从在线表摘除 Session，但它的消费链可能仍在写状态。
@@ -217,6 +289,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private async Task DisposeCoreAsync()
     {
         await StopAsync().ConfigureAwait(false);
+        if (_sweep is not null)
+        {
+            try { await _sweep.ConfigureAwait(false); } catch (Exception ex) { Error?.Invoke(ex); }
+        }
+        _sweepCts?.Dispose();
         await _transport.DisposeAsync().ConfigureAwait(false);
     }
 
