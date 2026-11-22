@@ -229,6 +229,9 @@ internal static partial class Program
             }
 
             Console.WriteLine("== serve 模式：等待联调，Ctrl-C 结束 ==");
+            // 单进程是硬前提，不是「暂时够用」：去重表、Players、ActorSystem 都在进程内，
+            // 再起一个实例会静默地各跑一份。写在这里而不是只写进 README：运维看的是控制台。
+            Console.WriteLine("单进程假设：去重表/Players/Actor 均在进程内，不要同机再起第二个实例（见 README 多实例部署）");
             // 运维面：只读探针 + 每 10 秒一行统计。
             // 探针起不来（端口被占）只打一行日志——卫生检查坏了不该让游戏服起不来。
             using var health = HealthProbe.Start(server, boundPort, Console.WriteLine);
