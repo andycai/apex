@@ -643,6 +643,8 @@ internal static partial class Program
 
         await InboundByteBudgetAsync().ConfigureAwait(false);
         await ConnectionDeadlinesAsync().ConfigureAwait(false);
+
+        await IdleAndBudgetAsync().ConfigureAwait(false);
         await TokenRevocationAsync().ConfigureAwait(false);
         await TlsTransportAsync().ConfigureAwait(false);
         await PermissionBoundaryAsync().ConfigureAwait(false);

@@ -64,8 +64,34 @@ public sealed class ServerOptions
     /// </summary>
     public TimeSpan PartialFrameTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// 已认证连接的空闲超时：这么久没收到任何字节就断开。<see cref="TimeSpan.Zero"/> = 关闭。
+    /// <para>
+    /// 只由「收到数据」刷新（<c>Session.LastActiveUtc</c>），代理层的 keepalive 不算——
+    /// 否则探活会把一条早已死掉的连接一直续命。客户端心跳间隔 5s，默认 60s 是 12 倍余量。
+    /// 拔网线、进程被杀这类断法不会发 FIN，只能靠这个数把名额与内存收回来。
+    /// </para>
+    /// </summary>
+    public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 未认证连接的独立名额上限；<c>0</c>（默认）= 自动取 <see cref="MaxConnections"/> 的 10%（至少 1）。
+    /// <para>
+    /// 独立名额的理由：只连不登录的连接（扫描器、半开 TCP）不该吃掉 MaxConnections 的全部名额，
+    /// 否则「不认证 15s 就断」只是把攻击窗口压到 15s——攻击者靠足够多的并发连接照样能把表占满，
+    /// 让真玩家登不进来。只读这些名额的连接在认证成功时立刻把它换回普通名额。
+    /// </para>
+    /// </summary>
+    public int MaxUnauthenticatedConnections { get; init; }
+
     /// <summary>扫查上述截止时间的周期。与业务无关，只是「多久发现一次」。</summary>
     public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>未认证名额的实际生效值：显式配了就用配置，没配按 MaxConnections 的 10% 算。</summary>
+    internal int EffectiveUnauthenticatedConnections =>
+        MaxUnauthenticatedConnections > 0
+            ? Math.Min(MaxUnauthenticatedConnections, MaxConnections)
+            : Math.Max(1, MaxConnections / 10);
 
     /// <summary>
     /// 未认证连接只允许发这些消息（通常只有登录）。
@@ -181,6 +207,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "UnauthenticatedTimeout 不能为负");
         if (_options.PartialFrameTimeout < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "PartialFrameTimeout 不能为负");
+        if (_options.IdleTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "IdleTimeout 不能为负");
         if (_options.ConnectionSweepInterval <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ConnectionSweepInterval 必须为正数");
         _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
@@ -227,7 +255,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     internal void SweepDeadlines(DateTimeOffset now)
     {
-        if (_options.UnauthenticatedTimeout <= TimeSpan.Zero && _options.PartialFrameTimeout <= TimeSpan.Zero)
+        if (_options.UnauthenticatedTimeout <= TimeSpan.Zero && _options.PartialFrameTimeout <= TimeSpan.Zero
+            && _options.IdleTimeout <= TimeSpan.Zero)
             return;
         foreach (var session in _sessions.Values)
         {
@@ -241,6 +270,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 && now.UtcDateTime - stalled >= _options.PartialFrameTimeout)
             {
                 reason = $"连接 {session.Id} 的半包停留超过 {_options.PartialFrameTimeout.TotalSeconds:0.#}s（缓冲区 {session.QueuedBytes} 字节），断开";
+            }
+            else if (_options.IdleTimeout > TimeSpan.Zero && session.IsAuthenticated
+                && now.UtcDateTime - session.LastActiveUtc >= _options.IdleTimeout)
+            {
+                // 未认证的连接由上面那条更短的截止时间管，这里只管已认证的。
+                reason = $"连接 {session.Id}（uid={session.UserId}）空闲超过 {_options.IdleTimeout.TotalSeconds:0.#}s，断开并归还名额";
             }
             if (reason is null) continue;
             // 先发信号再关：否则观察者看到连接消失时还看不到原因（这是唯一可观测的出口）。
@@ -304,6 +339,15 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         await _transport.DisposeAsync().ConfigureAwait(false);
     }
 
+    /// <summary>当前还没认证完成的会话数（未认证名额的判据）。</summary>
+    private int CountUnauthenticated()
+    {
+        int count = 0;
+        foreach (var session in _sessions.Values)
+            if (!session.IsAuthenticated) count++;
+        return count;
+    }
+
     void ITransportSink.OnConnected(IConnection connection)
     {
         lock (_stopGate)
@@ -317,6 +361,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 Notice?.Invoke($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
                 connection.Close();
                 return;
+            }
+
+            // 未认证名额：只连不登录的连接不能把 MaxConnections 吃满（RequireAuthentication=false 时不适用，
+            // 那种配置下「未认证」本来就是常态）。数一遍比维护一个增量计数器便宜，也不会与真实状态漂移。
+            if (_options.RequireAuthentication)
+            {
+                int budget = _options.EffectiveUnauthenticatedConnections;
+                if (budget < _options.MaxConnections && CountUnauthenticated() >= budget)
+                {
+                    Interlocked.Decrement(ref _connectionCount);
+                    Notice?.Invoke(
+                        $"未认证连接已达 {budget} 个（MaxConnections={_options.MaxConnections} 的未认证名额），拒绝连接 {connection.Id}");
+                    connection.Close();
+                    return;
+                }
             }
 
             var session = new Session(
