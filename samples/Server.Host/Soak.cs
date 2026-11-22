@@ -91,6 +91,9 @@ internal static class Soak
         // ── B：持续混合流量 ──
         long heapStart = MeasureHeap();
         long rssStart = MeasureRss();
+        // 分配量而不是堆大小：堆只告诉你「现在占多少」，分配速率告诉你 GC 在搬多少垃圾。
+        // 两者中间隔着回收，只看堆会得出「没有分配」的错误结论。
+        long allocStart = GC.GetTotalAllocatedBytes(precise: true);
         using var soakCts = new CancellationTokenSource(TimeSpan.FromSeconds(seconds + 60));
         var duration = TimeSpan.FromSeconds(seconds);
         var workers = new Task[clients];
@@ -118,6 +121,12 @@ internal static class Soak
         Console.WriteLine($"  延迟 p50 {p50:F1}ms  p99 {p99:F1}ms  max {max:F1}ms（{samples} 样本）");
         Console.WriteLine($"  托管堆 {(heapStart / 1024.0 / 1024.0):F1}MB → {(heapEnd / 1024.0 / 1024.0):F1}MB" +
             $"（RSS 参考 {(rssStart / 1024.0 / 1024.0):F1}MB → {(rssEnd / 1024.0 / 1024.0):F1}MB）");
+
+        long allocEnd = GC.GetTotalAllocatedBytes(precise: true);
+        long allocBytes = allocEnd - allocStart;
+        long frames = Math.Max(1, stats.Sent + stats.Received);
+        Console.WriteLine($"  分配 {(allocBytes / 1024.0 / 1024.0):F1}MB / 每帧 {(double)allocBytes / frames:F0}B" +
+            $"（进程内客户端+服务端合计；GC gen0 {GC.CollectionCount(0)} 次、gen2 {GC.CollectionCount(2)} 次）");
 
         Program.Check("[29] soak 期间无服务端错误", errors.IsEmpty,
             $"({errors.Count} 条，首条：{(errors.TryPeek(out var first) ? first : "")})");

@@ -30,8 +30,8 @@ emit "- 运行时：$(dotnet --version)"
 emit "- 拓扑：客户端与服务端同机回环（**不是**真实网络，也没有跨机网关）"
 emit "- 存储：InMemoryStateRepository（真 Mongo 的数字见 scripts/verify_mongo.sh 与缺口清单）"
 emit ""
-emit "| 连接 | 时长 | 吞吐 msg/s | p50 | p99 | max | 托管堆增长 | 服务端错误 |"
-emit "| --- | --- | --- | --- | --- | --- | --- | --- |"
+emit "| 连接 | 时长 | 吞吐 msg/s | p50 | p99 | max | 托管堆增长 | 每帧分配 | 服务端错误 |"
+emit "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
 
 for n in $clients; do
     log=$(mktemp)
@@ -45,18 +45,22 @@ for n in $clients; do
     p99=$(printf '%s' "$lat" | sed -E 's/.*p99 ([0-9.]+)ms.*/\1/')
     mx=$(printf '%s' "$lat" | sed -E 's/.*max ([0-9.]+)ms.*/\1/')
     heap=$(grep -oE '托管堆 [0-9.]+MB → [0-9.]+MB' "$log" | head -1 || true)
+    alloc=$(grep -oE '每帧 [0-9]+B' "$log" | head -1 || true)
     errs=$(grep -c 'FAIL' "$log" || true)
     if [ "$status" -ne 0 ] && [ -z "$lat" ]; then
         emit "| $n | ${seconds}s | **运行失败（退出 ${status}）** | | | | | 见 $log |"
         tail -20 "$log"
         continue
     fi
-    emit "| $n | ${seconds}s | ${rate:-?} | ${p50:-?}ms | ${p99:-?}ms | ${mx:-?}ms | ${heap:-?} | ${errs} 条 FAIL |"
+    emit "| $n | ${seconds}s | ${rate:-?} | ${p50:-?}ms | ${p99:-?}ms | ${mx:-?}ms | ${heap:-?} | ${alloc:-?} | ${errs} 条 FAIL |"
     rm -f "$log"
 done
 
 emit ""
-emit "判据：soak 自带的 p99 <= 50ms、托管堆增长 <= 10MB、收帧数 == 发帧数、Session/Actor 归零。"
+emit "「每帧分配」是进程内客户端+服务端合计（GC.GetTotalAllocatedBytes 差值 / 收发包数），
+不是服务端专属数字；它回答「每搬一帧要造多少垃圾」，回答不了「这些垃圾是谁造的」。
+
+判据：soak 自带的 p99 <= 50ms、托管堆增长 <= 10MB、收帧数 == 发帧数、Session/Actor 归零。"
 emit "读法：这张表回答「本机回环、内存仓储、这个连接数下」能跑多少，不能外推到公网或跨机部署。"
 
 if [ -n "$out" ]; then
