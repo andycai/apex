@@ -605,6 +605,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     private async ValueTask ProcessAsync(Session session, InboundFrame inbound)
     {
+        _metrics.Frame();
         var flags = inbound.Flags;
         // 在 try 之外声明：catch 里也要能放手，否则异常会把这条请求永远钉成「执行中」。
         RequestDeduplicator.Key? dedupeKey = null;

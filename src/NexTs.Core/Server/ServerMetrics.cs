@@ -26,10 +26,18 @@ public sealed record ServerCounters(
     long RejectedOverflow,
     long RejectedUnauthenticated,
     long RateLimited,
-    long SlowConsumerDropped)
+    long SlowConsumerDropped,
+    long Frames = 0,
+    long AllocatedBytes = 0)
 {
     /// <summary>全零快照，给「还没启动」或测试用。</summary>
     public static ServerCounters Empty { get; } = new(0, 0, 0, 0, 0, 0);
+
+    /// <summary>
+    /// 每帧分配多少字节（进程内累计分配 / 已处理帧数）。为 0 时表示还没有帧。
+    /// 这是**整个服务进程**的分配，不是「每帧常量」的同义词：里面混着 GC、日志与其它路径。
+    /// </summary>
+    public double BytesPerFrame => Frames == 0 ? 0 : (double)AllocatedBytes / Frames;
 }
 
 /// <summary>
@@ -44,6 +52,7 @@ internal sealed class ServerMetrics
     private long _rejectedUnauthenticated;
     private long _rateLimited;
     private long _slowConsumerDropped;
+    private long _frames;
 
     /// <summary>
     /// 原子地占一个连接名额：+1 之后仍在上限内才算接入，否则回滚也不留占用。
@@ -71,11 +80,18 @@ internal sealed class ServerMetrics
 
     public void SlowConsumerDropped() => Interlocked.Increment(ref _slowConsumerDropped);
 
+    /// <summary>每处理一帧加一。分配归因的分母，没有它就只能看总量猜。</summary>
+    public void Frame() => Interlocked.Increment(ref _frames);
+
     public ServerCounters Snapshot() => new(
         Volatile.Read(ref _connections),
         Interlocked.Read(ref _accepted),
         Interlocked.Read(ref _rejectedOverflow),
         Interlocked.Read(ref _rejectedUnauthenticated),
         Interlocked.Read(ref _rateLimited),
-        Interlocked.Read(ref _slowConsumerDropped));
+        Interlocked.Read(ref _slowConsumerDropped),
+        Interlocked.Read(ref _frames),
+        // 累计分配（含已经回收的垃圾）：栈上/池上的复用不改这个数字，所以它能看清「每帧造了多少垃圾」。
+        // precise: true 是精确的托管分配计数，代价远小于一次 GC，但也不适合每帧调——只在快照时读。
+        GC.GetTotalAllocatedBytes(precise: true));
 }

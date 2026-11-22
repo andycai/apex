@@ -84,7 +84,9 @@ internal static class HealthProbe
         $"\"gamePort\":{gamePort}," +
         $"\"connections\":{c.Connections},\"accepted\":{c.Accepted}," +
         $"\"rejectedOverflow\":{c.RejectedOverflow},\"rejectedUnauthenticated\":{c.RejectedUnauthenticated}," +
-        $"\"rateLimited\":{c.RateLimited},\"slowConsumerDropped\":{c.SlowConsumerDropped}}}";
+        $"\"rateLimited\":{c.RateLimited},\"slowConsumerDropped\":{c.SlowConsumerDropped}," +
+        // frames 与 allocatedBytes 给分配归因用：服务端在另一个进程里跑时，只有这一处能读到它的数字
+        $"\"frames\":{c.Frames},\"allocatedBytes\":{c.AllocatedBytes}}}";
 
     private static int EnvPort(string name, int fallback) =>
         int.TryParse(Environment.GetEnvironmentVariable(name), out int p) && p > 0 && p < 65536 ? p : fallback;

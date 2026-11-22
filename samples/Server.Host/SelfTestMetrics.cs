@@ -101,6 +101,12 @@ internal static partial class Program
             && json.Contains($"\"rejectedOverflow\":{capped.RejectedOverflow}", StringComparison.Ordinal)
             && json.Contains("\"gamePort\":1234", StringComparison.Ordinal),
             $"({json})");
+        // 分配归因的两个数必须在探针上：服务端跑在别的进程里时，这是唯一能读到的地方
+        Check("[57] /healthz 带帧数与累计分配",
+            capped.Frames > 0 && capped.AllocatedBytes > 0
+            && json.Contains($"\"frames\":{capped.Frames}", StringComparison.Ordinal)
+            && json.Contains($"\"allocatedBytes\":{capped.AllocatedBytes}", StringComparison.Ordinal),
+            $"(frames={capped.Frames} alloc={capped.AllocatedBytes})");
 
         await mServer.DisposeAsync().ConfigureAwait(false);
 
