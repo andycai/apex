@@ -342,6 +342,37 @@ ALLOC_CLIENTS=64 ALLOC_SECONDS=20 ./scripts/alloc.sh
 （当时另一条构建在抢核）；20s 的短跑只有 3.7 万，量的是 JIT 与线程池爬坡。
 所以这张表只能回答「量级与趋势」，不能当报价；跑之前先确保机器上没有别的构建在跑。
 
+### 长稳与连接规模（分进程）
+
+≥100 连接必须分进程测，理由和上面一样：同进程 soak 的 p99 里混着压测客户端自己排队的时间。
+
+```bash
+./scripts/soak-split.sh                              # 128 连接 / 600s
+SOAK_SPLIT_CLIENTS=300 SOAK_SPLIT_SECONDS=180 ./scripts/soak-split.sh
+```
+
+判据只看服务端的真相：客户端不丢帧、服务端日志无 `[error]`/慢消费者/拒绝连接、压测期间 `/healthz` 仍 200、
+SIGTERM 后进程自己退出（退出码 0）、在线连接回落到 0。延迟与吞吐只进表，不当阈值——
+同一台机器上别的构建会把它们抬起来（下面两轮就是这样：load average 跑到 48→146）。
+
+| 连接 | 时长 | 发出帧 | 登录失败 | 服务端入站 | 客户端 p50 / p99 / max | 服务端每帧分配 | 判据 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 128 | 300s | 84,163,351 | 0 | 306048 msg/s | 10ms / 60ms / 8888ms | 451B | 全绿 |
+| 300 | 180s | 29,920,910 | 6（超时 0 / 拒连 2 / 其它 4） | 181335 msg/s | 26ms / 504ms / 1139ms | 777B | 登录失败一项红 |
+
+读法：
+
+- **128 连接 / 5 分钟是绿的**：不丢帧、不泄漏（托管堆与在线连接都回落）、能优雅排空。
+- **300 连接那一轮有 2% 建连失败**，而且分得清：0 个超时（不是工具排队）、2 个拒连、4 个其它。
+  服务端日志里没有任何拒绝行——所以它**未归因**：可能是内核 backlog、可能是 accept 循环被挤住。
+  这是当前唯一一条「≥100 连接」的未解项，要一台空闲机器重跑才谈得上定性。
+- p99 从 60ms（128 连接）跳到 504ms（300 连接）而吞吐没涨：多出来的连接在排队，和容量表那一节同一个结论。
+- `max 8888ms` 是单次抖动（外部构建把机器压到 load 146 时的 GC/调度停顿），不是稳态延迟。
+
+装置自己踩过的三个坑（都会让数字变成「测量工具的性能」）：登录失败要分超时/拒连、
+300 条阻塞 connect 要先抬 `ThreadPool.SetMinThreads`、未认证名额默认只到 `MaxConnections` 的 25%
+（300 连接同时登录会拒掉一批，那一轮量到的不是吞吐而是名额上限，所以 `--serve` 有 `MAX_UNAUTH`）。
+
 ### Native AOT 发布件
 
 ```bash
@@ -356,7 +387,7 @@ ALLOC_CLIENTS=64 ALLOC_SECONDS=20 ./scripts/alloc.sh
 | 项 | JIT | Native AOT |
 | --- | --- | --- |
 | 产物 | `bin/Release/net8.0/` 目录 209MB | 单文件 25MB |
-| 自测断言 | 336 条全绿 | 336 条全绿（同一套） |
+| 自测断言 | 345 条全绿 | 345 条全绿（同一套） |
 | 8 连接浸泡吞吐 | 8.6 万 msg/s | 28 万 msg/s |
 
 AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射式 `System.Text.Json` 关掉，
@@ -366,8 +397,17 @@ AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射�
 `Reflection-based serialization has been disabled`**，然后 Actor 逐个停机——所以这条命令必须跑得通，
 它就是「零反射」这条架构约束的判据。
 
-没覆盖：MongoDB 存储在 AOT 下未验（`MongoDB.Driver` / `MongoDB.Bson` 在裁剪后能否用 BSON 反射序列化
-没有实测，发布时会报 IL3053/IL2104）；IL2CPP（Unity 侧）产物未验。
+**MongoDB 存储在 AOT 下开不了机，这是故意的。** 驱动的 BSON 类映射与序列化器都靠运行时反射构造，
+实测两种结局都不能接受：不裁剪时启动就炸 `MissingMethodException: No suitable constructor found for
+serializer type: 'MongoDB.Bson.Serialization.Serializers.StringSerializer'`；把 `MongoDB.Bson` /
+`MongoDB.Driver` 声明成 `TrimmerRootAssembly` 之后崩得少了，但 `BsonClassMap.AutoMap()` 映射到 0 个成员，
+写入只落一个驱动自动生成的 ObjectId `_id`，`state/version/updatedAt` 全丢，读回来是 null——**静默丢数据**。
+所以 `MongoStateRepository` 在构造时按 `RuntimeFeature.IsDynamicCodeSupported` 直接抛
+`PlatformNotSupportedException`。两条路各自都验过：AOT 用内存仓储，MongoDB 用 JIT 发布。
+`./scripts/aot.sh` 里有一条判据盯着这件事（AOT 发布件带 `--mongo-probe` 必须以非 0 退出，
+且理由是上面那句话）。
+
+仍然没覆盖：IL2CPP（Unity 侧）产物、Linux x64 交叉发布的运行时验证。
 
 ### 停机（SIGTERM / Ctrl-C）
 

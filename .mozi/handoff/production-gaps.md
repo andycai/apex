@@ -65,19 +65,29 @@
   业务规则（按时间窗拒绝旧请求）才能上线：现在窗口外的重放会当成新操作执行。
   （替换掉原来的「上限 64 条、按条数淘汰」：那个版本在忙碌玩家身上几十秒就写满，
   重发窗口里最早的键被静默挤掉，同一操作重发就会重复生效。判据 [55]。）
-- 发布产物：**Native AOT 已跑通**（`scripts/aot.sh`：发布 + 用同一套断言跑发布件，336 条全绿，
+- 发布产物：**Native AOT 已跑通**（`scripts/aot.sh`：发布 + 用同一套断言跑发布件，345 条全绿，
   单文件 25MB vs JIT 目录 209MB；8 连接浸泡 28 万 msg/s vs JIT 8.6 万）。AOT 下 JSON 必须走
   source-gen 元数据（`samples/Server.Host/DemoJson.cs`），漏登记的表现是每次落库都抛
   `Reflection-based serialization has been disabled` 然后 Actor 逐个停机——已记在
   `docs/mozi/agent-notes/implemented/architecture/2026-11-22-aot-json-source-gen.md`。
-  仍未验：**MongoDB 存储在 AOT 下**（`MongoDB.Driver`/`MongoDB.Bson` 报 IL3053/IL2104，BSON 反射
-  序列化裁剪后是否可用没实测）、IL2CPP（Unity 侧）、Linux 交叉发布（本机只验了 osx-arm64）。
+  **MongoDB 存储在 AOT 下已定性为不可用**（不是「未验」）：驱动的 BSON 类映射与序列化器靠运行时反射，
+  不裁剪时启动炸 `MissingMethodException: No suitable constructor found for serializer type:
+  'StringSerializer'`；把 `MongoDB.Bson`/`MongoDB.Driver` 声明成 `TrimmerRootAssembly` 之后
+  `BsonClassMap.AutoMap()` 映射到 0 个成员，写入只落一个 ObjectId `_id`、`state/version/updatedAt` 全丢、
+  读回 null（`/tmp/dumpdoc` 直查库取证）——静默丢数据。现在按 `RuntimeFeature.IsDynamicCodeSupported`
+  在 `MongoStateRepository` 构造时直接拒跑，判据在 `scripts/aot.sh` 最后一段。
+  仍未验：IL2CPP（Unity 侧）、Linux 交叉发布的运行时验证。
 - 长稳：单机回环 1 小时已跑过（AOT 发布件、8 连接、内存仓储，`/tmp/soak3600c.log` 形态的日志）：
   5.26 亿帧、平均 146091 msg/s、p50 1.0ms / p99 9.0ms / max 450ms，托管堆 0.7MB → 2.7MB、
   RSS 22.5MB → 25.4MB，收尾后 Session 绑定表与 Actor 容器都回落到 0，零服务端错误。
   但这轮**中途机器被外部负载压到 load 61**（同机上 Unity 与其他代理），吞吐在 5 万–22 万之间
   跟着外部负载走，所以那个平均数不是容量数字，只能当「长跑不劣化、不泄漏」的证据。
-  仍未验：≥100 连接的长跑、Mongo 存储下的长跑、真网卡/跨机。
+  仍未验：Mongo 存储下的长跑、真网卡/跨机。
+- 长稳（≥100 连接，2026-11-23 补）：新增 `scripts/soak-split.sh` 分进程装置，128 连接 / 300s 全绿——
+  8416 万帧、零丢帧、零登录失败、服务端入站 306048 msg/s、p50 10ms / p99 60ms、服务端 451B/帧，
+  收尾后在线连接回落到 0、SIGTERM 退出码 0。300 连接 / 180s：2992 万帧、零丢帧、服务端 181335 msg/s、
+  p50 26ms / p99 504ms，但**6/300 建连失败**（超时 0 / 拒连 2 / 其它 4），服务端日志无任何拒绝行——
+  未归因（机器同时被外部构建压到 load 13→51）。两轮都是内存仓储；Mongo 存储下的长跑仍未做。
 - 分配归因（2026-11-22 补）：同进程 soak 量到的「每帧 2.4KB」是客户端+服务端合计。
   拆成两个进程后（服务端 `--serve`，客户端 `--load`，`scripts/alloc.sh`）：服务端 829B/帧
   （8 连接）/ 866B/帧（64 连接），客户端 301B / 298B，两者都不随连接数增长。
@@ -97,11 +107,12 @@
    「提交失败的请求收到 500 而不是成功」+「重启后余额与账本自洽」两条实测结论。
 2. 幂等键的时间窗规则落地并有测试：超出保留窗口的键必须被拒绝（而不是重放执行）。
 3. ~~`dotnet publish -c Release -r linux-x64`（以及一个 AOT 目标）跑通默认自测~~ —— AOT 在本机
-   osx-arm64 上已过（`scripts/aot.sh`）。**剩余**：Linux x64 交叉发布跑通自测，以及 AOT 下用
-   `--mongo` 跑 `--mongo-probe`。
-4. 长稳压测基线：≥1 小时已过（8 连接、内存仓储，见上）；**剩余**：≥100 连接、Mongo 存储、
-   以及一台没有别的任务抢核的机器（上一轮外部 load 到 61，吞吐不可引用）。输出还要包含
-   RSS 斜率与「与 README 那张 60s 表对照是否劣化」。
+   osx-arm64 上已过（`scripts/aot.sh`）。**剩余**：Linux x64 交叉发布跑通自测。
+   ~~AOT 下用 `--mongo` 跑 `--mongo-probe`~~ —— 已定性为不可用并改为启动即拒（见上），
+   不再是「待验」。
+4. 长稳压测基线：≥1 小时已过（8 连接、内存仓储，见上）；≥100 连接已过（128 连接 / 300s，分进程）。
+   **剩余**：300 连接那 2% 建连失败要归因（要一台空闲机器，把内核 backlog / accept 循环分开）、
+   Mongo 存储下的长跑、真网卡/跨机。
 5. 指标快照 + /healthz：`ServerHost` 暴露一个只读快照（连接数、入站溢出次数按原因分、
    RPC 错误按 code 分、Actor 提交失败数、在途请求数），并有一条自测断言「溢出一次，
    快照里对应计数 +1」。

@@ -5,7 +5,7 @@
 
 ## 决定
 
-`samples/Server.Host` 可以用 `./scripts/aot.sh` 发布成 Native AOT 单文件，并跑同一套自测（336 条）。
+`samples/Server.Host` 可以用 `./scripts/aot.sh` 发布成 Native AOT 单文件，并跑同一套自测（现在 345 条）。
 为了让这件事成立，仓库接受两条约束：
 
 1. **凡是被 JSON 序列化的类型，必须在 `samples/Server.Host/DemoJson.cs` 的 source-gen 上下文里登记。**
@@ -48,6 +48,7 @@ Unhandled Exception: System.OperationCanceledException: The operation was cancel
 
 ## 未覆盖
 
-- MongoDB 存储在 AOT 下未验：`MongoDB.Driver` / `MongoDB.Bson` 会报 IL3053/IL2104，
-  BSON 反射序列化在裁剪后能否工作没有实测。要覆盖它得先用 `--mongo` 发布件跑 `--mongo-probe`。
+- MongoDB 存储在 AOT 下**不可用**，这是另一条决定，见
+  `2026-11-23-aot-and-mongo-are-mutually-exclusive.md`（不是「未验」，是已定性：会出现静默丢数据，
+  现在由 `MongoStateRepository` 在启动时拒跑）。
 - IL2CPP（Unity 客户端侧）产物未验。
