@@ -46,7 +46,8 @@ then
         echo "skip: $MONGO_URL 无监听（未装 mongod 或未启动）—— 仓储实测本次未覆盖"
         exit 0
     fi
-    echo "连不上 $MONGO_URL。启动 mongod 或传入连接串：" >&2
+    # ${} 必须有：bash 3.2 会把紧跟其后的全角句号首字节吞进变量名
+    echo "连不上 ${MONGO_URL}。启动 mongod 或传入连接串：" >&2
     echo "  ./scripts/verify_mongo.sh mongodb://127.0.0.1:27017" >&2
     exit 1
 fi
