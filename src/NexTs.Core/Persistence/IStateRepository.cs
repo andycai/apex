@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 
 namespace NexTs.Persistence;
 
@@ -54,13 +55,33 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
 {
     private sealed record Entry(byte[] Bytes, long Version);
 
+    /// <summary>
+    /// 状态快照用的 JSON 元数据。默认 <c>null</c> 走反射（JIT 宿主上的老行为）。
+    /// <para>
+    /// Native AOT 会把反射式 JSON 序列化关掉（启动即把
+    /// <c>JsonSerializerIsReflectionEnabledByDefault</c> 设为 false），此时每次落库都抛
+    /// <c>InvalidOperationException: Reflection-based serialization has been disabled</c>——
+    /// 而且它是在 Actor 提交路径上抛的，表现为「所有经济操作提交失败、Actor 逐个停机」。
+    /// 所以发布成 AOT 的宿主必须在创建仓储之前把 source-gen 的
+    /// <see cref="JsonTypeInfo{T}"/> 交进来一次（构造参数或这个静态属性都行）。
+    /// </para>
+    /// </summary>
+    public static JsonTypeInfo<TState>? DefaultTypeInfo { get; set; }
+
+    private readonly JsonTypeInfo<TState>? _typeInfo;
+
+    public InMemoryStateRepository(JsonTypeInfo<TState>? typeInfo = null) => _typeInfo = typeInfo;
+
+    // 延到用时才解析：静态属性通常在宿主 Main 的第一行赋值，而仓储可能在更早的静态初始化里就被造出来
+    private JsonTypeInfo<TState>? TypeInfo => _typeInfo ?? DefaultTypeInfo;
+
     // 存序列化后的字节，模拟「落库是拷贝」：Actor 之后改内存不会污染已持久化快照
     private readonly ConcurrentDictionary<string, Entry> _store = new();
 
     public Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
         if (!_store.TryGetValue(key.Value, out var entry)) return Task.FromResult<StateEnvelope<TState>?>(null);
-        var state = JsonSerializer.Deserialize<TState>(entry.Bytes);
+        var state = JsonSerializer.Deserialize(entry.Bytes, TypeInfo);
         return Task.FromResult<StateEnvelope<TState>?>(state is null ? null : new(state, entry.Version));
     }
 
@@ -73,7 +94,7 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
             if (actual != expectedVersion)
                 throw new StateConflictException(key, expectedVersion, actual);
 
-            var next = new Entry(JsonSerializer.SerializeToUtf8Bytes(state), expectedVersion + 1);
+            var next = new Entry(JsonSerializer.SerializeToUtf8Bytes(state, TypeInfo), expectedVersion + 1);
             bool ok = existing is null
                 ? _store.TryAdd(key.Value, next)
                 : _store.TryUpdate(key.Value, next, existing);   // 比对整条，等价于「版本没被别人改过」

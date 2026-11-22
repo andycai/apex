@@ -32,11 +32,11 @@ public sealed class DemoHotModule : IHotReloadModule
     {
         ctx.Serializers
             .Register<HotPing>(MsgIds.HotPing,
-                m => JsonSerializer.SerializeToUtf8Bytes(m),
-                p => JsonSerializer.Deserialize<HotPing>(p.Span)!, ModuleId)
+                m => JsonSerializer.SerializeToUtf8Bytes(m, DemoJson.Default.HotPing),
+                p => JsonSerializer.Deserialize(p.Span, DemoJson.Default.HotPing)!, ModuleId)
             .Register<HotPong>(MsgIds.HotPong,
-                m => JsonSerializer.SerializeToUtf8Bytes(m),
-                p => JsonSerializer.Deserialize<HotPong>(p.Span)!, ModuleId);
+                m => JsonSerializer.SerializeToUtf8Bytes(m, DemoJson.Default.HotPong),
+                p => JsonSerializer.Deserialize(p.Span, DemoJson.Default.HotPong)!, ModuleId);
         ctx.Router.Register(MsgIds.HotPing, new HotPingHandler(), MsgIds.HotPong, ModuleId);
         Console.WriteLine("[hot] demo.battle.v1 loaded (Json serializer)");
     }

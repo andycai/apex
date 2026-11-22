@@ -1,5 +1,11 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="PublishAot">
   <PropertyGroup>
+    <!--
+      分析器是构建期工具，从不随宿主发布。`-p:PublishAot=true` 是全局属性，会流到每一个被引用的
+      项目上，而 netstandard2.0 上的 AOT 直接报 NETSDK1207（Ahead-of-time compilation is not
+      supported for the target framework）。TreatAsLocalProperty 让这个项目能自己退出 AOT。
+    -->
+    <PublishAot>false</PublishAot>
     <TargetFramework>netstandard2.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>

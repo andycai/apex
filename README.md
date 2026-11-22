@@ -282,7 +282,7 @@ soak（120s × 8 连接，见下）。
 `TRANSPORT=kcp bash tools/ci/interop.sh` 走 KCP。换传输时客户端代码一行不改 —— 端点前缀就是开关。
 客户端用例一行都不用改 —— 帧格式逐字节相同，换的只是字节怎么搬；这本身就是 `ITransport` 的判据。
 
-尚未验证：AOT/IL2CPP 产物、多机 / 真实网卡下的压测数字（Mongo 真实实例已不在此列：`./scripts/verify_mongo.sh` 在 MongoDB 7.0 上跑过两条写入分支与并发竞争；TLS 与 KCP 也已各自有自测）。
+尚未验证：IL2CPP（Unity 侧）产物、多机 / 真实网卡下的压测数字（Native AOT 已验，见下节 `./scripts/aot.sh`；Mongo 真实实例已不在此列：`./scripts/verify_mongo.sh` 在 MongoDB 7.0 上跑过两条写入分支与并发竞争；TLS 与 KCP 也已各自有自测）。
 
 ### 容量基线（不是承诺，是观测）
 
@@ -310,3 +310,30 @@ CAPACITY_CLIENTS="64" CAPACITY_SECONDS=120 ./scripts/capacity.sh
 绝对值抖动很大：同一台机器、同 8 连接、同 60s，两次跑出 6.1 万与 8.6 万 msg/s
 （当时另一条构建在抢核）；20s 的短跑只有 3.7 万，量的是 JIT 与线程池爬坡。
 所以这张表只能回答「量级与趋势」，不能当报价；跑之前先确保机器上没有别的构建在跑。
+
+### Native AOT 发布件
+
+```bash
+./scripts/aot.sh                 # 用本机 RID
+./scripts/aot.sh linux-x64       # 交叉发布
+```
+
+发布之后**用同一套断言跑发布件**，不是「能编译就算过」。
+
+本机（Apple M2 / 8 核、同机回环、内存仓储）实测：
+
+| 项 | JIT | Native AOT |
+| --- | --- | --- |
+| 产物 | `bin/Release/net8.0/` 目录 209MB | 单文件 25MB |
+| 自测断言 | 336 条全绿 | 336 条全绿（同一套） |
+| 8 连接浸泡吞吐 | 8.6 万 msg/s | 28 万 msg/s |
+
+AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射式 `System.Text.Json` 关掉，
+而内存仓储的状态快照（`InMemoryStateRepository`）和热更模块的信封都走 JSON。
+两者现在都从 `DemoJson`（source-gen 上下文）取元数据，`InMemoryStateRepository<TState>.DefaultTypeInfo`
+在 `Program.Main` 第一行赋值。漏登记一个类型不会在启动时报错，而是**每次落库都抛
+`Reflection-based serialization has been disabled`**，然后 Actor 逐个停机——所以这条命令必须跑得通，
+它就是「零反射」这条架构约束的判据。
+
+没覆盖：MongoDB 存储在 AOT 下未验（`MongoDB.Driver` / `MongoDB.Bson` 在裁剪后能否用 BSON 反射序列化
+没有实测，发布时会报 IL3053/IL2104）；IL2CPP（Unity 侧）产物未验。

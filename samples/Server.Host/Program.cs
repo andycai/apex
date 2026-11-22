@@ -98,6 +98,10 @@ internal static partial class Program
             if (args[i] == "--soak-clients") soakClients = int.Parse(args[i + 1]);
         }
 
+        // AOT：内存仓储的状态快照必须走 source-gen 元数据。反射式 JSON 在 Native AOT 下被关掉，
+        // 而它是在 Actor 提交路径上抛的——表现为「所有经济操作提交失败」而不是一句启动错误。
+        InMemoryStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
+
         // soak 是时间维度的判据，跑几分钟，所以和主自测分开：它自带一台服务端和一套参数
         if (soakSeconds > 0)
         {
@@ -360,7 +364,7 @@ internal static partial class Program
             // ── 热更模块（Json 序列化，与 proto 消息共存于同一张路由表）──
             var hot = FrameCodec.ToArray(new Frame(
                 MsgMeta.DefaultFlags(MsgIds.HotPing), MsgIds.HotPing, 9,
-                JsonSerializer.SerializeToUtf8Bytes(new HotPing { Value = 5 })));
+                JsonSerializer.SerializeToUtf8Bytes(new HotPing { Value = 5 }, DemoJson.Default.HotPing)));
             await c2.SendAsync(hot).ConfigureAwait(false);
             var hotPong = await c2.WaitForAsync(f => f.MsgId == MsgIds.HotPong, "HotPong").ConfigureAwait(false);
             CheckEq("[7] 热更模块响应 reqId", hotPong.RequestId, 9);
