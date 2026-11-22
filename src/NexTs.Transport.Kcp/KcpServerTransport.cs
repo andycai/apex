@@ -261,8 +261,13 @@ public sealed class KcpServerTransport : ITransport
         {
             if (_stopping || connection.IsClosed || _server is null)
                 return ValueTask.FromException(new IOException("KCP 连接已关闭"));
-            if (data.IsEmpty || data.Length > connection.MaxMessageSize)
-                return ValueTask.FromException(new InvalidOperationException("帧超过 KCP 单条消息上限"));
+            if (data.IsEmpty)
+                return ValueTask.FromException(new InvalidOperationException("帧为空"));
+            // 两个数字都要给：只有「超过 KCP 单条消息上限」这一句，运维拿不到「谁超过、差多少」，
+            // 而这条消息来自传输层，本来就没有 msgId 可带。
+            if (data.Length > connection.MaxMessageSize)
+                return ValueTask.FromException(new InvalidOperationException(
+                    $"帧 {data.Length} 字节超过 KCP 单条消息上限 {connection.MaxMessageSize} 字节"));
             if (_sends.Count >= MaxQueuedSends || data.Length > MaxQueuedBytes - _queuedBytes)
                 return ValueTask.FromException(new IOException("KCP 发送队列已满"));
             var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -289,6 +294,12 @@ public sealed class KcpServerTransport : ITransport
 
         public long Id { get; }
         public int KcpId => _kcpId;
+        /// <summary>
+        /// KCP 可靠消息的上限（kcp2k 的 <c>reliableMax</c>，默认配置下约 148 KB）。
+        /// 会话按它与 <c>ServerOptions.MaxFrameSize</c> 取小者拒发，而不是等这里抛一个不带 msgId 的异常。
+        /// </summary>
+        public int MaxFrameSize => MaxMessageSize;
+
         public int MaxMessageSize { get; }
         public bool IsClosed => Volatile.Read(ref _closed) != 0;
 

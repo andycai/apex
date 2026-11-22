@@ -38,6 +38,14 @@ public sealed class Session
     private long _queuedBytes;
     private readonly FrameAssembler _assembler;
     private readonly SemaphoreSlim _sendGate = new(1, 1);
+
+    /// <summary>
+    /// 写入侧的帧长度上限：<c>ServerOptions.MaxFrameSize</c> 与连接自己声明的
+    /// <see cref="IConnection.MaxFrameSize"/> 取小者。
+    /// 不取小者的后果是「帧发出去了，对端按非法帧长度断连」或者「KCP 传输层拒掉，
+    /// 错误里没有 msgId 也没有两个数字」——两种都查不到是哪次发送。
+    /// </summary>
+    private readonly int _maxFrameSize;
     private readonly ConcurrentDictionary<string, object> _state = new();
     private readonly double _ratePerSecond;
     private readonly double _burst;
@@ -127,7 +135,9 @@ public sealed class Session
         _createdUtc = LastActiveUtc;
         _onFrame = onFrame;
         _defaultRpcTimeout = defaultRpcTimeout;
-        _assembler = new FrameAssembler(maxFrameSize);
+        // 读与写用同一把尺子：连接承载不了的长度，既不该发出去，也不该被接进来。
+        _maxFrameSize = Math.Min(maxFrameSize, connection.MaxFrameSize);
+        _assembler = new FrameAssembler(_maxFrameSize);
         _ratePerSecond = messagesPerSecond;
         _burst = messageBurst > 0 ? messageBurst : Math.Max(1, (int)messagesPerSecond);
         _tokens = _burst;
@@ -298,7 +308,7 @@ public sealed class Session
 
     public async ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)
     {
-        var bytes = FrameCodec.ToArray(frame);
+        var bytes = FrameCodec.ToArray(frame, _maxFrameSize);
         await _sendGate.WaitAsync(ct).ConfigureAwait(false);
         try { await _connection.SendAsync(bytes, ct).ConfigureAwait(false); }
         finally { _sendGate.Release(); }
@@ -307,6 +317,11 @@ public sealed class Session
     /// <summary>发一帧已经编码好的字节（去重命中时直接回放原帧，不重新序列化）。</summary>
     internal async ValueTask SendEncodedAsync(byte[] encodedFrame, CancellationToken ct = default)
     {
+        // 回放的是第一次的响应，长度由当时的上限决定；上限调小之后必须在这儿拦住，
+        // 否则回放会把一条已不被允许的帧重新发出去。
+        if (encodedFrame.Length > _maxFrameSize)
+            throw new InvalidOperationException(
+                $"回放的帧超过长度上限：帧 {encodedFrame.Length} 字节，上限 {_maxFrameSize} 字节");
         await _sendGate.WaitAsync(ct).ConfigureAwait(false);
         try { await _connection.SendAsync(encodedFrame, ct).ConfigureAwait(false); }
         finally { _sendGate.Release(); }

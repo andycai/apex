@@ -829,6 +829,7 @@ internal static partial class Program
         }
 
         await RpcIsolationAsync();
+        await FrameSizeLimitAsync();
         await RpcNestedCallAsync();
         await RpcResponseBoundariesAsync();
         await TicketSweepAsync();

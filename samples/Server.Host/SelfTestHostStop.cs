@@ -200,6 +200,7 @@ internal static partial class Program
     private sealed class HostStopConnection(long id, ITransportSink sink) : IConnection
     {
         public long Id => id;
+        public int MaxFrameSize => int.MaxValue;
         public bool Closed { get; private set; }
         public void Input(Frame frame) => sink.OnData(this, FrameCodec.ToArray(frame));
         public ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct) => ValueTask.CompletedTask;

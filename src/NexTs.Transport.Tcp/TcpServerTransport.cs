@@ -119,6 +119,9 @@ public sealed class TcpServerTransport : ITransport
 
         public long Id { get; }
 
+        // 字节流没有单帧上限：由 FrameAssembler 的 MaxFrameSize 兜底，这里不额外设限。
+        public int MaxFrameSize => int.MaxValue;
+
         public TcpConnection(
             long id, TcpClient client, ITransportSink sink, Action<long> onClosed,
             TlsServerOptions? tls, Action<Exception> onHandshakeError)

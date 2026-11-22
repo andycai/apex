@@ -13,6 +13,13 @@ namespace NexTs.Server;
 public sealed class ServerOptions
 {
     public TimeSpan RpcTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// 帧长度上限，**读与写两侧共用**：超过它的入站帧按畸形帧处理，
+    /// 超过它的出站帧在编码时抛 <see cref="InvalidOperationException"/>（不会发出去让对端断连）。
+    /// 实际生效值是它与连接声明的 <see cref="Transport.IConnection.MaxFrameSize"/> 的较小者——
+    /// KCP 的可靠消息上限（约 148 KB）比这里的默认值小得多，推送超过它的帧会在本端就被拒。
+    /// </summary>
     public int MaxFrameSize { get; init; } = FrameCodec.DefaultMaxFrameSize;
     public bool AutoPong { get; init; } = true;
 

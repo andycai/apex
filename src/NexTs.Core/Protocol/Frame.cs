@@ -69,9 +69,17 @@ public static class FrameCodec
         }
     }
 
-    public static byte[] ToArray(in Frame frame)
+    public static byte[] ToArray(in Frame frame, int maxFrameSize = DefaultMaxFrameSize)
     {
-        var buffer = new byte[GetFrameSize(frame.Payload.Length)];
+        // 读写用同一把尺子：超过上限的帧不该被发出去。发出去的下场不是「对端收到一个大家庭帧」，
+        // 而是对端按非法帧长度断连 —— 症状是「推一条大消息，连接莫名断了」，
+        // 而本端日志里没有任何一条能指到那次发送。
+        int size = GetFrameSize(frame.Payload.Length);
+        if (size > maxFrameSize)
+            throw new InvalidOperationException(
+                $"帧超过长度上限：msgId={frame.MsgId} 帧 {size} 字节，上限 {maxFrameSize} 字节");
+
+        var buffer = new byte[size];
         var span = buffer.AsSpan();
         BinaryPrimitives.WriteInt32LittleEndian(span, BodyHeaderSize + frame.Payload.Length);
         span[4] = (byte)frame.Flags;

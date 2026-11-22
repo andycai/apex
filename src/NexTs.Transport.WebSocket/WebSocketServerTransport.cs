@@ -147,6 +147,9 @@ public sealed class WebSocketServerTransport : ITransport
 
         public long Id { get; }
 
+        // WebSocket 的帧边界由底层承载，写侧没有「单条消息上限」；上限仍由会话的 MaxFrameSize 兜底。
+        public int MaxFrameSize => int.MaxValue;
+
         public WsConnection(long id, System.Net.WebSockets.WebSocket socket, ITransportSink sink, Action<long> onClosed)
         {
             Id = id;

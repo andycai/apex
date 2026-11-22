@@ -167,6 +167,7 @@ internal static partial class Program
         private readonly Channel<Frame> _sent = Channel.CreateBounded<Frame>(16);
         private int _closed;
         public long Id => id;
+        public int MaxFrameSize => int.MaxValue;
         public void Input(Frame frame) => sink.OnData(this, FrameCodec.ToArray(frame));
         public Task<Frame> ReadAsync() => _sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         public ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
