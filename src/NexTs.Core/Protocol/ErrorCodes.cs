@@ -20,6 +20,13 @@ public static class ErrorCodes
     /// <summary>消息号没有注册处理器。</summary>
     public const int NotFound = 404;
 
+    /// <summary>
+    /// 这个玩家不归本节点。客户端应断开并重连到响应里给出的 owner 节点。
+    /// 与 <see cref="Unavailable"/> 分开：503 是「整个节点在停机」，客户端可以直接换一台；
+    /// 而这个玩家的归属是确定的，换到非 owner 节点仍然会被拒。
+    /// </summary>
+    public const int WrongNode = 421;
+
     /// <summary>超过速率限制，客户端应该退避后重试。</summary>
     public const int RateLimited = 429;
 

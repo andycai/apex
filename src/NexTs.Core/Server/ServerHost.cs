@@ -172,6 +172,16 @@ public sealed class ServerOptions
     public TimeSpan SessionTicketLifetime { get; init; } = TimeSpan.FromDays(7);
 
     /// <summary>
+    /// 本节点名。与 <see cref="ClusterNodes"/> 一起启用「玩家归属」判定：已登录的连接如果
+    /// 其 uid 归别的节点，请求一律回 <see cref="ErrorCodes.WrongNode"/>，不在本节点执行。
+    /// 不传 = 单机部署，不判归属（默认行为不变）。
+    /// </summary>
+    public string? NodeId { get; init; }
+
+    /// <summary>集群里的全部节点名（含本节点）。只有 <see cref="NodeId"/> 时等价于单节点集群。</summary>
+    public IReadOnlyList<string> ClusterNodes { get; init; } = Array.Empty<string>();
+
+    /// <summary>
     /// 框架内所有时间读取的唯一入口（限速窗口、去重窗口、Actor 空闲回收）。
     /// 不传用系统时钟；传 <see cref="ManualClock"/> 就能把"过了两分钟"变成一次函数调用。
     /// </summary>
@@ -198,6 +208,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
     private readonly RequestDeduplicator? _dedupe;
+    private readonly PlayerRouter? _ownership;
 
     /// <summary>当前生效的配置。handler 要取时钟与会话票有效期时只能从这里读。</summary>
     public ServerOptions Options => _options;
@@ -212,6 +223,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     /// <summary>uid -> 当前连接，用于推送与断线重连。</summary>
     public PlayerSessionRegistry Players { get; }
+
+    /// <summary>玩家归属判定；未配置 <see cref="ServerOptions.NodeId"/> 时为 null。</summary>
+    public PlayerRouter? Ownership { get; }
 
     public event Action<Exception>? Error;
 
@@ -250,6 +264,14 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                 _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
             : null;
         Router = new MessageRouter();
+        // 只给 NodeId 时就当单节点集群：否则「配了本节点名却什么都没配」会被静默当成不判归属。
+        var cluster = _options.ClusterNodes.Count > 0
+            ? _options.ClusterNodes
+            : _options.NodeId is null ? Array.Empty<string>() : new[] { _options.NodeId };
+        if (_options.NodeId is not null && cluster.Count > 0 && !cluster.Contains(_options.NodeId, StringComparer.Ordinal))
+            throw new ArgumentException($"NodeId「{_options.NodeId}」不在 ClusterNodes 里", nameof(options));
+        _ownership = cluster.Count == 0 && _options.NodeId is null ? null : new PlayerRouter(cluster, _options.NodeId);
+        Ownership = _ownership;
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
             ? null
@@ -580,6 +602,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.Unauthorized,
                         "未认证：请先完成登录").ConfigureAwait(false);
+                return;
+            }
+
+            // 归属闸门：这个 uid 归别的节点时，在本节点执行就会出现「同一个玩家两份可写状态」。
+            // 放在权限闸与去重之前：幂等键在错误的节点上占位，会把发给 owner 的那一份当成重放。
+            if (_ownership is not null && session.UserId != 0 && !_ownership.IsOwnedHere(session.UserId))
+            {
+                var owner = _ownership.OwnerOf(session.UserId);
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.WrongNode,
+                        $"该玩家归节点 {owner}，请重连").ConfigureAwait(false);
+                else
+                    Notice?.Invoke(
+                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：该玩家归节点 {owner}");
                 return;
             }
 

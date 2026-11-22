@@ -672,6 +672,7 @@ internal static partial class Program
         await ActorLifecycleAsync().ConfigureAwait(false);
         await KcpLifecycleAsync().ConfigureAwait(false);
         await KcpConnectionCapAsync().ConfigureAwait(false);
+        await PlayerRoutingAsync().ConfigureAwait(false);
 
         // ── [17] 身份来自服务端签发的令牌，不来自客户端自报的账号 ──
         {
