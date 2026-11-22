@@ -151,6 +151,45 @@ internal static class Soak
     }
 
     /// <summary>
+    /// 纯客户端压测：连一个**已经在别的进程里跑着**的服务端，只量客户端这边的行为。
+    /// 存在的理由只有一个——分配归因。同一进程里量到的「每帧 N 字节」是客户端+服务端合计，
+    /// 拆不开；分成两个进程之后，客户端自报一份，服务端的从 /healthz 的
+    /// allocatedBytes/frames 里取，两边才是可比的数字。
+    /// </summary>
+    public static async Task RunClientAsync(int port, int seconds, int clients, IReadOnlyList<(string Account, string Token)> creds)
+    {
+        if (seconds <= 0) throw new ArgumentOutOfRangeException(nameof(seconds), "时长必须为正数");
+        if (clients <= 0) throw new ArgumentOutOfRangeException(nameof(clients), "连接数必须为正数");
+        if (clients > creds.Count)
+            throw new ArgumentException($"票据不够：{clients} 个连接只有 {creds.Count} 张票", nameof(creds));
+
+        Console.WriteLine($"== NexTs v3 load：{seconds}s / {clients} 连接 → 127.0.0.1:{port} ==");
+        var stats = new Stats();
+        long allocStart = GC.GetTotalAllocatedBytes(precise: true);
+        var duration = TimeSpan.FromSeconds(seconds);
+        using var cts = new CancellationTokenSource();
+        var workers = new List<Task>(clients);
+        for (int i = 0; i < clients; i++)
+        {
+            // 一个连接一张票：同一 uid 的第二次登录会把上一条连接踢掉，
+            // 那样「N 个连接」实际只有 1 个在跑，吞吐与分配都成了假的。
+            var (account, token) = creds[i];
+            workers.Add(Task.Run(() => WorkerAsync(port, account, duration, stats, cts.Token, token)));
+        }
+
+        await Task.WhenAll(workers).ConfigureAwait(false);
+        long allocEnd = GC.GetTotalAllocatedBytes(precise: true);
+        long allocBytes = allocEnd - allocStart;
+        long frames = Math.Max(1, stats.Sent + stats.Received);
+        Console.WriteLine($"  发出 {stats.Sent} / 收到 {stats.Received} / 登录失败 {stats.LoginFailed}");
+        Console.WriteLine($"  吞吐 {stats.Sent / (double)seconds:F0} msg/s");
+        Console.WriteLine($"  客户端分配 {(allocBytes / 1024.0 / 1024.0):F1}MB / 每帧 {(double)allocBytes / frames:F0}B");
+        Program.Check("[66] load 场景所有连接都登录成功", stats.LoginFailed == 0, $"({stats.LoginFailed} 个失败)");
+        Program.Check("[66] load 场景请求不丢帧", stats.Received == stats.Sent,
+            $"(发出 {stats.Sent}，收到 {stats.Received})");
+    }
+
+    /// <summary>
     /// 同一帧连发两次，返回第一次的响应值；并断言第二次没有把状态再改一遍。
     /// 去重表按 (uid, 连接, MsgId, RequestId) 记账，所以两次必须在同一条连接上。
     /// </summary>
@@ -181,13 +220,24 @@ internal static class Soak
 
     /// <summary>一个连接：登录一次，然后在途窗口之内持续发请求，读到响应就记一次延迟。</summary>
     private static async Task WorkerAsync(
-        int port, string account, TimeSpan duration, Stats stats, CancellationToken ct)
+        int port, string account, TimeSpan duration, Stats stats, CancellationToken ct,
+        string? externalToken = null)
     {
         using var conn = new FrameClient(port);
         Frame login;
         try
         {
-            await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, Program.Cred(account)), ct)
+            // 外部票据：跨进程压测时客户端没有签名密钥（密钥在服务进程里随机生成），
+            // 只能拿服务端自己打印的那张。同一进程内（soak）就用本地签的。
+            var loginReq = externalToken is null
+                ? Program.Cred(account)
+                : new LoginReq
+                {
+                    Account = account,
+                    Token = externalToken,
+                    ProtocolVersion = MsgIds.ContractVersion,
+                };
+            await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, loginReq), ct)
                 .ConfigureAwait(false);
             login = await conn.WaitForAsync(
                 f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes", ct).ConfigureAwait(false);

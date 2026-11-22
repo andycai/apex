@@ -90,6 +90,11 @@ internal static partial class Program
         bool tls = Array.IndexOf(args, "--tls") >= 0;
         int soakSeconds = 0;
         int soakClients = 8;
+        // 纯客户端压测（分配归因用）：连一个已经在跑的服务端，自己不算服务端那半。
+        int loadPort = 0;
+        int loadSeconds = 20;
+        int loadClients = 8;
+        string? loadTokens = null;
         for (int i = 0; i + 1 < args.Length; i++)
         {
             if (args[i] == "--mongo") mongo = args[i + 1];
@@ -97,11 +102,32 @@ internal static partial class Program
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--soak") soakSeconds = int.Parse(args[i + 1]);
             if (args[i] == "--soak-clients") soakClients = int.Parse(args[i + 1]);
+            if (args[i] == "--load") loadPort = int.Parse(args[i + 1]);
+            if (args[i] == "--load-seconds") loadSeconds = int.Parse(args[i + 1]);
+            if (args[i] == "--load-clients") loadClients = int.Parse(args[i + 1]);
+            if (args[i] == "--load-tokens") loadTokens = args[i + 1];
         }
 
         // AOT：内存仓储的状态快照必须走 source-gen 元数据。反射式 JSON 在 Native AOT 下被关掉，
         // 而它是在 Actor 提交路径上抛的——表现为「所有经济操作提交失败」而不是一句启动错误。
         InMemoryStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
+
+        // 纯客户端压测：不建服务端，连已经在跑的 --serve 进程。
+        // 票据从服务端日志里抄（密钥在那边随机生成，客户端签不出来），文件每行 account:token。
+        if (loadPort > 0)
+        {
+            if (loadTokens is null) throw new ArgumentException("--load 需要 --load-tokens <文件>", nameof(args));
+            var creds = new List<(string, string)>();
+            foreach (string line in File.ReadAllLines(loadTokens))
+            {
+                int sep = line.IndexOf(':');
+                if (sep > 0) creds.Add((line[..sep], line[(sep + 1)..]));
+            }
+            if (creds.Count == 0) throw new ArgumentException($"票据文件里没有可用行：{loadTokens}", nameof(args));
+            await Soak.RunClientAsync(loadPort, loadSeconds, loadClients, creds).ConfigureAwait(false);
+            Console.WriteLine(_failures == 0 ? "== load 通过 ==" : $"== load 失败：{_failures} 项 ==");
+            return _failures == 0 ? 0 : 1;
+        }
 
         // soak 是时间维度的判据，跑几分钟，所以和主自测分开：它自带一台服务端和一套参数
         if (soakSeconds > 0)
@@ -243,7 +269,11 @@ internal static partial class Program
             // 摘流窗口：给出时间让探针被轮询到、让负载均衡把本节点从池里去掉。
             // 默认 0 = 不等待（本地调试/单机），生产上设 DRAIN_GRACE_MS=5000。
             int graceMs = int.TryParse(Environment.GetEnvironmentVariable("DRAIN_GRACE_MS"), out int g) && g > 0 ? g : 0;
-            foreach (var accountName in new[] { "interop" })
+            // 默认只发一张票（联调装置用）。跨进程压测需要多条连接，每条一个账号——
+            // 同一 uid 再登录会把上一条连接踢掉，所以账号数必须 >= 连接数。
+            string[] accounts = (Environment.GetEnvironmentVariable("SERVE_ACCOUNTS") ?? "interop")
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (var accountName in accounts)
             {
                 Console.WriteLine(
                     $"interop-token={accountName}:{Tokens.Issue(DemoUids.Of(accountName), DateTimeOffset.UtcNow.AddMinutes(30))}");
