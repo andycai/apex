@@ -59,7 +59,7 @@ internal static partial class Program
             InboundQueueCapacity = 64,
             InboundQueueBytes = byteBudget,
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
         });
         server.Notice += text => { lock (notices) notices.Add(text); };
@@ -76,8 +76,8 @@ internal static partial class Program
         try
         {
             flooder = new FrameClient(transport.BoundPort);
-            await flooder.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("byte-budget"))).ConfigureAwait(false);
-            await flooder.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "byte budget login")
+            await flooder.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("byte-budget"))).ConfigureAwait(false);
+            await flooder.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "byte budget login")
                 .ConfigureAwait(false);
 
             var big = Encoding.UTF8.GetBytes(new string('x', frameBytes));
@@ -127,7 +127,7 @@ internal static partial class Program
                 InboundQueueCapacity = 64,
                 InboundQueueBytes = frameBytes / 2,     // 小于一帧：任何一帧都会撞闸
                 RpcTimeout = TimeSpan.FromSeconds(2),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
             });
             var tightNotices = new List<string>();
@@ -144,8 +144,8 @@ internal static partial class Program
             try
             {
                 using var solo = new FrameClient(tightTransport.BoundPort);
-                await solo.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("tight-budget"))).ConfigureAwait(false);
-                await solo.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "tight login")
+                await solo.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("tight-budget"))).ConfigureAwait(false);
+                await solo.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "tight login")
                     .ConfigureAwait(false);
                 await solo.SendAsync(FrameCodec.ToArray(new Frame(FrameFlags.RpcRequest, bigMsgId, 300, big)))
                     .ConfigureAwait(false);
@@ -171,8 +171,8 @@ internal static partial class Program
                 bool usable = true;
                 try
                 {
-                    await next.SendAsync(MakeProto(MsgIds.LoginReq, 2, Cred("after-budget"))).ConfigureAwait(false);
-                    await next.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 2, "after budget login")
+                    await next.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 2, Cred("after-budget"))).ConfigureAwait(false);
+                    await next.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 2, "after budget login")
                         .ConfigureAwait(false);
                 }
                 catch (Exception) { usable = false; }

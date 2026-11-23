@@ -53,7 +53,7 @@ internal static partial class Program
         {
             if (message is string text && text == "push")
             {
-                // 服务端主动推送超过连接承载能力的消息（PushLoginPushAsync 之类的事件推送走的就是这条路）
+                // 服务端主动推送超过连接承载能力的消息（PushLoginAsync 之类的事件推送走的就是这条路）
                 await session.NotifyAsync(72, new string('x', 4000));
                 return null;
             }

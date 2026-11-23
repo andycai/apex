@@ -42,7 +42,7 @@ internal static partial class Program
             {
                 MaxConnections = maxConnections,
                 UnauthenticatedTimeout = TimeSpan.FromSeconds(10),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 MessagePermissions = new Dictionary<int, string> { [MsgIds.BroadcastNotify] = AdminPermission },
                 ActorFactory = (id, clock) => new PlayerActor(
                     id, new InMemoryStateRepository<PlayerState>(), clock),
@@ -75,10 +75,10 @@ internal static partial class Program
                 }
                 using var _ = client;
                 string account = $"tls-{Guid.NewGuid():N}";
-                await client.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred(account))).ConfigureAwait(false);
+                await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred(account))).ConfigureAwait(false);
                 var login = await client.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "tls login").ConfigureAwait(false);
-                var res = LoginRes.Parser.ParseFrom(login.Payload.ToArray());
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "tls login").ConfigureAwait(false);
+                var res = G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray());
                 Check("[45] TLS 上能登录", res.PlayerId != 0, $"(error={res.Error})");
 
                 await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq
@@ -109,7 +109,7 @@ internal static partial class Program
                 int port = transport.BoundPort;
                 using var plain = new TcpClient();
                 await plain.ConnectAsync(IPAddress.Loopback, port).ConfigureAwait(false);
-                await plain.GetStream().WriteAsync(MakeProto(MsgIds.LoginReq, 1, Cred("plain-on-tls")))
+                await plain.GetStream().WriteAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("plain-on-tls")))
                     .ConfigureAwait(false);
 
                 bool shutOut = false;
@@ -201,11 +201,11 @@ internal static partial class Program
                     return;
                 }
                 using var realScope = real;
-                await real.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("after-silent"))).ConfigureAwait(false);
+                await real.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("after-silent"))).ConfigureAwait(false);
                 var login = await real.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "after-silent login").ConfigureAwait(false);
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "after-silent login").ConfigureAwait(false);
                 Check("[45] 握手期的连接不占业务层名额",
-                    LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId != 0);
+                    G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId != 0);
             }
             finally
             {

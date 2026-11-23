@@ -26,7 +26,7 @@ public readonly record struct TokenClaims(long Uid, long SessionId, long IssuedA
 /// 自包含的防篡改令牌：<c>uid.expires.sid.iat.HMAC-SHA256</c>。
 ///
 /// 存在的理由是「客户端声称自己是谁」这件事不能作为身份：
-/// 只凭 LoginReq.account 映射出 uid，任何人发一个 account 就能冒充任何人。
+/// 只凭 C2G_LoginRequest.account 映射出 uid，任何人发一个 account 就能冒充任何人。
 /// 令牌必须由服务端签发，客户端只能转发。
 /// </summary>
 public sealed class SignedToken

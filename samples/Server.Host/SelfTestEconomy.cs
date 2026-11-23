@@ -61,7 +61,7 @@ internal static partial class Program
         var server = new ServerHost(transport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(3),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id, clock) => new PlayerActor(
                 id, repository, clock, persistInterval ?? TimeSpan.FromMinutes(10)),
         });
@@ -75,10 +75,10 @@ internal static partial class Program
 
     private static async Task<long> LoginAsync(FrameClient client, string account, int requestId)
     {
-        await client.SendAsync(MakeProto(MsgIds.LoginReq, requestId, Cred(account))).ConfigureAwait(false);
+        await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, requestId, Cred(account))).ConfigureAwait(false);
         var frame = await client.WaitForAsync(
-            f => f.MsgId == MsgIds.LoginRes && f.RequestId == requestId, "economy login").ConfigureAwait(false);
-        return LoginRes.Parser.ParseFrom(frame.Payload.ToArray()).PlayerId;
+            f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == requestId, "economy login").ConfigureAwait(false);
+        return G2C_LoginResponse.Parser.ParseFrom(frame.Payload.ToArray()).PlayerId;
     }
 
     private static async Task<long> AddCoinsAsync(

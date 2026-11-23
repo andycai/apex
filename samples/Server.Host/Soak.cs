@@ -64,7 +64,7 @@ internal static class Soak
             // 这个名额是用来挡未知扫描器的，不是用来限流压测器的；不显式给的话，
             // 一大批连接同时登录会被默认百分比名额拒掉，看上去像服务捣了。
             MaxUnauthenticatedConnections = clients + 8,
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
         };
 
         await using var server = new ServerHost(transport, options);
@@ -199,8 +199,8 @@ internal static class Soak
     private static async Task<long> AddCoinsTwiceAsync(int port, string account, int reqId, string label)
     {
         using var conn = new FrameClient(port);
-        await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, Program.Cred(account))).ConfigureAwait(false);
-        await conn.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes")
+        await conn.SendAsync(Program.MakeProto(MsgIds.C2G_LoginRequest, 1, Program.Cred(account))).ConfigureAwait(false);
+        await conn.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "G2C_LoginResponse")
             .ConfigureAwait(false);
 
         byte[] frame = Program.MakeProto(MsgIds.AddCoinsReq, reqId, new AddCoinsReq { Delta = 1 });
@@ -237,16 +237,16 @@ internal static class Soak
             // 只能拿服务端自己打印的那张。同一进程内（soak）就用本地签的。
             var loginReq = externalToken is null
                 ? Program.Cred(account)
-                : new LoginReq
+                : new C2G_LoginRequest
                 {
                     Account = account,
                     Token = externalToken,
                     ProtocolVersion = MsgIds.ContractVersion,
                 };
-            await conn.SendAsync(Program.MakeProto(MsgIds.LoginReq, 1, loginReq), ct)
+            await conn.SendAsync(Program.MakeProto(MsgIds.C2G_LoginRequest, 1, loginReq), ct)
                 .ConfigureAwait(false);
             login = await conn.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes", ct).ConfigureAwait(false);
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "G2C_LoginResponse", ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or TimeoutException or System.Net.Sockets.SocketException
                                        or OperationCanceledException)
@@ -260,7 +260,7 @@ internal static class Soak
         }
         // 登录成功之后才接管释放：连接是在 try 里建的，失败路径没有可释放的东西
         using var _conn = conn;
-        long uid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
+        long uid = G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
         var pending = new ConcurrentDictionary<int, long>();
         using var window = new SemaphoreSlim(InFlightWindow, InFlightWindow);

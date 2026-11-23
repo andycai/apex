@@ -35,7 +35,7 @@ internal static partial class Program
     internal static readonly SignedToken Tokens = SignedToken.CreateRandom();
 
     /// <summary>替某个账号签一张票——只有能调它的人（登录服）才能发身份。</summary>
-    internal static LoginReq Cred(string account, TimeSpan? ttl = null)
+    internal static C2G_LoginRequest Cred(string account, TimeSpan? ttl = null)
         => new()
         {
             Account = account,
@@ -153,7 +153,7 @@ internal static partial class Program
         Console.WriteLine("== NexTs v3 自测 ==");
 
         // [0] 契约自检：全部由 proto 注释 @kind / @resp 编译期推导，不是手写常量
-        CheckEq("[0] ResponseOf(LoginReq)", MsgMeta.ResponseOf(MsgIds.LoginReq), MsgIds.LoginRes);
+        CheckEq("[0] ResponseOf(C2G_LoginRequest)", MsgMeta.ResponseOf(MsgIds.C2G_LoginRequest), MsgIds.G2C_LoginResponse);
         CheckEq("[0] KindOf(ChatPush)", MsgMeta.KindOf(MsgIds.ChatPush), MessageKind.Push);
         CheckEq("[0] KindOf(BroadcastNotify)", MsgMeta.KindOf(MsgIds.BroadcastNotify), MessageKind.Notify);
 
@@ -215,7 +215,7 @@ internal static partial class Program
             RpcTimeout = TimeSpan.FromSeconds(2),
             ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200)),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             // 广播影响所有在线玩家，属于管理侧操作：只有 admin 能发
             MessagePermissions = new Dictionary<int, string>
             {
@@ -224,8 +224,8 @@ internal static partial class Program
             // 顶号只发给真在服务的那条：主自测里同一个账号会故意在多条连接上并发压同一个
             // actor（[4] 那几条），打开会把它们互相踢掉，判据就变成在测错误的东西。
             KickDuplicateLogins = serve,
-            DuplicateLoginNotice = _ => new Frame(FrameFlags.Notify, MsgIds.LoginPush, 0,
-                new LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
+            DuplicateLoginNotice = _ => new Frame(FrameFlags.Notify, MsgIds.G2C_LoginPush, 0,
+                new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         };
         var server = new ServerHost(transport, options);
         // 凭据校验器由宿主注入：handler 只认「令牌里的 uid」，不认客户端自报的账号
@@ -332,19 +332,19 @@ internal static partial class Program
         long uid = 0;
         using (var c1 = FrameClient.For(boundPort, clientTransport))
         {
-            // ── 粘包：LoginReq + Heartbeat 一次写入 ──
-            var login = MakeProto(MsgIds.LoginReq, 1,
+            // ── 粘包：C2G_LoginRequest + Heartbeat 一次写入 ──
+            var login = MakeProto(MsgIds.C2G_LoginRequest, 1,
                 Cred(account));
             var hb = FrameCodec.ToArray(
                 new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty));
             await c1.SendAsync(Concat(login, hb)).ConfigureAwait(false);
 
             var loginResp = await c1.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes").ConfigureAwait(false);
-            var lr = LoginRes.Parser.ParseFrom(loginResp.Payload.ToArray());
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "G2C_LoginResponse").ConfigureAwait(false);
+            var lr = G2C_LoginResponse.Parser.ParseFrom(loginResp.Payload.ToArray());
             uid = lr.PlayerId;
-            CheckEq("[1] 粘包 LoginRes.error", lr.Error, ErrorCode.Unspecified);
-            Check("[1] 粘包 LoginRes.player_id 非 0", uid != 0, $"(实际 {uid})");
+            CheckEq("[1] 粘包 G2C_LoginResponse.error", lr.Error, ErrorCode.Unspecified);
+            Check("[1] 粘包 G2C_LoginResponse.player_id 非 0", uid != 0, $"(实际 {uid})");
 
             await c1.WaitForAsync(f => f.IsHeartbeat, "Heartbeat pong").ConfigureAwait(false);
             Check("[1] 心跳 pong 收到", true);
@@ -359,19 +359,19 @@ internal static partial class Program
             }
             catch (OperationCanceledException) { timedOut = true; }
             Check("[1] 等待超时以取消结束而不是崩连接", timedOut);
-            await c1.SendAsync(MakeProto(MsgIds.LoginReq, 21, Cred(account))).ConfigureAwait(false);
+            await c1.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 21, Cred(account))).ConfigureAwait(false);
             await c1.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 21, "超时后仍能收帧").ConfigureAwait(false);
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 21, "超时后仍能收帧").ConfigureAwait(false);
             Check("[1] 超时后连接仍可继续收帧", true);
 
             // ── 半包：第二条请求拆成两段发 ──
-            var login2 = MakeProto(MsgIds.LoginReq, 2,
+            var login2 = MakeProto(MsgIds.C2G_LoginRequest, 2,
                 Cred(account));
             await c1.SendAsync(login2.AsMemory(0, 5).ToArray()).ConfigureAwait(false);
             await Task.Delay(30).ConfigureAwait(false);
             await c1.SendAsync(login2.AsMemory(5).ToArray()).ConfigureAwait(false);
             await c1.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 2, "半包 LoginRes").ConfigureAwait(false);
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 2, "半包 G2C_LoginResponse").ConfigureAwait(false);
             Check("[2] 半包拆帧正常", true);
 
             // ── 推送：@kind notify 不回包，服务端按 uid 推 @kind push 消息 ──
@@ -391,10 +391,10 @@ internal static partial class Program
             for (int k = 0; k < 3; k++)
             {
                 var client = FrameClient.For(boundPort, clientTransport);
-                await client.SendAsync(MakeProto(MsgIds.LoginReq, 300 + k,
+                await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 300 + k,
                     Cred(account))).ConfigureAwait(false);
                 await client.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 300 + k, "burst login")
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 300 + k, "burst login")
                     .ConfigureAwait(false);
                 burstClients.Add(client);
             }
@@ -424,9 +424,9 @@ internal static partial class Program
         // ── 断线重连：新连接登录同账号，Actor 状态还在 ──
         using (var c2 = FrameClient.For(boundPort, clientTransport))
         {
-            await c2.SendAsync(MakeProto(MsgIds.LoginReq, 3,
+            await c2.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 3,
                 Cred(account))).ConfigureAwait(false);
-            await c2.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 3, "重连 LoginRes")
+            await c2.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 3, "重连 G2C_LoginResponse")
                 .ConfigureAwait(false);
             var after = await QueryCoinsAsync(c2, uid, 201).ConfigureAwait(false);
             CheckEq("[5] 重连后 coins", after, 10L);
@@ -502,7 +502,7 @@ internal static partial class Program
             var waiting = rpc.Register(reqId, TimeSpan.FromMilliseconds(150), CancellationToken.None,
                 expectedMsgId: MsgIds.AddCoinsRes);
             bool rejected = false;
-            try { rpc.TryComplete(reqId, MsgIds.LoginRes, new object()); }
+            try { rpc.TryComplete(reqId, MsgIds.G2C_LoginResponse, new object()); }
             catch (RpcProtocolException) { rejected = true; }
             bool stillWaits = false;
             try { await waiting.ConfigureAwait(false); }
@@ -524,7 +524,7 @@ internal static partial class Program
             var drainServer = new ServerHost(drainTransport, new ServerOptions
             {
                 RpcTimeout = TimeSpan.FromSeconds(5),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id, clock) => new PlayerActor(id, drainRepo, clock, TimeSpan.FromMilliseconds(100)),
             });
             drainServer.Serializers.RegisterAll();
@@ -537,10 +537,10 @@ internal static partial class Program
             using (var drainClient = new FrameClient(drainTransport.BoundPort))
             {
                 long duid = DemoUids.Of("drain");
-                await drainClient.SendAsync(MakeProto(MsgIds.LoginReq, 901, Cred("drain")))
+                await drainClient.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 901, Cred("drain")))
                     .ConfigureAwait(false);
                 await drainClient.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 901, "LoginRes").ConfigureAwait(false);
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 901, "G2C_LoginResponse").ConfigureAwait(false);
 
                 await drainClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 902, new AddCoinsReq { Delta = 5 }))
                     .ConfigureAwait(false);
@@ -566,7 +566,7 @@ internal static partial class Program
                 MaxConnections = 1,
                 InboundQueueCapacity = 1,
                 RpcTimeout = TimeSpan.FromSeconds(2),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id2, clock) => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>(), clock),
             });
             slowServer.Error += ex => { lock (slowErrors) slowErrors.Add(ex.Message); };
@@ -582,9 +582,9 @@ internal static partial class Program
             try
             {
                 flooder = new FrameClient(slowTransport.BoundPort);
-                await flooder.SendAsync(MakeProto(MsgIds.LoginReq, 21, Cred("flood")))
+                await flooder.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 21, Cred("flood")))
                     .ConfigureAwait(false);
-                await flooder.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 21, "flood login")
+                await flooder.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 21, "flood login")
                     .ConfigureAwait(false);
                 floodUid = DemoUids.Of("flood");
                 lock (slowErrors)
@@ -650,9 +650,9 @@ internal static partial class Program
                 bool rejoined = true;
                 try
                 {
-                    await next.SendAsync(MakeProto(MsgIds.LoginReq, 22, Cred("next")))
+                    await next.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 22, Cred("next")))
                         .ConfigureAwait(false);
-                    await next.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 22, "next login")
+                    await next.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 22, "next login")
                         .ConfigureAwait(false);
                 }
                 catch (Exception) { rejoined = false; }
@@ -693,7 +693,7 @@ internal static partial class Program
             {
                 MaxConnections = 1,
                 RpcTimeout = TimeSpan.FromSeconds(2),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id2, clock) => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>(), clock),
             });
             capServer.Error += ex => { lock (capErrors) capErrors.Add(ex.Message); };
@@ -704,20 +704,20 @@ internal static partial class Program
 
             using (var first = new FrameClient(capTransport.BoundPort))
             {
-                await first.SendAsync(MakeProto(MsgIds.LoginReq, 11, Cred("cap1")))
+                await first.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 11, Cred("cap1")))
                     .ConfigureAwait(false);
                 await first.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 11, "cap login").ConfigureAwait(false);
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 11, "cap login").ConfigureAwait(false);
 
                 using (var second = new FrameClient(capTransport.BoundPort))
                 {
                     bool rejected = false;
                     try
                     {
-                        await second.SendAsync(MakeProto(MsgIds.LoginReq, 12, Cred("cap2")))
+                        await second.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 12, Cred("cap2")))
                             .ConfigureAwait(false);
                         await second.WaitForAsync(
-                            f => f.MsgId == MsgIds.LoginRes && f.RequestId == 12, "cap2 login")
+                            f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 12, "cap2 login")
                             .ConfigureAwait(false);
                     }
                     catch (Exception) { rejected = true; }
@@ -727,9 +727,9 @@ internal static partial class Program
                 }
 
                 // 拒连不能影响已有的连接
-                await first.SendAsync(MakeProto(MsgIds.LoginReq, 13,
+                await first.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 13,
                     Cred("cap1"))).ConfigureAwait(false);
-                await first.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 13, "cap still alive")
+                await first.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 13, "cap still alive")
                     .ConfigureAwait(false);
                 Check("[14] 拒连不影响已连上的连接", true);
             }
@@ -795,27 +795,27 @@ internal static partial class Program
                     denied is null ? -1 : ErrorPayload.Decode(denied.Value.Payload.Span).Code, (int)ErrorCodes.Unauthorized);
 
                 // ② 伪造令牌：签名不对，登录本身被拒
-                await anon.SendAsync(MakeProto(MsgIds.LoginReq, 42,
-                    new LoginReq { Account = account, Token = "22473.9999999999.AAAA", ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
+                await anon.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 42,
+                    new C2G_LoginRequest { Account = account, Token = "22473.9999999999.AAAA", ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var forged = await TryWaitForAsync(anon,
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 42).ConfigureAwait(false);
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 42).ConfigureAwait(false);
                 CheckEq("[17] 伪造令牌登录被拒",
-                    forged is null ? -1 : (int)LoginRes.Parser.ParseFrom(forged.Value.Payload.ToArray()).Error,
+                    forged is null ? -1 : (int)G2C_LoginResponse.Parser.ParseFrom(forged.Value.Payload.ToArray()).Error,
                     (int)ErrorCode.TokenExpired);
 
                 // ③ 冒名：拿自己的合法令牌，但把 account 改成别人。
                 //    身份只认令牌里的 uid，账号字段不参与鉴权。
                 var mine = Tokens.Issue(9001, DateTimeOffset.UtcNow.AddMinutes(5));
-                await anon.SendAsync(MakeProto(MsgIds.LoginReq, 43,
-                    new LoginReq { Account = account, Token = mine, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
+                await anon.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 43,
+                    new C2G_LoginRequest { Account = account, Token = mine, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var spoof = await TryWaitForAsync(anon,
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 43).ConfigureAwait(false);
-                authUid = spoof is null ? 0 : LoginRes.Parser.ParseFrom(spoof.Value.Payload.ToArray()).PlayerId;
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 43).ConfigureAwait(false);
+                authUid = spoof is null ? 0 : G2C_LoginResponse.Parser.ParseFrom(spoof.Value.Payload.ToArray()).PlayerId;
                 CheckEq("[17] 登录身份取自令牌而非 account 字段", authUid, 9001L);
 
                 // ④ 已认证的连接不能换成另一个 uid
-                await anon.SendAsync(MakeProto(MsgIds.LoginReq, 44,
-                    new LoginReq { Account = account, Token = Cred(account).Token, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
+                await anon.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 44,
+                    new C2G_LoginRequest { Account = account, Token = Cred(account).Token, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var swap = await TryWaitForAsync(anon,
                     f => f.RequestId == 44 && (f.Flags & FrameFlags.Error) != 0).ConfigureAwait(false);
                 Check("[17] 已认证连接不能换 uid", swap is not null,

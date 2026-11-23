@@ -248,7 +248,10 @@ internal static class CodeEmitter
             else if (m.Kind == "notify" || m.Kind == "push")
             {
                 string prefix = m.Kind == "push" ? "Push" : "Send";
-                b.Append("    public static ValueTask ").Append(prefix).Append(m.Name).AppendLine("Async(");
+                string shortName = ShortName(m.Name);
+                // G2C_LoginPush 已经是「推送」，再加 Push 前缀就变成 PushLoginPushAsync
+                if (m.Kind == "push") shortName = TrimSuffix(shortName, "Push");
+                b.Append("    public static ValueTask ").Append(prefix).Append(shortName).AppendLine("Async(");
                 b.Append("        this Session session, ").Append(type).AppendLine(" message,");
                 b.AppendLine("        CancellationToken ct = default)");
                 b.Append("        => session.NotifyAsync(MsgIds.").Append(m.Name)
@@ -259,8 +262,26 @@ internal static class CodeEmitter
         return b.ToString();
     }
 
-    private static string CallName(string name)
-        => (name.EndsWith("Req", StringComparison.Ordinal) ? name.Substring(0, name.Length - 3) : name) + "Async";
+    // 对外的方法名去掉协议命名里的方向前缀与角色后缀：
+    //   C2G_LoginRequest / G2C_LoginResponse → LoginAsync
+    //   C2G_GetProfileReq                    → GetProfileAsync（历史 Demo 段的 Req/Res 后缀）
+    //   G2C_ChatPush（push）                 → PushChatAsync
+    // 消息类型名本身不改：它同时是 proto 类型与 MsgIds 常量，改名要动契约。
+    private static string ShortName(string name)
+    {
+        if (name.StartsWith("C2G_", StringComparison.Ordinal) ||
+            name.StartsWith("G2C_", StringComparison.Ordinal))
+            name = name.Substring(4);
+        name = TrimSuffix(TrimSuffix(name, "Request"), "Req");
+        return TrimSuffix(TrimSuffix(name, "Response"), "Res");
+    }
+
+    private static string TrimSuffix(string value, string suffix)
+        => value.EndsWith(suffix, StringComparison.Ordinal)
+            ? value.Substring(0, value.Length - suffix.Length)
+            : value;
+
+    private static string CallName(string name) => ShortName(name) + "Async";
 
     private static string EmitHandlerRegistration(
         ContractSpec spec,

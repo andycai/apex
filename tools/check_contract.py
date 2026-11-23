@@ -27,10 +27,10 @@ VALID_KINDS = {"rpc_req", "rpc_resp", "notify", "push", "internal"}
 
 # 契约所有权在游戏端：这些消息的形状以那份 proto 为准，这里只是对端副本。
 # 键是双方共用的消息名，值不重要（只为可读）。
-GAME_OWNED_MESSAGES = ("LoginReq", "LoginRes")
-# 号表侧的归属：号值、角色、应答号同样以游戏端为准。LoginPush 只出现在号表里，
+GAME_OWNED_MESSAGES = ("C2G_LoginRequest", "G2C_LoginResponse")
+# 号表侧的归属：号值、角色、应答号同样以游戏端为准。G2C_LoginPush 只出现在号表里，
 # 不在上面那张 message 名单里，得单独列。
-GAME_OWNED_IDS = GAME_OWNED_MESSAGES + ("LoginPush",)
+GAME_OWNED_IDS = GAME_OWNED_MESSAGES + ("G2C_LoginPush",)
 GAME_OWNED_ENUMS = ("ErrorCode",)
 
 # 两仓并列检出的默认位置；不在这个布局下用环境变量指过去。
@@ -192,7 +192,7 @@ def compare_ids(errors: list[str], notes: list[str], ids: dict[str, int],
                 proto: dict[str, dict[str, str | None]]) -> None:
     """与游戏端 msg_id.json 比对号值、角色与应答号。缺那仓时明确 skip。
 
-    只比形状是不够的：两侧的 `LoginReq` 字段一致、号值却差一位，症状是「请求没人应」，
+    只比形状是不够的：两侧的 `C2G_LoginRequest` 字段一致、号值却差一位，症状是「请求没人应」，
     既不报错也不会让任何东西变红。角色与应答号同理——`rpc_req` 被改成 `push` 之后，
     服务端会等一个永远不来的应答。
     """
@@ -273,7 +273,7 @@ def check_ranges(errors: list[str], ids: dict[str, int], spec: dict,
             errors.append(f"{name}={value} 不在任何号段内（可用号段见 msg_ids.json 的 ranges）")
             continue
         # 归属校验：消息声明的 @range 必须正是这个编号落进去的那一段。
-        # 只校验「落在某段里」抓不到「把 LoginReq 塞进 Quest 段」——那不会撞重号，但语义已经错位。
+        # 只校验「落在某段里」抓不到「把 C2G_LoginRequest 塞进 Quest 段」——那不会撞重号，但语义已经错位。
         meta = proto.get(name)
         if meta is None:
             continue  # extra_ids（热更示范消息）不在 .proto 里，没有 @range 可查

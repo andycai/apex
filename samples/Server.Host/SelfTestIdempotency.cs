@@ -27,7 +27,7 @@ internal static partial class Program
             var dupServer = new ServerHost(dupTransport, new ServerOptions
             {
                 RpcTimeout = TimeSpan.FromSeconds(2),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 RequestDeduplicationWindow = window,
                 ActorFactory = (id3, clock) => new PlayerActor(id3, dupRepo, clock, TimeSpan.FromMilliseconds(60)),
             });
@@ -38,10 +38,10 @@ internal static partial class Program
             long replayUid;
             using (var dup = new FrameClient(dupTransport.BoundPort))
             {
-                await dup.SendAsync(MakeProto(MsgIds.LoginReq, 70, Cred("replay"))).ConfigureAwait(false);
+                await dup.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 70, Cred("replay"))).ConfigureAwait(false);
                 var login = await dup.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 70, "replay login").ConfigureAwait(false);
-                replayUid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 70, "replay login").ConfigureAwait(false);
+                replayUid = G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
                 var payload = new AddCoinsReq { Delta = 1 };
                 await dup.SendAsync(MakeProto(MsgIds.AddCoinsReq, 71, payload)).ConfigureAwait(false);
@@ -84,7 +84,7 @@ internal static partial class Program
         var rcServer = new ServerHost(rcTransport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id4, clock) => new PlayerActor(id4, rcRepo, clock, TimeSpan.FromMilliseconds(60)),
         });
         rcServer.Serializers.RegisterAll();
@@ -95,10 +95,10 @@ internal static partial class Program
         for (int round = 0; round < 2; round++)
         {
             using var rc = new FrameClient(rcTransport.BoundPort);
-            await rc.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("reconnect"))).ConfigureAwait(false);
+            await rc.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("reconnect"))).ConfigureAwait(false);
             var login = await rc.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "rc login").ConfigureAwait(false);
-            rcUid = LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "rc login").ConfigureAwait(false);
+            rcUid = G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
 
             // 两条连接都用 RequestId = 2 发同一条 +1：这是两次真实的加币
             await rc.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
@@ -118,7 +118,7 @@ internal static partial class Program
         var exServer = new ServerHost(exTransport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id7, clock) => new PlayerActor(id7, new InMemoryStateRepository<PlayerState>(), clock),
         });
         exServer.Error += _ => { };
@@ -130,9 +130,9 @@ internal static partial class Program
 
         using (var exClient = new FrameClient(exTransport.BoundPort))
         {
-            await exClient.SendAsync(MakeProto(MsgIds.LoginReq, 80, Cred("explode"))).ConfigureAwait(false);
+            await exClient.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 80, Cred("explode"))).ConfigureAwait(false);
             await exClient.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 80, "ex login").ConfigureAwait(false);
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 80, "ex login").ConfigureAwait(false);
 
             await exClient.SendAsync(MakeProto(MsgIds.AddCoinsReq, 81, new AddCoinsReq { Delta = 1 }))
                 .ConfigureAwait(false);

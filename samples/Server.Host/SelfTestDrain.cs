@@ -41,7 +41,7 @@ internal static partial class Program
         await using (var dServer = new ServerHost(dTransport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(5),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id, clock) => new PlayerActor(id, dRepo, clock, TimeSpan.FromMilliseconds(100)),
         }))
         {
@@ -50,8 +50,8 @@ internal static partial class Program
             await dServer.StartAsync().ConfigureAwait(false);
 
             using var first = new FrameClient(dTransport.BoundPort);
-            await first.SendAsync(MakeProto(MsgIds.LoginReq, 930, Cred("drained"))).ConfigureAwait(false);
-            await first.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 930, "LoginRes")
+            await first.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 930, Cred("drained"))).ConfigureAwait(false);
+            await first.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 930, "G2C_LoginResponse")
                 .ConfigureAwait(false);
 
             dServer.BeginDraining();
@@ -83,7 +83,7 @@ internal static partial class Program
         var drainServer = new ServerHost(drainTransport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(5),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id, clock) => new PlayerActor(id, drainRepo, clock, TimeSpan.FromMilliseconds(100)),
         });
         drainServer.Serializers.RegisterAll();
@@ -95,8 +95,8 @@ internal static partial class Program
         long drainUid = DemoUids.Of("drain2");
         using (var client = new FrameClient(drainTransport.BoundPort))
         {
-            await client.SendAsync(MakeProto(MsgIds.LoginReq, 932, Cred("drain2"))).ConfigureAwait(false);
-            await client.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 932, "LoginRes")
+            await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 932, Cred("drain2"))).ConfigureAwait(false);
+            await client.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 932, "G2C_LoginResponse")
                 .ConfigureAwait(false);
             await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 933, new AddCoinsReq { Delta = 7 }))
                 .ConfigureAwait(false);
@@ -116,8 +116,8 @@ internal static partial class Program
         try
         {
             using var probe = new FrameClient(port);
-            await probe.SendAsync(MakeProto(MsgIds.LoginReq, reqId, Cred(account))).ConfigureAwait(false);
-            await probe.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == reqId, "LoginRes")
+            await probe.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, reqId, Cred(account))).ConfigureAwait(false);
+            await probe.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == reqId, "G2C_LoginResponse")
                 .WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             return true;
         }

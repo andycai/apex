@@ -31,7 +31,7 @@ internal static partial class Program
                 UnauthenticatedTimeout = TimeSpan.Zero,   // 只让空闲这一条闸开火
                 PartialFrameTimeout = TimeSpan.Zero,
                 ConnectionSweepInterval = TimeSpan.FromMilliseconds(50),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id, clock) => new PlayerActor(
                     id, new InMemoryStateRepository<PlayerState>(), clock),
             });
@@ -48,11 +48,11 @@ internal static partial class Program
                 // 一条登录后就不说话的连接：应当被空闲超时清掉
                 using (var silent = new FrameClient(port))
                 {
-                    await silent.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("idle-silent"))).ConfigureAwait(false);
+                    await silent.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("idle-silent"))).ConfigureAwait(false);
                     var login = await silent.WaitForAsync(
-                        f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "idle login").ConfigureAwait(false);
+                        f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "idle login").ConfigureAwait(false);
                     Check("[51] 登录成功（不受空闲超时影响）",
-                        LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId != 0);
+                        G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId != 0);
 
                     bool closedByServer = false;
                     using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
@@ -71,8 +71,8 @@ internal static partial class Program
 
                 // 一条一直在发心跳的连接：同一段时间内不该被误杀
                 using var alive = new FrameClient(port);
-                await alive.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("idle-alive"))).ConfigureAwait(false);
-                await alive.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "alive login")
+                await alive.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("idle-alive"))).ConfigureAwait(false);
+                await alive.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "alive login")
                     .ConfigureAwait(false);
                 var heartbeat = FrameCodec.ToArray(new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty));
                 for (int i = 0; i < 8; i++)
@@ -103,7 +103,7 @@ internal static partial class Program
                 UnauthenticatedTimeout = TimeSpan.Zero,   // 只让「名额」这一条闸开火
                 PartialFrameTimeout = TimeSpan.Zero,
                 ConnectionSweepInterval = TimeSpan.FromMilliseconds(50),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id, clock) => new PlayerActor(
                     id, new InMemoryStateRepository<PlayerState>(), clock),
             });
@@ -135,8 +135,8 @@ internal static partial class Program
                 Check("[52] 拒绝未认证连接留下可观测信号", noticeHit, $"({string.Join(" | ", notices)})");
 
                 // 第一条完成登录：名额从「未认证」换回普通，新的连接应该能进来
-                await first.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("budget-login"))).ConfigureAwait(false);
-                await first.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "budget login")
+                await first.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("budget-login"))).ConfigureAwait(false);
+                await first.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "budget login")
                     .ConfigureAwait(false);
                 await Task.Delay(200).ConfigureAwait(false);
                 using (var fourth = new TcpClient())

@@ -16,9 +16,9 @@
     "Hot": [19000, 19999]
   },
   "proto_messages": [
-    { "id": "11001", "name": "LoginReq" },
-    { "id": "11002", "name": "LoginRes" },
-    { "id": "11003", "name": "LoginPush" },
+    { "id": "11001", "name": "C2G_LoginRequest" },
+    { "id": "11002", "name": "G2C_LoginResponse" },
+    { "id": "11003", "name": "G2C_LoginPush" },
     { "id": "18001", "name": "ChatPush" },
     { "id": "18002", "name": "GetProfileReq" },
     { "id": "18003", "name": "GetProfileRes" },

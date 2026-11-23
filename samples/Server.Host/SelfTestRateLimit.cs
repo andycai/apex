@@ -23,7 +23,7 @@ internal static partial class Program
         var rateServer = new ServerHost(rateTransport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             MessagesPerSecondPerConnection = 2,
             MessageBurst = 2,
             ActorFactory = (id2, clock) => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>(), clock),
@@ -35,9 +35,9 @@ internal static partial class Program
         using (var spam = new FrameClient(rateTransport.BoundPort))
         {
             // 登录本身也吃一个令牌（桶容量 2）
-            await spam.SendAsync(MakeProto(MsgIds.LoginReq, 50, Cred("spam"))).ConfigureAwait(false);
+            await spam.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 50, Cred("spam"))).ConfigureAwait(false);
             await spam.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 50, "rate login").ConfigureAwait(false);
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 50, "rate login").ConfigureAwait(false);
 
             int throttled = 0, answered = 0;
             for (int i = 0; i < 8; i++)

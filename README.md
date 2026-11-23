@@ -62,10 +62,10 @@ samples/Server.Host/             完整装配 + 端到端自测
 ## 契约写法
 
 ```proto
-// @kind rpc_req @resp LoginRes @range Login
-message LoginReq { string account = 1; string token = 2; string app_version = 3; int32 protocol_version = 4; }
+// @kind rpc_req @resp G2C_LoginResponse @range Login
+message C2G_LoginRequest { string account = 1; string token = 2; string app_version = 3; int32 protocol_version = 4; }
 // @kind rpc_resp @range Login
-message LoginRes { string session = 1; int64 player_id = 2; ErrorCode error = 3; }
+message G2C_LoginResponse { string session = 1; int64 player_id = 2; ErrorCode error = 3; }
 // @kind push @range Demo
 message ChatPush { string text = 1; }
 ```
@@ -74,7 +74,7 @@ message ChatPush { string text = 1; }
 {
   "contract_version": 1,
   "ranges": { "System": [10000, 10999], "Login": [11000, 11999], "Demo": [18000, 18999] },
-  "proto_messages": [ { "id": "11001", "name": "LoginReq" }, ... ]
+  "proto_messages": [ { "id": "11001", "name": "C2G_LoginRequest" }, ... ]
 }
 ```
 
@@ -84,13 +84,13 @@ message ChatPush { string text = 1; }
 
 编号按十进制写，且必须落在 `ranges` 声明的号段内——`check_contract.py` 会拒绝越段编号与重叠号段，「新消息随手用个没人用过的号」这种漂移当场变红。号段是**跨仓共用**的：`Login 11000-11999` 在游戏端与这里指同一批号，`Demo 18000-18999` 是服务端示范消息的私有段。
 
-单看「编号落在某段里」还不够：把 `LoginReq` 塞进 Quest 段不会撞重号，语义却已经错位。所以每条 message 还要用 `@range <段名>` 声明归属，校验器会比对「声明的段」与「编号实际落进去的段」。
+单看「编号落在某段里」还不够：把 `C2G_LoginRequest` 塞进 Quest 段不会撞重号，语义却已经错位。所以每条 message 还要用 `@range <段名>` 声明归属，校验器会比对「声明的段」与「编号实际落进去的段」。
 
 `contract_version` 进登录握手：客户端带上它，服务端版本不符就拒绝并说明双方版本，避免「连得上但字段全错」。
 
 ### 会话票绑在第几次登录上
 
-`LoginRes.session` 里那张票是 `uid.expires.sid.mac` 四段：`sid == 0` 是登录票（换一次登录），非 0 是会话票（断线重连拿它静默重登）。会话票只认这个账号**当前那一代** `sid`：重新登录会换一代，旧票当场作废。
+`G2C_LoginResponse.session` 里那张票是 `uid.expires.sid.mac` 四段：`sid == 0` 是登录票（换一次登录），非 0 是会话票（断线重连拿它静默重登）。会话票只认这个账号**当前那一代** `sid`：重新登录会换一代，旧票当场作废。
 
 所以撤销不需要撤销表——换一代一个整数就够了。绑连接 id 听起来更紧，但重连拿到的是新连接，那样会话票正好在最需要它的时候失效。三段老票（没有 `sid`）一律不认：那就是一张没有身份挂钩的长效票，正是要堵的那个口子。
 
@@ -98,7 +98,7 @@ message ChatPush { string text = 1; }
 
 ### 登录契约的所有权在游戏端
 
-`LoginReq` / `LoginRes` / `ErrorCode` 是游戏（`next` 仓库）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 会逐项比对：消息字段形状、枚举值，以及号表里的号值、角色（`kind`）与应答号（`resp`）；单独检出 `nexts` 时它明确打印 skip 并给原因。这是「配错不会让任何东西变红，只会让请求超时」的对策。
+`C2G_LoginRequest` / `G2C_LoginResponse` / `ErrorCode` 是游戏（`next` 仓库）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 会逐项比对：消息字段形状、枚举值，以及号表里的号值、角色（`kind`）与应答号（`resp`）；单独检出 `nexts` 时它明确打印 skip 并给原因。这是「配错不会让任何东西变红，只会让请求超时」的对策。
 
 | 诊断 | 含义 |
 |---|---|
@@ -134,15 +134,15 @@ server.Middlewares.Add(new LoggingMiddleware());
 server.HotReload.LoadModules(HotReloadModules.CreateAll()); // 生成：显式 new 模块
 
 // handler 只需写 MsgId，响应类型与配对全自动
-[MessageHandler(MsgIds.LoginReq)]
-public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
+[MessageHandler(MsgIds.C2G_LoginRequest)]
+public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_LoginResponse>
 {
-    public override async ValueTask<LoginRes> HandleAsync(Session s, LoginReq req, CancellationToken ct)
-        => new LoginRes { PlayerId = 42 };
+    public override async ValueTask<G2C_LoginResponse> HandleAsync(Session s, C2G_LoginRequest req, CancellationToken ct)
+        => new G2C_LoginResponse { PlayerId = 42 };
 }
 
 // 发消息不再手写 MsgId + FrameFlags
-var resp = await session.LoginAsync(new LoginReq { Account = "tom" });
+var resp = await session.LoginAsync(new C2G_LoginRequest { Account = "tom" });
 await session.PushChatPushAsync(new ChatPush { Text = "hi" });
 // 客户端侧构造帧：MsgMeta.DefaultFlags(MsgIds.AddCoinsReq)
 ```

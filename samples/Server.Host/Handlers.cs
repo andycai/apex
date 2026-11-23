@@ -16,10 +16,10 @@ internal static class ActorsOf
 }
 
 // v3：attribute 只写 MsgId。ResponseMsgId 由生成器从 proto 注释 @resp 推导（MsgMeta.ResponseOf），
-//     返回类型 LoginRes 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
+//     返回类型 G2C_LoginResponse 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
 //     写错 MsgId / 泛型 / 响应配对，生成器直接报 NXT006~NXT008，编译不过。
-[MessageHandler(MsgIds.LoginReq)]
-public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
+[MessageHandler(MsgIds.C2G_LoginRequest)]
+public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_LoginResponse>
 {
     /// <summary>
     /// 凭据校验器由宿主注入（示例用 SignedToken）。返回 uid 与会话 id：
@@ -44,7 +44,7 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
     /// </summary>
     public static Func<long, IReadOnlyCollection<string>>? PermissionsOfUid { get; set; }
 
-    public override async ValueTask<LoginRes> HandleAsync(Session session, LoginReq req, CancellationToken ct)
+    public override async ValueTask<G2C_LoginResponse> HandleAsync(Session session, C2G_LoginRequest req, CancellationToken ct)
     {
         var verify = VerifyCredential
             ?? throw new InvalidOperationException("宿主未配置凭据校验器（LoginHandler.VerifyCredential）");
@@ -54,14 +54,14 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
         {
             Console.WriteLine(
                 $"[handler] 拒绝登录：protocol_version={req.ProtocolVersion}，本端 {MsgIds.ContractVersion}，account={req.Account}");
-            return new LoginRes { Error = ErrorCode.InvalidRequest };
+            return new G2C_LoginResponse { Error = ErrorCode.InvalidRequest };
         }
 
         TokenClaims claims = verify(req.Token);
         // 失败走业务错误字段（ErrorCode.TokenExpired），不是框架 401：
         // 「令牌被拒」是登录业务能表达的状态，客户端据此提示重新授权；
         // 框架层 401 留给「没登录就发业务消息」那种闸门拒绝。
-        if (claims.Uid == 0) return new LoginRes { Error = ErrorCode.TokenExpired };
+        if (claims.Uid == 0) return new G2C_LoginResponse { Error = ErrorCode.TokenExpired };
 
         // 已认证的连接不能换成另一个 uid。框架也会拒，但必须在这里先拒：
         // 下面两步有副作用（推进会话代、累加 LoginCount），
@@ -70,7 +70,7 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
         {
             Console.WriteLine(
                 $"[handler] 拒绝换号登录：连接已认证为 uid={session.UserId}，令牌是 uid={claims.Uid}");
-            // 抛而不是回 LoginRes：换号是协议违规，不是「登录业务失败」，
+            // 抛而不是回 G2C_LoginResponse：换号是协议违规，不是「登录业务失败」，
             // 客户端需要的是框架层的 401（这条连接的既有身份不能被悄悄改写）。
             throw new UnauthenticatedException("已认证的连接不能换成另一个 uid");
         }
@@ -88,7 +88,7 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
             {
                 Console.WriteLine(
                     $"[handler] 拒绝续会话：uid={claims.Uid} 的会话票已失效（session={claims.SessionId}）");
-                return new LoginRes { Error = ErrorCode.TokenExpired };
+                return new G2C_LoginResponse { Error = ErrorCode.TokenExpired };
             }
 
             sessionId = claims.SessionId;
@@ -119,7 +119,7 @@ public sealed class LoginHandler : MessageHandlerBase<LoginReq, LoginRes>
             ?? throw new InvalidOperationException("宿主未配置会话票签发器（LoginHandler.IssueSession）");
         Console.WriteLine(
             $"[handler] login account={req.Account} uid={uid} session={sessionId} app_version={req.AppVersion} protocol_version={req.ProtocolVersion}");
-        return new LoginRes { PlayerId = uid, Session = issue(uid, sessionId, expiresAt) };
+        return new G2C_LoginResponse { PlayerId = uid, Session = issue(uid, sessionId, expiresAt) };
     }
 }
 
@@ -177,8 +177,8 @@ public sealed class BroadcastHandler : MessageHandlerBase<BroadcastNotify>
         foreach (var uid in session.Server.Players.Uids)
         {
             if (session.Server.Players.TryGet(uid, out var target) && target is not null)
-                // 生成的 PushChatPushAsync：@kind push，自动带 MsgIds.ChatPush + Notify 标志
-                await target.PushChatPushAsync(
+                // 生成的 PushChatAsync：@kind push，自动带 MsgIds.ChatPush + Notify 标志
+                await target.PushChatAsync(
                     new ChatPush { Text = msg.Text, FromUid = uid }, ct).ConfigureAwait(false);
         }
         return null;

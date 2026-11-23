@@ -1,4 +1,4 @@
-// 自测片段 —— [54] 顶号：同账号重新登录时，旧连接必须先收到 LoginPush(Kicked) 再断。
+// 自测片段 —— [54] 顶号：同账号重新登录时，旧连接必须先收到 G2C_LoginPush(Kicked) 再断。
 //
 // 为什么是这个次序：直接关连接，客户端只会看到一次断线，把它当成网络抖动自动重连，
 // 于是两台设备来回互踢，而玩家看到的现象只是「一直在重连」。先推后断，客户端才知道
@@ -31,13 +31,13 @@ internal static partial class Program
         await using var host = new ServerHost(transport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             ActorFactory = (id, clock) => new PlayerActor(id, repo, clock, TimeSpan.FromMilliseconds(60)),
             KickDuplicateLogins = true,
-            // core 不认识 LoginPush（契约层），这一帧由宿主给出
-            DuplicateLoginNotice = _ => new Frame(FrameFlags.Notify, MsgIds.LoginPush, 0,
-                new LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
+            // core 不认识 G2C_LoginPush（契约层），这一帧由宿主给出
+            DuplicateLoginNotice = _ => new Frame(FrameFlags.Notify, MsgIds.G2C_LoginPush, 0,
+                new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         });
         host.Notice += text => notices.Add(text);
         host.Serializers.RegisterAll();
@@ -56,15 +56,15 @@ internal static partial class Program
         Frame? kick = null;
         try
         {
-            kick = await laptop.WaitForAsync(f => f.MsgId == MsgIds.LoginPush, "LoginPush").ConfigureAwait(false);
+            kick = await laptop.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginPush, "G2C_LoginPush").ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is EndOfStreamException or OperationCanceledException) { }
 
-        Check("[54] 旧连接先收到 LoginPush 而不是直接断",
+        Check("[54] 旧连接先收到 G2C_LoginPush 而不是直接断",
             kick is not null, $"({kick?.MsgId.ToString() ?? "没有收到推送"})");
         if (kick is { } notice)
             CheckEq("[54] 顶号原因是被踢下线",
-                LoginPush.Parser.ParseFrom(notice.Payload.ToArray()).Error, ErrorCode.Kicked);
+                G2C_LoginPush.Parser.ParseFrom(notice.Payload.ToArray()).Error, ErrorCode.Kicked);
 
         // 然后才断开：读到 0 字节（先断的话上面的推送永远到不了）
         Exception? after = null;
@@ -90,7 +90,7 @@ internal static partial class Program
         await using var quiet = new ServerHost(quietTransport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             ActorFactory = (id, clock) => new PlayerActor(id, repo, clock, TimeSpan.FromMilliseconds(60)),
             KickDuplicateLogins = true,
@@ -109,19 +109,19 @@ internal static partial class Program
         CheckEq("[54] 未配通知时账号同样只留一条连接", quiet.Players.Count, 1);
     }
 
-    /// <summary>用一条已有连接登录，返回 LoginRes。登录票当场签发：本用例只关心连接归属。</summary>
-    private static async Task<LoginRes> LoginOnAsync(FrameClient client, string account, long uid)
+    /// <summary>用一条已有连接登录，返回 G2C_LoginResponse。登录票当场签发：本用例只关心连接归属。</summary>
+    private static async Task<G2C_LoginResponse> LoginOnAsync(FrameClient client, string account, long uid)
     {
         long requestId = Interlocked.Increment(ref _duplicateLoginRequestId);
-        await client.SendAsync(MakeProto(MsgIds.LoginReq, (int)requestId, new LoginReq
+        await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, (int)requestId, new C2G_LoginRequest
         {
             Account = account,
             Token = Tokens.Issue(uid, DateTimeOffset.UtcNow.AddMinutes(10)),
             ProtocolVersion = MsgIds.ContractVersion,
         })).ConfigureAwait(false);
         var frame = await client.WaitForAsync(
-            f => f.MsgId == MsgIds.LoginRes && f.RequestId == requestId, "LoginRes").ConfigureAwait(false);
-        return LoginRes.Parser.ParseFrom(frame.Payload.ToArray());
+            f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == requestId, "G2C_LoginResponse").ConfigureAwait(false);
+        return G2C_LoginResponse.Parser.ParseFrom(frame.Payload.ToArray());
     }
 
     private static long _duplicateLoginRequestId;

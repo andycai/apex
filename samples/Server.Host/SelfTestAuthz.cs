@@ -26,7 +26,7 @@ internal static partial class Program
         var server = new ServerHost(transport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
             // 示范宿主里广播与读档本来只该给运营/后台用，这里刻意把两者都钉成 admin
             MessagePermissions = new Dictionary<int, string>
@@ -50,13 +50,13 @@ internal static partial class Program
                 uid == adminUid ? new[] { "admin" } : Array.Empty<string>();
 
             admin = new FrameClient(transport.BoundPort);
-            await admin.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("perm-admin"))).ConfigureAwait(false);
-            await admin.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "admin login")
+            await admin.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("perm-admin"))).ConfigureAwait(false);
+            await admin.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "admin login")
                 .ConfigureAwait(false);
 
             player = new FrameClient(transport.BoundPort);
-            await player.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("perm-player"))).ConfigureAwait(false);
-            await player.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "player login")
+            await player.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("perm-player"))).ConfigureAwait(false);
+            await player.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "player login")
                 .ConfigureAwait(false);
 
             // ① rpc_req 越权：必须拿到 403，而不是「照做但没人告诉你」

@@ -31,7 +31,7 @@ internal static partial class Program
                 UnauthenticatedTimeout = TimeSpan.FromMilliseconds(400),
                 PartialFrameTimeout = TimeSpan.FromMilliseconds(400),
                 ConnectionSweepInterval = TimeSpan.FromMilliseconds(50),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id, clock) => new PlayerActor(
                     id, new InMemoryStateRepository<PlayerState>(), clock),
             });
@@ -73,10 +73,10 @@ internal static partial class Program
 
                 // 名额必须真的还回来了：上限 1 的服务器上还能再登录一次
                 using var real = new FrameClient(port);
-                await real.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("slot-back"))).ConfigureAwait(false);
+                await real.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("slot-back"))).ConfigureAwait(false);
                 var login = await real.WaitForAsync(
-                    f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "slot-back login").ConfigureAwait(false);
-                Check("[42] 超时断开后名额归还", LoginRes.Parser.ParseFrom(login.Payload.ToArray()).PlayerId != 0);
+                    f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "slot-back login").ConfigureAwait(false);
+                Check("[42] 超时断开后名额归还", G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId != 0);
 
                 // 已认证的连接不受未认证截止时间影响：等过 3 个超时周期照样能做业务
                 await Task.Delay(1500).ConfigureAwait(false);
@@ -100,7 +100,7 @@ internal static partial class Program
                 UnauthenticatedTimeout = TimeSpan.Zero,        // 只让半包这一条闸开火
                 PartialFrameTimeout = TimeSpan.FromMilliseconds(400),
                 ConnectionSweepInterval = TimeSpan.FromMilliseconds(50),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id, clock) => new PlayerActor(
                     id, new InMemoryStateRepository<PlayerState>(), clock),
             });
@@ -114,8 +114,8 @@ internal static partial class Program
             {
                 using var client = new FrameClient(transport.BoundPort);
                 // 先正常登录，证明这条连接本身是好的——否则「被断开」可能只是登录失败
-                await client.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("half-frame"))).ConfigureAwait(false);
-                await client.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "half login")
+                await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("half-frame"))).ConfigureAwait(false);
+                await client.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "half login")
                     .ConfigureAwait(false);
 
                 // 只发一帧的前 6 个字节（帧头都没凑齐），然后停住
@@ -148,7 +148,7 @@ internal static partial class Program
                 UnauthenticatedTimeout = TimeSpan.Zero,
                 PartialFrameTimeout = TimeSpan.FromMilliseconds(400),
                 ConnectionSweepInterval = TimeSpan.FromMilliseconds(50),
-                AnonymousMsgIds = new[] { MsgIds.LoginReq },
+                AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
                 ActorFactory = (id, clock) => new PlayerActor(
                     id, new InMemoryStateRepository<PlayerState>(), clock),
             });
@@ -161,8 +161,8 @@ internal static partial class Program
             try
             {
                 using var client = new FrameClient(transport.BoundPort);
-                await client.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred("slow-sender"))).ConfigureAwait(false);
-                await client.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "slow login")
+                await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("slow-sender"))).ConfigureAwait(false);
+                await client.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "slow login")
                     .ConfigureAwait(false);
 
                 // 一帧切成 10 片、每片间隔 100ms：总耗时 1s，远大于 400ms 的半包超时，
@@ -204,7 +204,7 @@ internal static partial class Program
             // 总数足够：要看的是「未认证」那一档，不是 MaxConnections 本身
             MaxConnections = clients + 8,
             UnauthenticatedTimeout = TimeSpan.FromSeconds(30),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorFactory = (id, clock) => new PlayerActor(
                 id, new InMemoryStateRepository<PlayerState>(), clock),
         });
@@ -233,10 +233,10 @@ internal static partial class Program
                     {
                         try
                         {
-                            await conn.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred($"storm-{n}"))).ConfigureAwait(false);
+                            await conn.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred($"storm-{n}"))).ConfigureAwait(false);
                             var res = await conn.WaitForAsync(
-                                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes").ConfigureAwait(false);
-                            return LoginRes.Parser.ParseFrom(res.Payload.ToArray()).PlayerId != 0;
+                                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "G2C_LoginResponse").ConfigureAwait(false);
+                            return G2C_LoginResponse.Parser.ParseFrom(res.Payload.ToArray()).PlayerId != 0;
                         }
                         catch (Exception) { return false; }
                     });

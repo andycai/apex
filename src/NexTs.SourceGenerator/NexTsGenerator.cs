@@ -69,7 +69,7 @@ public sealed class NexTsGenerator : IIncrementalGenerator
         else if (attr.ApplicationSyntaxReference?.GetSyntax(ct) is AttributeSyntax attrSyntax &&
                  attrSyntax.ArgumentList is { Arguments.Count: > 0 } args)
         {
-            // [MessageHandler(MsgIds.LoginReq)]：MsgIds 由本生成器产出，生成期语义模型里还不存在这个类型，
+            // [MessageHandler(MsgIds.C2G_LoginRequest)]：MsgIds 由本生成器产出，生成期语义模型里还不存在这个类型，
             // 构造参数只有 ErrorType、没有常量值。退回语法读常量名，由契约表还原成编号。
             info.MsgNameHint = LastName(args.Arguments[0].Expression);
         }
@@ -86,7 +86,7 @@ public sealed class NexTsGenerator : IIncrementalGenerator
         return info;
     }
 
-    /// <summary>MsgIds.LoginReq / Proto.MsgIds.LoginReq / nameof(MsgIds.LoginReq) -> LoginReq</summary>
+    /// <summary>MsgIds.C2G_LoginRequest / Proto.MsgIds.C2G_LoginRequest / nameof(MsgIds.C2G_LoginRequest) -> C2G_LoginRequest</summary>
     private static string? LastName(ExpressionSyntax? expr) => expr switch
     {
         MemberAccessExpressionSyntax m => m.Name.Identifier.ValueText,

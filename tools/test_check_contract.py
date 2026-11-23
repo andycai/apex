@@ -11,7 +11,7 @@ class ContractShapeTests(unittest.TestCase):
     def fields(self, declaration):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.proto"
-            path.write_text("message LoginReq {\n  " + declaration + "\n}\n")
+            path.write_text("message C2G_LoginRequest {\n  " + declaration + "\n}\n")
             return contract.parse_fields(path)
 
     def test_repeated_is_not_singular(self):
@@ -19,7 +19,7 @@ class ContractShapeTests(unittest.TestCase):
                             self.fields("repeated string account = 1;"))
 
     def test_optional_presence_is_not_implicit(self):
-        self.assertTrue(self.fields("optional string account = 1;")["LoginReq"])
+        self.assertTrue(self.fields("optional string account = 1;")["C2G_LoginRequest"])
         self.assertNotEqual(self.fields("string account = 1;"),
                             self.fields("optional string account = 1;"))
 

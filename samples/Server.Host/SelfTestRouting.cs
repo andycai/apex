@@ -73,7 +73,7 @@ internal static partial class Program
         var server = new ServerHost(transport, new ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             NodeId = "b",
             ClusterNodes = new[] { "a", "b" },
             ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
@@ -98,10 +98,10 @@ internal static partial class Program
 
             // 登录本身是匿名的，所以落在错误节点上也会成功——这正是需要下一道闸门的地方
             foreign = new FrameClient(transport.BoundPort);
-            await foreign.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred(foreignAccount))).ConfigureAwait(false);
+            await foreign.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred(foreignAccount))).ConfigureAwait(false);
             var foreignLogin = await foreign.WaitForAsync(
-                f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "foreign login").ConfigureAwait(false);
-            var foreignSession = LoginRes.Parser.ParseFrom(foreignLogin.Payload.ToArray());
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "foreign login").ConfigureAwait(false);
+            var foreignSession = G2C_LoginResponse.Parser.ParseFrom(foreignLogin.Payload.ToArray());
             Check("[46] 非归属节点上的登录仍然成功（登录是匿名的）",
                 foreignSession.Session.Length > 0 && foreignSession.PlayerId == DemoUids.Of(foreignAccount),
                 $"(session={foreignSession.Session.Length}B uid={foreignSession.PlayerId})");
@@ -120,8 +120,8 @@ internal static partial class Program
 
             // 归属本节点的玩家：闸门不能把正常功能一起关掉
             home = new FrameClient(transport.BoundPort);
-            await home.SendAsync(MakeProto(MsgIds.LoginReq, 1, Cred(homeAccount))).ConfigureAwait(false);
-            await home.WaitForAsync(f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "home login")
+            await home.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred(homeAccount))).ConfigureAwait(false);
+            await home.WaitForAsync(f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "home login")
                 .ConfigureAwait(false);
             await home.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2,
                 new AddCoinsReq { Delta = 5, IdemKey = "route-home-1" })).ConfigureAwait(false);

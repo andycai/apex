@@ -20,7 +20,7 @@ internal static partial class Program
         await using var ticketServer = new NexTs.Server.ServerHost(ticketTransport, new NexTs.Server.ServerOptions
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
-            AnonymousMsgIds = new[] { MsgIds.LoginReq },
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             ActorFactory = (id, clock) => new PlayerActor(id, ticketRepo, clock, TimeSpan.FromMilliseconds(60)),
         });
@@ -75,7 +75,7 @@ internal static partial class Program
     {
         // 每次登录用一条新连接：服务端按连接做认证，复用连接会掩盖「新连接认不回来」这类问题
         using var client = new FrameClient(port);
-        await client.SendAsync(MakeProto(MsgIds.LoginReq, 1, new LoginReq
+        await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, new C2G_LoginRequest
         {
             Account = account,
             Token = token,
@@ -83,8 +83,8 @@ internal static partial class Program
         })).ConfigureAwait(false);
 
         var frame = await client.WaitForAsync(
-            f => f.MsgId == MsgIds.LoginRes && f.RequestId == 1, "LoginRes").ConfigureAwait(false);
-        var response = LoginRes.Parser.ParseFrom(frame.Payload.ToArray());
+            f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "G2C_LoginResponse").ConfigureAwait(false);
+        var response = G2C_LoginResponse.Parser.ParseFrom(frame.Payload.ToArray());
         return (response.PlayerId, response.Session, response.Error);
     }
 }
