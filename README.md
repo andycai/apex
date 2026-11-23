@@ -49,6 +49,8 @@ src/NexTs.Protobuf/              唯一引用 Google.Protobuf
 src/NexTs.Persistence.Mongo/     唯一引用 MongoDB.Driver
 src/NexTs.Transport.Tcp/         最小 TCP 传输（裸字节流）
 src/NexTs.Transport.WebSocket/   最小 WebSocket 传输（HttpListener 握手，不引 ASP.NET）
+src/NexTs.Transport.Kcp/         KCP over UDP（kcp2k，浏览器与小游戏之外的弱网链路）
+src/NexTs.Transport.Composite/   把多条传输挂到同一个 host（一套会话表，跨传输推送）
 samples/Server.Host/             完整装配 + 端到端自测
   Program.cs                     装配、断言出口与需要主服务器的用例（[0]–[17] [26]）
   SelfTestRateLimit.cs           过载与限速：[19] [22] [24]

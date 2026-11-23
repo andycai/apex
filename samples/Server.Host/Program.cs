@@ -968,6 +968,7 @@ internal static partial class Program
         await RpcNestedCallAsync();
         await RpcResponseBoundariesAsync();
         await TicketSweepAsync();
+        await CompositeTransportAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         await server.DisposeAsync().ConfigureAwait(false);
