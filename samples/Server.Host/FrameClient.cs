@@ -91,12 +91,32 @@ internal sealed class FrameClient : IDisposable
         Func<Frame, bool> predicate, string label, CancellationToken ct = default)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(3));
-        while (true)
+        // 3 秒在满载机器上不够：验证装置会在同一条命令里连跑三种传输，
+        // 自测本身还并发建连。超时放宽靠环境变量，而不是把阈值改大到掩盖真实卡死。
+        int timeoutMs = int.TryParse(Environment.GetEnvironmentVariable("NEXTS_WAIT_MS"), out var ms) ? ms : 3000;
+        cts.CancelAfter(timeoutMs);
+        int skipped = 0;
+        long lastMsgId = 0;
+        try
         {
-            var frame = await ReadAsync(cts.Token).ConfigureAwait(false);
-            if (predicate(frame)) return frame;
-            Console.WriteLine($"   (跳过) 0x{frame.MsgId:X} reqId={frame.RequestId} flags={frame.Flags}");
+            while (true)
+            {
+                var frame = await ReadAsync(cts.Token).ConfigureAwait(false);
+                if (predicate(frame)) return frame;
+                skipped++;
+                lastMsgId = frame.MsgId;
+                Console.WriteLine($"   (跳过) 0x{frame.MsgId:X} reqId={frame.RequestId} flags={frame.Flags}");
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 抛普通异常而不是让 OperationCanceledException 冒出去：
+            // 裸的 “The operation was canceled.” 只说“有东西超时了”，不说超时的是哪一条，
+            // 栈顶还落在 FrameClient 里，看日志的人要先找调用方才知道是哪个用例挂了。
+            throw new InvalidOperationException(
+                $"等待「{label}」超时（{timeoutMs}ms）：期间跳过 {skipped} 帧"
+                + (skipped == 0 ? "，一帧都没收到（服务端没回 / 连接已断）" : $"，最后一帧 0x{lastMsgId:X}")
+                + "。机器满载时可设 NEXTS_WAIT_MS 放大阈值。");
         }
     }
 

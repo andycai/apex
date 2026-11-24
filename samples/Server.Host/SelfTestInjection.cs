@@ -31,7 +31,10 @@ internal static partial class Program
         try { empty.Require<HotEcho>(); }
         catch (InvalidOperationException ex) { missing = ex; }
         Check("[67] 缺必需依赖立刻抛", missing is not null);
-        Check("[67] 报错里带缺失类型的全名", missing?.Message.Contains(nameof(HotEcho), StringComparison.Ordinal) == true
+        // 钉全名而不是 nameof：nameof(HotEcho) 只是 "HotEcho"，一个只打了短名的报错也能过；
+        // 缺依赖的人需要的正是完整命名空间，不然同名类一多就得手猜。
+        Check("[67] 报错里带缺失类型的全名",
+            missing?.Message.Contains(typeof(HotEcho).FullName!, StringComparison.Ordinal) == true
             && missing.Message.Contains("Services.Add", StringComparison.Ordinal));
 
         // 可选依赖（构造参数写成 T?）缺了就得到 null，不抛
