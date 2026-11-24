@@ -27,7 +27,7 @@ internal static partial class Program
             ActorFactory = (id, clock) => new PlayerActor(id, repo, clock, TimeSpan.FromMilliseconds(60)),
         });
         host.Serializers.RegisterAll();
-        host.Router.RegisterGenerated();
+        host.RegisterGenerated();
 
         // 处理器上的注入点是静态的：本用例要自己定两条路径，跑完必须还原，
         // 否则后面串行执行的自测会拿到「密码永远是错的」这类被污染的校验器。

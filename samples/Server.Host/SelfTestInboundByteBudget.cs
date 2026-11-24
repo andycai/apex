@@ -67,7 +67,7 @@ internal static partial class Program
         server.Serializers.Register(bigMsgId, Encoding.UTF8.GetBytes, p => Encoding.UTF8.GetString(p.Span));
         server.Serializers.RegisterAll();
         server.Router.Register(bigMsgId, new RpcProbeHandler((_, _) => ValueTask.FromResult<object?>(null)));
-        server.Router.RegisterGenerated();
+        server.RegisterGenerated();
         // 每个大帧都卡 300ms：积压是确定性的，不依赖线程调度谁先跑
         server.Middlewares.Add(new SlowMiddleware(bigMsgId, TimeSpan.FromMilliseconds(300)));
         await server.StartAsync().ConfigureAwait(false);
@@ -139,7 +139,7 @@ internal static partial class Program
                 Interlocked.Increment(ref tightExecuted);
                 return ValueTask.FromResult<object?>(null);
             }));
-            tight.Router.RegisterGenerated();
+            tight.RegisterGenerated();
             await tight.StartAsync().ConfigureAwait(false);
             try
             {

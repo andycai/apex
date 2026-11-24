@@ -14,10 +14,26 @@ public sealed class LoggingMiddleware : IMessageMiddleware
     }
 }
 
+/// <summary>
+/// 演示用的注入服务：证明「依赖真的是注入进来的」而不是 handler 自己 new 的。
+/// 它没有任何无参构造可依赖的行为，宿主给的增量会原样出现在回包里。
+/// </summary>
+public sealed class HotEcho
+{
+    public HotEcho(int increment) => Increment = increment;
+
+    public int Increment { get; }
+}
+
 public sealed class HotPingHandler : MessageHandlerBase<HotPing>
 {
+    private readonly HotEcho _echo;
+
+    /// <summary>构造参数就是依赖声明：生成器在注册表里按类型从 ServerServices 取它。</summary>
+    public HotPingHandler(HotEcho echo) => _echo = echo;
+
     public override ValueTask<object?> HandleAsync(Session session, HotPing message, CancellationToken ct)
-        => ValueTask.FromResult<object?>(new HotPong { Value = message.Value + 1 });
+        => ValueTask.FromResult<object?>(new HotPong { Value = message.Value + _echo.Increment });
 }
 
 /// <summary>
@@ -26,6 +42,14 @@ public sealed class HotPingHandler : MessageHandlerBase<HotPing>
 /// </summary>
 public sealed class DemoHotModule : IHotReloadModule
 {
+    private readonly HotEcho _echo;
+
+    /// <summary>
+    /// 热更模块的依赖同样走构造注入：<c>HotReloadModules.CreateAll(services)</c> 是生成器产出的
+    /// 显式 new 表，模块要什么写在构造参数上，宿主在 LoadModules 之前 Add 进服务表。
+    /// </summary>
+    public DemoHotModule(HotEcho echo) => _echo = echo;
+
     public string ModuleId => "demo.battle.v1";
 
     public void OnLoad(HotReloadContext ctx)
@@ -37,7 +61,7 @@ public sealed class DemoHotModule : IHotReloadModule
             .Register<HotPong>(MsgIds.HotPong,
                 m => JsonSerializer.SerializeToUtf8Bytes(m, DemoJson.Default.HotPong),
                 p => JsonSerializer.Deserialize(p.Span, DemoJson.Default.HotPong)!, ModuleId);
-        ctx.Router.Register(MsgIds.HotPing, new HotPingHandler(), MsgIds.HotPong, ModuleId);
+        ctx.Router.Register(MsgIds.HotPing, new HotPingHandler(_echo), MsgIds.HotPong, ModuleId);
         Console.WriteLine("[hot] demo.battle.v1 loaded (Json serializer)");
     }
 

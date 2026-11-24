@@ -29,7 +29,7 @@ internal static partial class Program
             ActorFactory = (id2, clock) => new PlayerActor(id2, new InMemoryStateRepository<PlayerState>(), clock),
         });
         rateServer.Serializers.RegisterAll();
-        rateServer.Router.RegisterGenerated();
+        rateServer.RegisterGenerated();
         await rateServer.StartAsync().ConfigureAwait(false);
 
         using (var spam = new FrameClient(rateTransport.BoundPort))
@@ -89,7 +89,7 @@ internal static partial class Program
         cap2Server.Middlewares.Add(new SlowMiddleware(MsgIds.GetProfileReq, TimeSpan.FromMilliseconds(200)));
         cap2Server.RebuildPipeline();
         cap2Server.Serializers.RegisterAll();
-        cap2Server.Router.RegisterGenerated();
+        cap2Server.RegisterGenerated();
         await cap2Server.StartAsync().ConfigureAwait(false);
 
         // 真能连上并拿到回应，才算「这条连接被接受」。调用方负责持有 FrameClient，
@@ -172,7 +172,7 @@ internal static partial class Program
             ActorFactory = (id6, clock) => new PlayerActor(id6, new InMemoryStateRepository<PlayerState>(), clock),
         });
         hbServer.Serializers.RegisterAll();
-        hbServer.Router.RegisterGenerated();
+        hbServer.RegisterGenerated();
         await hbServer.StartAsync().ConfigureAwait(false);
 
         using (var hb = new FrameClient(hbTransport.BoundPort))

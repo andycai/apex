@@ -62,9 +62,14 @@ internal static class Diag
         "NexTs.Handlers", DiagnosticSeverity.Warning, true);
 
     internal static readonly DiagnosticDescriptor ModuleNoCtor = new(
-        "NXT012", "热更模块缺无参构造",
-        "热更模块 {0} 没有可访问的无参构造，生成器无法产出显式 new",
+        "NXT012", "热更模块的构造不可用",
+        "热更模块 {0} 的构造无法用于依赖注入：{1}。生成器只按唯一的公开构造产出显式 new",
         "NexTs.HotReload", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor HandlerCtorInvalid = new(
+        "NXT021", "handler 的构造不可用",
+        "handler {0} 的构造无法用于依赖注入：{1}。生成器只按唯一的公开构造产出显式 new",
+        "NexTs.Handlers", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor TopologyInvalid = new(
         "NXT013", "拓扑配置无效",

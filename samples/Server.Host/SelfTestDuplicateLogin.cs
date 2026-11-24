@@ -41,7 +41,7 @@ internal static partial class Program
         });
         host.Notice += text => notices.Add(text);
         host.Serializers.RegisterAll();
-        host.Router.RegisterGenerated();
+        host.RegisterGenerated();
         await host.StartAsync().ConfigureAwait(false);
         int port = transport.BoundPort;
 
@@ -96,7 +96,7 @@ internal static partial class Program
             KickDuplicateLogins = true,
         });
         quiet.Serializers.RegisterAll();
-        quiet.Router.RegisterGenerated();
+        quiet.RegisterGenerated();
         await quiet.StartAsync().ConfigureAwait(false);
         using var quietOld = new FrameClient(quietTransport.BoundPort);
         Check("[54] 未配通知时旧连接也能登录", (await LoginOnAsync(quietOld, account)).Error == ErrorCode.Unspecified);

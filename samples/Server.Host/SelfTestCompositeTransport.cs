@@ -77,7 +77,7 @@ internal static partial class Program
                 ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
             });
             host.Serializers.RegisterAll();
-            host.Router.RegisterGenerated();
+            host.RegisterGenerated();
             await host.StartAsync().ConfigureAwait(false);
 
             using var onTcp = FrameClient.For(tcp.BoundPort, FrameTransport.Tcp);

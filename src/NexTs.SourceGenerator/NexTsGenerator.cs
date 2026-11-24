@@ -58,6 +58,9 @@ public sealed class NexTsGenerator : IIncrementalGenerator
         {
             FullName = sym.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
             IsSealed = sym.IsSealed,
+            // 构造参数就是依赖声明：生成器据此产出 services.Require<T>() 实参，
+            // 所以 handler 不需要、也没有办法再从 session.Server 现取。
+            Ctor = CtorReader.Read(sym),
             Location = attr.ApplicationSyntaxReference?.GetSyntax(ct).GetLocation() ?? Location.None,
         };
 
@@ -107,8 +110,7 @@ public sealed class NexTsGenerator : IIncrementalGenerator
         return new ModuleInfo
         {
             FullName = sym.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-            HasParameterlessCtor = sym.InstanceConstructors.Any(c =>
-                c.Parameters.Length == 0 && c.DeclaredAccessibility == Accessibility.Public),
+            Ctor = CtorReader.Read(sym),
             Location = cds.Identifier.GetLocation(),
         };
     }

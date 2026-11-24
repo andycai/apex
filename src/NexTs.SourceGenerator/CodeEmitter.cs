@@ -17,13 +17,14 @@ internal sealed class HandlerInfo
     public string? RespType;
     public bool HasBase;
     public bool IsSealed;
+    public CtorInfo Ctor = new();
     public Location Location = Location.None;
 }
 
 internal sealed class ModuleInfo
 {
     public string FullName = "";
-    public bool HasParameterlessCtor;
+    public CtorInfo Ctor = new();
     public Location Location = Location.None;
 }
 
@@ -308,6 +309,11 @@ internal static class CodeEmitter
                 diags.Add(new DiagItem(Diag.HandlerBadBase, h.Location, h.FullName));
                 continue;
             }
+            if (CtorReader.Problem(h.Ctor) is { } ctorProblem)
+            {
+                diags.Add(new DiagItem(Diag.HandlerCtorInvalid, h.Location, h.FullName, ctorProblem));
+                continue;
+            }
             if (h.ReqType != entry.Name)
                 diags.Add(new DiagItem(Diag.HandlerTypeMismatch, h.Location,
                     h.FullName, "TReq", entry.Name, h.ReqType ?? "<无>"));
@@ -341,14 +347,18 @@ internal static class CodeEmitter
         b.AppendLine("/// <summary>编译期生成的显式注册表：替代启动期 Assembly.GetTypes() 反射扫描。</summary>");
         b.AppendLine("public static class HandlerRegistration");
         b.AppendLine("{");
-        b.AppendLine("    /// <summary>用法：server.Router.RegisterGenerated();</summary>");
-        b.AppendLine("    public static void RegisterGenerated(this MessageRouter router)");
+        b.AppendLine("    /// <summary>用法：server.RegisterGenerated();</summary>");
+        b.AppendLine("    public static void RegisterGenerated(this global::NexTs.Server.ServerHost server)");
         b.AppendLine("    {");
+        b.AppendLine("        var router = server.Router;");
+        b.AppendLine("        var services = server.Services;");
         foreach (var (h, entry, _) in valid)
         {
+            // 构造参数由参数类型从服务表取：签名上写着要什么，就不必去 session.Server 现摸。
             // ResponseMsgId 完全由号表的 resp 推导（MsgMeta.ResponseOf），不再靠人手写的 attribute 值
             b.Append("        router.Register(MsgIds.").Append(entry.Name)
-             .Append(", (IMessageHandler)new ").Append(h.FullName).Append("(), ")
+             .Append(", (IMessageHandler)new ").Append(h.FullName).Append('(')
+             .Append(CtorReader.Args(h.Ctor, "services")).Append("), ")
              .Append("MsgMeta.ResponseOf(MsgIds.").Append(entry.Name).AppendLine("), \"aot\");");
         }
         b.AppendLine("    }");
@@ -382,17 +392,20 @@ internal static class CodeEmitter
         b.AppendLine("/// <summary>编译期发现的热更模块入口，替代 Assembly.GetTypes() 反射。</summary>");
         b.AppendLine("public static class HotReloadModules");
         b.AppendLine("{");
-        b.AppendLine("    public static IReadOnlyList<IHotReloadModule> CreateAll()");
+        b.AppendLine("    public static IReadOnlyList<IHotReloadModule> CreateAll(global::NexTs.Server.ServerServices services)");
         b.AppendLine("        => new IHotReloadModule[]");
         b.AppendLine("        {");
         foreach (var m in modules)
         {
-            if (!m.HasParameterlessCtor)
+            if (CtorReader.Problem(m.Ctor) is { } ctorProblem)
             {
-                diags.Add(new DiagItem(Diag.ModuleNoCtor, m.Location, m.FullName));
+                diags.Add(new DiagItem(Diag.ModuleNoCtor, m.Location, m.FullName, ctorProblem));
                 continue;
             }
-            b.Append("            new ").Append(m.FullName).AppendLine("(),");
+            // 模块与 handler 走同一套构造注入：热更 DLL 里的依赖也得由宿主显式给出，
+            // 否则就只能靠 Activator/反射去猜构造，而那正是 AOT 侧最不该有的东西。
+            b.Append("            new ").Append(m.FullName).Append('(')
+             .Append(CtorReader.Args(m.Ctor, "services")).AppendLine("),");
         }
         b.AppendLine("        };");
         b.AppendLine("}\n");

@@ -68,7 +68,7 @@ internal static partial class Program
         server.Error += _ => { };
         if (server.Actors is not null) server.Actors.ActorError += (_, _) => { };
         server.Serializers.RegisterAll();
-        server.Router.RegisterGenerated();
+        server.RegisterGenerated();
         await server.StartAsync().ConfigureAwait(false);
         return (server, transport.BoundPort);
     }

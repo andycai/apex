@@ -32,7 +32,7 @@ internal static partial class Program
                 ActorFactory = (id3, clock) => new PlayerActor(id3, dupRepo, clock, TimeSpan.FromMilliseconds(60)),
             });
             dupServer.Serializers.RegisterAll();
-            dupServer.Router.RegisterGenerated();
+            dupServer.RegisterGenerated();
             await dupServer.StartAsync().ConfigureAwait(false);
 
             long replayUid;
@@ -88,7 +88,7 @@ internal static partial class Program
             ActorFactory = (id4, clock) => new PlayerActor(id4, rcRepo, clock, TimeSpan.FromMilliseconds(60)),
         });
         rcServer.Serializers.RegisterAll();
-        rcServer.Router.RegisterGenerated();
+        rcServer.RegisterGenerated();
         await rcServer.StartAsync().ConfigureAwait(false);
 
         long rcUid = 0;
@@ -123,7 +123,7 @@ internal static partial class Program
         });
         exServer.Error += _ => { };
         exServer.Serializers.RegisterAll();
-        exServer.Router.RegisterGenerated();
+        exServer.RegisterGenerated();
         // 在生成注册之后覆盖：AddCoinsReq 必定炸
         exServer.Router.Register(MsgIds.AddCoinsReq, new ExplodingHandler(), MsgIds.AddCoinsRes);
         await exServer.StartAsync().ConfigureAwait(false);

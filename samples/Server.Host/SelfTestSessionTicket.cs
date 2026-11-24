@@ -25,7 +25,7 @@ internal static partial class Program
             ActorFactory = (id, clock) => new PlayerActor(id, ticketRepo, clock, TimeSpan.FromMilliseconds(60)),
         });
         ticketServer.Serializers.RegisterAll();
-        ticketServer.Router.RegisterGenerated();
+        ticketServer.RegisterGenerated();
         await ticketServer.StartAsync().ConfigureAwait(false);
 
         int port = ticketTransport.BoundPort;

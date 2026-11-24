@@ -3,17 +3,10 @@ using NexTs.Protocol;
 using NexTs.Demo.Proto;
 using NexTs.Routing;
 using NexTs.Security;
+using NexTs.Server;
 using NexTs.Sessions;
 
 namespace NexTs.Demo;
-
-internal static class ActorsOf
-{
-    public static ActorSystem Get(Session session) => session.Server.Actors
-        ?? throw new InvalidOperationException("未配置 ActorFactory，无法处理状态类消息");
-
-    public static long UidOf(Session session) => session.UserId;
-}
 
 // v3：attribute 只写 MsgId。ResponseMsgId 由生成器从号表的 resp 推导（MsgMeta.ResponseOf），
 //     返回类型 G2C_LoginResponse 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
@@ -57,6 +50,26 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
     /// </summary>
     public static Func<long, string>? IssueRecoveryCode { get; set; }
 
+    private readonly ActorSystem _actors;
+    private readonly PlayerSessionRegistry _players;
+    private readonly ServerOptions _options;
+    private readonly ISessionAuthenticator _authenticator;
+
+    /// <summary>
+    /// 依赖由生成器按构造参数的类型注入（<c>server.RegisterGenerated()</c>），
+    /// handler 不再从 <c>session.Server</c> 摸服务器：构造参数就是它需要的全部，
+    /// 少注册一个服务在**启动组装时**就炸，而不是等第一条登录消息进来才 NRE。
+    /// </summary>
+    public LoginHandler(
+        ActorSystem actors, PlayerSessionRegistry players, ServerOptions options,
+        ISessionAuthenticator authenticator)
+    {
+        _actors = actors;
+        _players = players;
+        _options = options;
+        _authenticator = authenticator;
+    }
+
     public override async ValueTask<G2C_LoginResponse> HandleAsync(Session session, C2G_LoginRequest req, CancellationToken ct)
     {
         // 帧头不带版本号，握手是唯一能对齐版本的地方：对不上就别让后面每条请求各自超时一次。
@@ -89,16 +102,15 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
             throw new UnauthenticatedException("已认证的连接不能换成另一个 uid");
         }
 
-        var options = session.Server.Options;
-        DateTimeOffset now = options.Clock.UtcNow;
-        DateTimeOffset expiresAt = now + options.SessionTicketLifetime;
+        DateTimeOffset now = _options.Clock.UtcNow;
+        DateTimeOffset expiresAt = now + _options.SessionTicketLifetime;
         long sessionId;
         if (claims.IsResumable)
         {
             // 会话票只认「这个账号当前那一代」。重新登录、主动踢人之后旧票立即失效，
             // 所以一张泄露的会话票最多用到下一次登录为止，而不是活满 7 天。
             // 这里不换 id：换掉的话每次重连都要重签一张，而重连恰恰在票刚失效时最需要它。
-            if (!session.Server.Players.IsCurrentSession(claims.Uid, claims.SessionId, now))
+            if (!_players.IsCurrentSession(claims.Uid, claims.SessionId, now))
             {
                 Console.WriteLine(
                     $"[handler] 拒绝续会话：uid={claims.Uid} 的会话票已失效（session={claims.SessionId}）");
@@ -109,18 +121,18 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
         }
         else
         {
-            sessionId = session.Server.Players.BeginSession(claims.Uid, expiresAt);
+            sessionId = _players.BeginSession(claims.Uid, expiresAt);
         }
 
         long uid = claims.Uid;
 
         // 登录也走 Actor：串行累加 LoginCount，避免同一账号并发登录计数错乱
-        await ActorsOf.Get(session)
+        await _actors
             .AskAsync<ProfileDto>(ActorId.Player(uid), new RegisterLogin(req.Account), ct: ct)
             .ConfigureAwait(false);
 
         // 重连时覆盖旧绑定；旧连接断开事件会比引用，不会误踢这个新连接
-        session.Server.CompleteLogin(session, uid);
+        _authenticator.CompleteLogin(session, uid);
 
         // 权限只能在这里授：uid 来自令牌，是服务端验过的那一个
         if (PermissionsOfUid is not null)
@@ -164,10 +176,14 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
 [MessageHandler(MsgIds.GetProfileReq)]
 public sealed class GetProfileHandler : MessageHandlerBase<GetProfileReq, GetProfileRes>
 {
+    private readonly ActorSystem _actors;
+
+    public GetProfileHandler(ActorSystem actors) => _actors = actors;
+
     public override async ValueTask<GetProfileRes> HandleAsync(
         Session session, GetProfileReq req, CancellationToken ct)
     {
-        var profile = await ActorsOf.Get(session)
+        var profile = await _actors
             .AskAsync<ProfileDto>(ActorId.Player(req.Uid), new GetProfile(), ct: ct)
             .ConfigureAwait(false);
         return new GetProfileRes
@@ -183,10 +199,14 @@ public sealed class GetProfileHandler : MessageHandlerBase<GetProfileReq, GetPro
 [MessageHandler(MsgIds.AddCoinsReq)]
 public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsRes>
 {
+    private readonly ActorSystem _actors;
+
+    public AddCoinsHandler(ActorSystem actors) => _actors = actors;
+
     public override async ValueTask<AddCoinsRes> HandleAsync(
         Session session, AddCoinsReq req, CancellationToken ct)
     {
-        long uid = ActorsOf.UidOf(session);
+        long uid = session.UserId;
         if (uid == 0) return new AddCoinsRes { Code = 401 }; // 未登录
 
         // 幂等键是客户端给的、要原样进文档当字段名的东西：形状不对就在这里拒掉，
@@ -194,7 +214,7 @@ public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsRe
         if (!PlayerActor.IsValidIdemKey(req.IdemKey))
             return new AddCoinsRes { Code = 400 };           // 幂等键非法
 
-        var result = await ActorsOf.Get(session)
+        var result = await _actors
             .AskAsync<CoinsDto>(ActorId.Player(uid), new AddCoins(req.Delta, req.IdemKey), ct: ct)
             .ConfigureAwait(false);
         return new AddCoinsRes { Code = 0, Coins = result.Coins };
@@ -209,12 +229,16 @@ public sealed class BroadcastHandler : MessageHandlerBase<BroadcastNotify>
     // 广播是一个影响所有在线玩家的操作，任何登录成功的人都能发就是越权。
     // 守卫在 ServerHost 的权限闸门里做，handler 本身不再重复判断，
     // 好处是「哪条消息需要什么权限」集中在一处声明，不靠 handler 自觉。
+    private readonly PlayerSessionRegistry _players;
+
+    public BroadcastHandler(PlayerSessionRegistry players) => _players = players;
+
     public override async ValueTask<object?> HandleAsync(
         Session session, BroadcastNotify msg, CancellationToken ct)
     {
-        foreach (var uid in session.Server.Players.Uids)
+        foreach (var uid in _players.Uids)
         {
-            if (session.Server.Players.TryGet(uid, out var target) && target is not null)
+            if (_players.TryGet(uid, out var target) && target is not null)
                 // 生成的 PushChatAsync：kind=push，自动带 MsgIds.ChatPush + Notify 标志
                 await target.PushChatAsync(
                     new ChatPush { Text = msg.Text, FromUid = uid }, ct).ConfigureAwait(false);

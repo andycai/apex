@@ -6,7 +6,12 @@ namespace NexTs.HotReload;
 
 public sealed class HotReloadContext
 {
-    public ServerHost Server { get; }
+    /// <summary>
+    /// 只给 <see cref="HotReloadHost"/> 自己用。模块拿 <see cref="Router"/> / <see cref="Serializers"/> /
+    /// <see cref="Middlewares"/> 就够；整台服务器不该从这里流出去，否则模块又能绕过构造参数现摸依赖。
+    /// </summary>
+    internal ServerHost Server { get; }
+
     public MessageRouter Router => Server.Router;
     public SerializerRegistry Serializers => Server.Serializers;
     public List<IMessageMiddleware> Middlewares => Server.Middlewares;

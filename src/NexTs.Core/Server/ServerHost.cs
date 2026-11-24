@@ -200,7 +200,7 @@ public sealed class ServerOptions
 }
 
 /// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
-public sealed class ServerHost : ITransportSink, IAsyncDisposable
+public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthenticator
 {
     private readonly ITransport _transport;
     private readonly ServerOptions _options;
@@ -234,6 +234,13 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
 
     /// <summary>uid -> 当前连接，用于推送与断线重连。</summary>
     public PlayerSessionRegistry Players { get; }
+
+    /// <summary>
+    /// 组装期服务表。生成器按 handler / 热更模块的构造参数从这里取依赖，
+    /// 所以「这条消息需要什么」写在构造函数签名上，而不是藏在对 <see cref="Session"/> 的调用里。
+    /// 框架自带的那几项在构造时已登记；宿主自有的服务在 <c>RegisterGenerated()</c> 之前 Add。
+    /// </summary>
+    public ServerServices Services { get; }
 
     /// <summary>玩家归属判定；未配置 <see cref="ServerOptions.NodeId"/> 时为 null。</summary>
     public PlayerRouter? Ownership { get; }
@@ -309,6 +316,18 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable
         Actors = _options.ActorFactory is null
             ? null
             : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock);
+        // 这里就是「handler 的依赖从哪来」的唯一答案。故意不登记 ServerHost 自己：
+        // 登记了等于把 session.Server 那条后门换个门牌重新开出来。
+        Services = new ServerServices()
+            .Add(_options)
+            .Add(_options.Clock)
+            .Add(Players)
+            .Add(Router)
+            .Add(Serializers)
+            .Add(HotReload)
+            .Add<ISessionAuthenticator>(this);
+        if (Actors is not null) Services.Add(Actors);
+        if (Ownership is not null) Services.Add(Ownership);
         _transport.Attach(this);
         RebuildPipeline();
     }

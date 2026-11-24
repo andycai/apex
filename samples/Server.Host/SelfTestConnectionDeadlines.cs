@@ -39,7 +39,7 @@ internal static partial class Program
             if (server.Actors is not null) server.Actors.ActorError += (_, _) => { };
             server.Notice += text => { lock (notices) notices.Add(text); };
             server.Serializers.RegisterAll();
-            server.Router.RegisterGenerated();
+            server.RegisterGenerated();
             await server.StartAsync().ConfigureAwait(false);
             try
             {
@@ -108,7 +108,7 @@ internal static partial class Program
             if (server.Actors is not null) server.Actors.ActorError += (_, _) => { };
             server.Notice += text => { lock (notices) notices.Add(text); };
             server.Serializers.RegisterAll();
-            server.Router.RegisterGenerated();
+            server.RegisterGenerated();
             await server.StartAsync().ConfigureAwait(false);
             try
             {
@@ -156,7 +156,7 @@ internal static partial class Program
             if (server.Actors is not null) server.Actors.ActorError += (_, _) => { };
             server.Notice += text => { lock (notices) notices.Add(text); };
             server.Serializers.RegisterAll();
-            server.Router.RegisterGenerated();
+            server.RegisterGenerated();
             await server.StartAsync().ConfigureAwait(false);
             try
             {
@@ -212,7 +212,7 @@ internal static partial class Program
         if (server.Actors is not null) server.Actors.ActorError += (_, _) => { };
         server.Notice += text => { lock (notices) notices.Add(text); };
         server.Serializers.RegisterAll();
-        server.Router.RegisterGenerated();
+        server.RegisterGenerated();
         await server.StartAsync().ConfigureAwait(false);
         try
         {

@@ -66,8 +66,12 @@ public sealed class Session
     /// <summary>半包停留起点：拆包器里还有残渣时，最近一次收到字节的时刻。</summary>
     private DateTime? _stalledSinceUtc;
 
-    /// <summary>handler 通过它拿 ActorSystem / PlayerSessionRegistry，不引入 DI 容器。</summary>
-    public ServerHost Server { get; }
+    /// <summary>
+    /// 宿主引用，只给框架内部用（RPC 响应回填等）。
+    /// 故意不放出去：handler 要什么写在构造参数上，由 <see cref="Server.ServerServices"/> 注入；
+    /// 一旦这条属性能被 handler 拿到，"能认证、能踢人、能停服"就顺带给了每个处理器。
+    /// </summary>
+    internal ServerHost Server { get; }
 
     public long Id => _connection.Id;
     /// <summary>入站队列容量，慢消费者报错时带上这个数。</summary>

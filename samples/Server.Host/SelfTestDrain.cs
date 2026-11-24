@@ -46,7 +46,7 @@ internal static partial class Program
         }))
         {
             dServer.Serializers.RegisterAll();
-            dServer.Router.RegisterGenerated();
+            dServer.RegisterGenerated();
             await dServer.StartAsync().ConfigureAwait(false);
 
             using var first = new FrameClient(dTransport.BoundPort);
@@ -87,7 +87,7 @@ internal static partial class Program
             ActorFactory = (id, clock) => new PlayerActor(id, drainRepo, clock, TimeSpan.FromMilliseconds(100)),
         });
         drainServer.Serializers.RegisterAll();
-        drainServer.Router.RegisterGenerated();
+        drainServer.RegisterGenerated();
         var slow = new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300));
         drainServer.Middlewares.Add(slow);
         await drainServer.StartAsync().ConfigureAwait(false);

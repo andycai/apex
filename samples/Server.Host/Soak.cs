@@ -75,7 +75,7 @@ internal static class Soak
         LoginHandler.IssueSession = (uid, sessionId, expiresAt) =>
             Program.Tokens.IssueSession(uid, expiresAt, sessionId);
         server.Serializers.RegisterAll();
-        server.Router.RegisterGenerated();
+        server.RegisterGenerated();
 
         await server.StartAsync().ConfigureAwait(false);
         int port = transport.BoundPort;

@@ -37,7 +37,7 @@ internal static partial class Program
         });
         server.Notice += text => { lock (notices) notices.Add(text); };
         server.Serializers.RegisterAll();
-        server.Router.RegisterGenerated();
+        server.RegisterGenerated();
         await server.StartAsync().ConfigureAwait(false);
 
         FrameClient? admin = null;

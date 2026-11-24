@@ -48,7 +48,7 @@ internal static partial class Program
         mServer.Middlewares.Add(new SlowMiddleware(MsgIds.GetProfileReq, TimeSpan.FromMilliseconds(200)));
         mServer.RebuildPipeline();
         mServer.Serializers.RegisterAll();
-        mServer.Router.RegisterGenerated();
+        mServer.RegisterGenerated();
         await mServer.StartAsync().ConfigureAwait(false);
 
         var start = mServer.Snapshot();
@@ -121,7 +121,7 @@ internal static partial class Program
             ActorFactory = (id, clock) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), clock),
         });
         rServer.Serializers.RegisterAll();
-        rServer.Router.RegisterGenerated();
+        rServer.RegisterGenerated();
         await rServer.StartAsync().ConfigureAwait(false);
 
         try
@@ -149,7 +149,7 @@ internal static partial class Program
         tServer.Middlewares.Add(new ThrowRateLimitMiddleware(MsgIds.GetProfileReq));
         tServer.RebuildPipeline();
         tServer.Serializers.RegisterAll();
-        tServer.Router.RegisterGenerated();
+        tServer.RegisterGenerated();
         await tServer.StartAsync().ConfigureAwait(false);
 
         Frame? errorReply = null;

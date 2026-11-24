@@ -50,7 +50,7 @@ internal static partial class Program
             host.Error += _ => { };
             if (host.Actors is not null) host.Actors.ActorError += (_, _) => { };
             host.Serializers.RegisterAll();
-            host.Router.RegisterGenerated();
+            host.RegisterGenerated();
             return (t, host);
         }
 

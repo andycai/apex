@@ -264,11 +264,14 @@ internal static partial class Program
 
         // ① protobuf 解析器：生成器产出的全量显式注册表（AOT 侧，无反射）
         server.Serializers.RegisterAll();
-        // ② handler：生成器产出的显式 new 表，替代 Assembly.GetTypes() 扫描
-        server.Router.RegisterGenerated();
-        // ③ 中间件 + 热更模块：生成器产出的显式模块实例列表，替代 Activator.CreateInstance
+        // ② 宿主自有服务：框架不认识、但 handler / 热更模块构造参数点名的东西。
+        //    必须在这里显式给出——生成器按类型 Require，缺一个就在这里抛，不会等到第一条消息。
+        server.Services.Add(new HotEcho(increment: 3));
+        // ③ handler：生成器产出的显式 new 表，替代 Assembly.GetTypes() 扫描
+        server.RegisterGenerated();
+        // ④ 中间件 + 热更模块：生成器产出的显式模块实例列表，替代 Activator.CreateInstance
         server.Middlewares.Add(new LoggingMiddleware());
-        server.HotReload.LoadModules(HotReloadModules.CreateAll());
+        server.HotReload.LoadModules(HotReloadModules.CreateAll(server.Services));
 
         await server.StartAsync().ConfigureAwait(false);
         int boundPort = tcpTransport?.BoundPort ?? wsTransport?.BoundPort ?? kcpTransport!.BoundPort;
@@ -466,6 +469,10 @@ internal static partial class Program
             var hotPong = await c2.WaitForAsync(f => f.MsgId == MsgIds.HotPong, "HotPong").ConfigureAwait(false);
             CheckEq("[7] 热更模块响应 reqId", hotPong.RequestId, 9);
             CheckEq("[7] 热更模块响应 MsgId", hotPong.MsgId, MsgIds.HotPong);
+            // 回包值走的是「注入进来的 HotEcho」：模块构造参数拿到它，handler 再从模块转交。
+            // 绑成 5+3 才对得上；如果哪天退回 new HotEcho(...) 自建，这里会先红。
+            var hotBody = JsonSerializer.Deserialize(hotPong.Payload.Span, DemoJson.Default.HotPong)!;
+            CheckEq("[67] 注入服务参与热更回包", hotBody.Value, 8);
             server.HotReload.Unload("demo.battle.v1");
         }
 
@@ -550,7 +557,7 @@ internal static partial class Program
                 ActorFactory = (id, clock) => new PlayerActor(id, drainRepo, clock, TimeSpan.FromMilliseconds(100)),
             });
             drainServer.Serializers.RegisterAll();
-            drainServer.Router.RegisterGenerated();
+            drainServer.RegisterGenerated();
             // 只拖慢 AddCoins：制造「帧已经到了、handler 还在跑」的窗口
             var slow = new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300));
             drainServer.Middlewares.Add(slow);
@@ -595,7 +602,7 @@ internal static partial class Program
             // 慢消费者是预期内的拒绝，走 Notice 通道（Error 只留内部异常）
             slowServer.Notice += text => { lock (slowErrors) slowErrors.Add(text); };
             slowServer.Serializers.RegisterAll();
-            slowServer.Router.RegisterGenerated();
+            slowServer.RegisterGenerated();
             slowServer.Middlewares.Add(new SlowMiddleware(MsgIds.AddCoinsReq, TimeSpan.FromMilliseconds(300)));
             await slowServer.StartAsync().ConfigureAwait(false);
 
@@ -721,7 +728,7 @@ internal static partial class Program
             capServer.Error += ex => { lock (capErrors) capErrors.Add(ex.Message); };
             capServer.Notice += text => { lock (capErrors) capErrors.Add(text); };
             capServer.Serializers.RegisterAll();
-            capServer.Router.RegisterGenerated();
+            capServer.RegisterGenerated();
             await capServer.StartAsync().ConfigureAwait(false);
 
             using (var first = new FrameClient(capTransport.BoundPort))
@@ -798,6 +805,7 @@ internal static partial class Program
 
         await SessionTicketIsBoundToSessionAsync().ConfigureAwait(false);
         await ActorLifecycleAsync().ConfigureAwait(false);
+        await InjectionAsync().ConfigureAwait(false);
         await KcpLifecycleAsync().ConfigureAwait(false);
         await KcpConnectionCapAsync().ConfigureAwait(false);
         await PlayerRoutingAsync().ConfigureAwait(false);
