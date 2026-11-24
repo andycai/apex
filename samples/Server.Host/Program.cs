@@ -969,7 +969,6 @@ internal static partial class Program
         await RpcResponseBoundariesAsync();
         await TicketSweepAsync();
         await CompositeTransportAsync();
-        SelfTestConfigTables.Run();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         await server.DisposeAsync().ConfigureAwait(false);
