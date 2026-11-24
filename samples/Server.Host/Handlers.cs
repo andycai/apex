@@ -22,11 +22,19 @@ internal static class ActorsOf
 public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_LoginResponse>
 {
     /// <summary>
-    /// 凭据校验器由宿主注入（示例用 SignedToken）。返回 uid 与会话 id：
-    /// 会话 id 为 0 表示「登录票」，非 0 表示「会话票」。
-    /// 这里绝不拿 req.Account 直接当 uid：那样任何人发一个 account 就冒充了它。
+    /// 账号密码校验器，由宿主注入：(账号, 密码) → 身份声明。
+    /// 校验失败返回 <c>Uid == 0</c> 的声明，而不是抛异常 —— 密码错是登录业务能表达的状态。
+    /// 会话 id 恒为 0：密码登录换来的是全新会话，续会话走 <see cref="VerifyTicket"/>。
     /// </summary>
-    public static Func<string, TokenClaims>? VerifyCredential { get; set; }
+    public static Func<string, string, TokenClaims>? VerifyPassword { get; set; }
+
+    /// <summary>
+    /// 重连票校验器，由宿主注入：(ticket) → 身份声明。返回 uid 与会话 id：
+    /// 会话 id 为 0 表示「登录票」，非 0 表示「会话票」。
+    /// 这里绝不拿 req.Account 直接当 uid：那样任何人发一个 account 就冒充了它 ——
+    /// 同样地，走 ticket 路径时账号名只用来记日志，不参与身份判定。
+    /// </summary>
+    public static Func<string, TokenClaims>? VerifyTicket { get; set; }
 
     /// <summary>
     /// 会话票签发器，由宿主注入：(uid, 会话 id, 过期时刻)。
@@ -44,11 +52,13 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
     /// </summary>
     public static Func<long, IReadOnlyCollection<string>>? PermissionsOfUid { get; set; }
 
+    /// <summary>
+    /// 恢复码签发器，由宿主注入：(uid) → 恢复码。未配置时回了空串，客户端据此不展示找回入口。
+    /// </summary>
+    public static Func<long, string>? IssueRecoveryCode { get; set; }
+
     public override async ValueTask<G2C_LoginResponse> HandleAsync(Session session, C2G_LoginRequest req, CancellationToken ct)
     {
-        var verify = VerifyCredential
-            ?? throw new InvalidOperationException("宿主未配置凭据校验器（LoginHandler.VerifyCredential）");
-
         // 帧头不带版本号，握手是唯一能对齐版本的地方：对不上就别让后面每条请求各自超时一次。
         if (req.ProtocolVersion != MsgIds.ContractVersion)
         {
@@ -57,11 +67,15 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
             return new G2C_LoginResponse { Error = ErrorCode.InvalidRequest };
         }
 
-        TokenClaims claims = verify(req.Token);
-        // 失败走业务错误字段（ErrorCode.TokenExpired），不是框架 401：
-        // 「令牌被拒」是登录业务能表达的状态，客户端据此提示重新授权；
+        // 走的是哪条凭据路径，决定了「失败」该叫什么：密码不对要提示重输，
+        // 票失效要提示重新登录。合成一个码的话客户端只能二选一，总有一半场景是错的提示。
+        bool byTicket = !string.IsNullOrEmpty(req.Ticket);
+        TokenClaims claims = Verify(req);
+        // 失败走业务错误字段，不是框架 401：
+        // 「密码不对 / 票失效」是登录业务能表达的状态，客户端据此提示重新输入；
         // 框架层 401 留给「没登录就发业务消息」那种闸门拒绝。
-        if (claims.Uid == 0) return new G2C_LoginResponse { Error = ErrorCode.TokenExpired };
+        if (claims.Uid == 0)
+            return new G2C_LoginResponse { Error = byTicket ? ErrorCode.TokenExpired : ErrorCode.LoginWrongPassword };
 
         // 已认证的连接不能换成另一个 uid。框架也会拒，但必须在这里先拒：
         // 下面两步有副作用（推进会话代、累加 LoginCount），
@@ -119,7 +133,31 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
             ?? throw new InvalidOperationException("宿主未配置会话票签发器（LoginHandler.IssueSession）");
         Console.WriteLine(
             $"[handler] login account={req.Account} uid={uid} session={sessionId} app_version={req.AppVersion} protocol_version={req.ProtocolVersion}");
-        return new G2C_LoginResponse { PlayerId = uid, Session = issue(uid, sessionId, expiresAt) };
+        return new G2C_LoginResponse
+        {
+            PlayerId = uid,
+            Session = issue(uid, sessionId, expiresAt),
+            RecoveryCode = IssueRecoveryCode?.Invoke(uid) ?? string.Empty,
+        };
+    }
+
+    /// <summary>
+    /// 两条凭据路径选一条：带票走票，否则走密码。
+    /// 票为空串时**不能**当成「票校验失败」—— 那会把所有首次登录都判死；
+    /// 反过来票非空却不校验密码，是因为票本身就是为了省掉那次哈希。
+    /// </summary>
+    private static TokenClaims Verify(C2G_LoginRequest req)
+    {
+        if (!string.IsNullOrEmpty(req.Ticket))
+        {
+            var verifyTicket = VerifyTicket
+                ?? throw new InvalidOperationException("宿主未配置重连票校验器（LoginHandler.VerifyTicket）");
+            return verifyTicket(req.Ticket);
+        }
+
+        var verifyPassword = VerifyPassword
+            ?? throw new InvalidOperationException("宿主未配置密码校验器（LoginHandler.VerifyPassword）");
+        return verifyPassword(req.Account ?? string.Empty, req.Password ?? string.Empty);
     }
 }
 

@@ -34,6 +34,12 @@ enum ErrorCode {
   ERROR_CODE_NOT_LOGGED_IN = 1001;
   ERROR_CODE_TOKEN_EXPIRED = 1002;
   ERROR_CODE_KICKED = 1003;
+
+  // 登录。密码不对与账号不存在合并成一个码：分开回等于送一个「这个账号存在」的
+  // 探测接口，而客户端的处置动作（重输密码）本来就是同一个。
+  ERROR_CODE_LOGIN_WRONG_PASSWORD = 2001;
+  ERROR_CODE_LOGIN_TOO_MANY_ATTEMPTS = 2002;
+  ERROR_CODE_LOGIN_CLIENT_TOO_OLD = 2003;
 }
 
 // ── 登录（契约归游戏端，字段只增不改） ──
@@ -42,8 +48,9 @@ message C2G_LoginRequest {
   // 账号标识。渠道登录时是渠道返回的 open id。
   string account = 1;
 
-  // 渠道令牌。服务器用它向渠道校验，客户端不做任何解释。
-  string token = 2;
+  // 密码。走 TLS 才发，明文连接上它和直接发身份证没有区别。
+  // 带有效 ticket 时可为空 —— 那条路径不校验密码。
+  string password = 2;
 
   // 客户端版本，用于服务器判断是否需要强更。
   string app_version = 3;
@@ -52,6 +59,11 @@ message C2G_LoginRequest {
   // 帧头不再带版本号（每帧付两个字节换一个只在启动时有意义的值不划算），
   // 版本只能在握手时对齐一次；服务端不认这个值就回 INVALID_REQUEST。
   int32 protocol_version = 4;
+
+  // 断线重连票：上一次登录拿到的 session 原样发回。
+  // 省掉一次密码哈希（21 万轮 PBKDF2 约 33ms，500 人同时重连就是 16 秒 CPU），
+  // 而这些人几十秒前刚通过过校验。单次有效、绑定账号、有 TTL，用不了就退回密码。
+  string ticket = 5;
 }
 
 message G2C_LoginResponse {
@@ -63,6 +75,11 @@ message G2C_LoginResponse {
 
   // 失败时的错误码；成功时为 ERROR_CODE_UNSPECIFIED。
   ErrorCode error = 3;
+
+  // 恢复码：换设备/忘记密码时用来找回账号的长期凭据。
+  // 它必须与 session 分开：session 过期就没了，而恢复码是「这台设备属于这个人」的证明，
+  // 两者混用会让换设备这件事要求旧设备还在线。
+  string recovery_code = 4;
 }
 
 message G2C_LoginPush {

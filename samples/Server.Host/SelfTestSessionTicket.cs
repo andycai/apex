@@ -71,14 +71,14 @@ internal static partial class Program
     }
 
     private static async Task<(long Uid, string Ticket, ErrorCode Error)> LoginWithAsync(
-        int port, string account, string token)
+        int port, string account, string ticket)
     {
         // 每次登录用一条新连接：服务端按连接做认证，复用连接会掩盖「新连接认不回来」这类问题
         using var client = new FrameClient(port);
         await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, new C2G_LoginRequest
         {
             Account = account,
-            Token = token,
+            Ticket = ticket,
             ProtocolVersion = MsgIds.ContractVersion,
         })).ConfigureAwait(false);
 

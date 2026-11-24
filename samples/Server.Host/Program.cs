@@ -34,13 +34,28 @@ internal static partial class Program
 
     internal static readonly SignedToken Tokens = SignedToken.CreateRandom();
 
-    /// <summary>替某个账号签一张票——只有能调它的人（登录服）才能发身份。</summary>
-    internal static C2G_LoginRequest Cred(string account, TimeSpan? ttl = null)
+    /// <summary>
+    /// 造一条密码登录请求。密码取 <see cref="DemoAccounts.DemoPassword"/>（演示账号表按需建档）。
+    /// 自测里绝大多数登录都该走这条：它经过真正的 PBKDF2 校验，测的是生产路径。
+    /// </summary>
+    internal static C2G_LoginRequest Cred(string account, string? password = null)
         => new()
         {
             Account = account,
-            Token = Tokens.Issue(DemoUids.Of(account), DateTimeOffset.UtcNow.Add(ttl ?? TimeSpan.FromMinutes(10))),
+            Password = password ?? DemoAccounts.DemoPassword,
             // 协议版本对齐是登录的一部分：缺了就回 INVALID_REQUEST，所以每个造登录请求的地方都要带上
+            ProtocolVersion = MsgIds.ContractVersion,
+        };
+
+    /// <summary>
+    /// 造一条带票（跳过密码）的登录请求。票据相关的自测用这个：
+    /// 票就是上一次登录回给客户端的 session，所以「重连」在这里等价于把 session 再发一次。
+    /// </summary>
+    internal static C2G_LoginRequest CredWithTicket(string account, string ticket)
+        => new()
+        {
+            Account = account,
+            Ticket = ticket,
             ProtocolVersion = MsgIds.ContractVersion,
         };
 
@@ -228,8 +243,13 @@ internal static partial class Program
                 new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         };
         var server = new ServerHost(transport, options);
-        // 凭据校验器由宿主注入：handler 只认「令牌里的 uid」，不认客户端自报的账号
-        LoginHandler.VerifyCredential = Tokens.VerifyClaims;
+        // 两条凭据路径都由宿主注入：handler 只认校验出来的 uid，不认客户端自报的账号。
+        // 密码路径算 21 万轮 PBKDF2；票路径只验签，为的就是省掉那次哈希。
+        LoginHandler.VerifyPassword = DemoAccounts.Verify;
+        LoginHandler.VerifyTicket = Tokens.VerifyClaims;
+        // 恢复码用独立密钥做 HMAC 派生，不复用票据签名器：票据寿命上限 7 天，
+        // 而恢复码要活几年；塞进同一个签发器只能靠放松上限，那会把票据的安全边界一起放松。
+        LoginHandler.IssueRecoveryCode = RecoveryCodes.Of;
         // 会话票比起登录票活得久：重连要能静默重登，不能让用户每隔十分钟重新授权一次。
         // 票据死会话 id，所以一张泄露的票最多用到下一次登录为止。
         LoginHandler.IssueSession = (uid, sessionId, expiresAt) => Tokens.IssueSession(uid, expiresAt, sessionId);
@@ -282,14 +302,16 @@ internal static partial class Program
             // 摘流窗口：给出时间让探针被轮询到、让负载均衡把本节点从池里去掉。
             // 默认 0 = 不等待（本地调试/单机），生产上设 DRAIN_GRACE_MS=5000。
             int graceMs = int.TryParse(Environment.GetEnvironmentVariable("DRAIN_GRACE_MS"), out int g) && g > 0 ? g : 0;
-            // 默认只发一张票（联调装置用）。跨进程压测需要多条连接，每条一个账号——
+            // 默认只发一组账号密码（联调装置用）。跨进程压测需要多条连接，每条一个账号——
             // 同一 uid 再登录会把上一条连接踢掉，所以账号数必须 >= 连接数。
+            //
+            // 这里给的是账号+密码而不是签好的票：联调要打的是生产路径（PBKDF2 校验），
+            // 给票等于把被测的那一段绕过去了。演示账号表按需建档，密码是常量。
             string[] accounts = (Environment.GetEnvironmentVariable("SERVE_ACCOUNTS") ?? "interop")
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             foreach (var accountName in accounts)
             {
-                Console.WriteLine(
-                    $"interop-token={accountName}:{Tokens.Issue(DemoUids.Of(accountName), DateTimeOffset.UtcNow.AddMinutes(30))}");
+                Console.WriteLine($"interop-cred={accountName}:{DemoAccounts.DemoPassword}");
             }
 
             Console.WriteLine("== serve 模式：等待联调，Ctrl-C 结束 ==");
@@ -796,18 +818,18 @@ internal static partial class Program
 
                 // ② 伪造令牌：签名不对，登录本身被拒
                 await anon.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 42,
-                    new C2G_LoginRequest { Account = account, Token = "22473.9999999999.AAAA", ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
+                    new C2G_LoginRequest { Account = account, Ticket = "22473.9999999999.AAAA", ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var forged = await TryWaitForAsync(anon,
                     f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 42).ConfigureAwait(false);
                 CheckEq("[17] 伪造令牌登录被拒",
                     forged is null ? -1 : (int)G2C_LoginResponse.Parser.ParseFrom(forged.Value.Payload.ToArray()).Error,
                     (int)ErrorCode.TokenExpired);
 
-                // ③ 冒名：拿自己的合法令牌，但把 account 改成别人。
-                //    身份只认令牌里的 uid，账号字段不参与鉴权。
+                // ③ 冒名：拿自己的合法票，但把 account 改成别人。
+                //    身份只认票里的 uid，账号字段不参与鉴权。
                 var mine = Tokens.Issue(9001, DateTimeOffset.UtcNow.AddMinutes(5));
                 await anon.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 43,
-                    new C2G_LoginRequest { Account = account, Token = mine, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
+                    new C2G_LoginRequest { Account = account, Ticket = mine, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
                 var spoof = await TryWaitForAsync(anon,
                     f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 43).ConfigureAwait(false);
                 authUid = spoof is null ? 0 : G2C_LoginResponse.Parser.ParseFrom(spoof.Value.Payload.ToArray()).PlayerId;
@@ -815,7 +837,7 @@ internal static partial class Program
 
                 // ④ 已认证的连接不能换成另一个 uid
                 await anon.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 44,
-                    new C2G_LoginRequest { Account = account, Token = Cred(account).Token, ProtocolVersion = MsgIds.ContractVersion })).ConfigureAwait(false);
+                    Cred(account))).ConfigureAwait(false);
                 var swap = await TryWaitForAsync(anon,
                     f => f.RequestId == 44 && (f.Flags & FrameFlags.Error) != 0).ConfigureAwait(false);
                 Check("[17] 已认证连接不能换 uid", swap is not null,
@@ -969,6 +991,7 @@ internal static partial class Program
         await RpcResponseBoundariesAsync();
         await TicketSweepAsync();
         await CompositeTransportAsync();
+        await LoginCredentialPathsAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         await server.DisposeAsync().ConfigureAwait(false);

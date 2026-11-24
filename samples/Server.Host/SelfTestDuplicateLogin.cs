@@ -46,11 +46,11 @@ internal static partial class Program
         int port = transport.BoundPort;
 
         using var laptop = new FrameClient(port);
-        Check("[54] 第一条连接登录成功", (await LoginOnAsync(laptop, account, uid)).Error == ErrorCode.Unspecified);
+        Check("[54] 第一条连接登录成功", (await LoginOnAsync(laptop, account)).Error == ErrorCode.Unspecified);
 
         // 第二台设备用同一账号登录（换设备 / 清缓存重登）
         using var phone = new FrameClient(port);
-        Check("[54] 第二条连接登录成功", (await LoginOnAsync(phone, account, uid)).Error == ErrorCode.Unspecified);
+        Check("[54] 第二条连接登录成功", (await LoginOnAsync(phone, account)).Error == ErrorCode.Unspecified);
 
         // 旧连接：先拿到顶号通知
         Frame? kick = null;
@@ -99,9 +99,9 @@ internal static partial class Program
         quiet.Router.RegisterGenerated();
         await quiet.StartAsync().ConfigureAwait(false);
         using var quietOld = new FrameClient(quietTransport.BoundPort);
-        Check("[54] 未配通知时旧连接也能登录", (await LoginOnAsync(quietOld, account, uid)).Error == ErrorCode.Unspecified);
+        Check("[54] 未配通知时旧连接也能登录", (await LoginOnAsync(quietOld, account)).Error == ErrorCode.Unspecified);
         using var quietNew = new FrameClient(quietTransport.BoundPort);
-        Check("[54] 未配通知时新连接能登录", (await LoginOnAsync(quietNew, account, uid)).Error == ErrorCode.Unspecified);
+        Check("[54] 未配通知时新连接能登录", (await LoginOnAsync(quietNew, account)).Error == ErrorCode.Unspecified);
         Exception? quietAfter = null;
         try { await quietOld.ReadAsync(new CancellationTokenSource(TimeSpan.FromSeconds(2)).Token); }
         catch (Exception ex) { quietAfter = ex; }
@@ -109,16 +109,12 @@ internal static partial class Program
         CheckEq("[54] 未配通知时账号同样只留一条连接", quiet.Players.Count, 1);
     }
 
-    /// <summary>用一条已有连接登录，返回 G2C_LoginResponse。登录票当场签发：本用例只关心连接归属。</summary>
-    private static async Task<G2C_LoginResponse> LoginOnAsync(FrameClient client, string account, long uid)
+    /// <summary>用一条已有连接登录，返回 G2C_LoginResponse。本用例只关心连接归属，走密码路径。</summary>
+    private static async Task<G2C_LoginResponse> LoginOnAsync(FrameClient client, string account)
     {
         long requestId = Interlocked.Increment(ref _duplicateLoginRequestId);
-        await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, (int)requestId, new C2G_LoginRequest
-        {
-            Account = account,
-            Token = Tokens.Issue(uid, DateTimeOffset.UtcNow.AddMinutes(10)),
-            ProtocolVersion = MsgIds.ContractVersion,
-        })).ConfigureAwait(false);
+        await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, (int)requestId, Program.Cred(account)))
+            .ConfigureAwait(false);
         var frame = await client.WaitForAsync(
             f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == requestId, "G2C_LoginResponse").ConfigureAwait(false);
         return G2C_LoginResponse.Parser.ParseFrom(frame.Payload.ToArray());

@@ -70,7 +70,8 @@ internal static class Soak
         await using var server = new ServerHost(transport, options);
         server.Error += ex => errors.Enqueue($"{ex.GetType().Name}: {ex.Message}");
         server.Notice += n => errors.Enqueue($"notice: {n}");
-        LoginHandler.VerifyCredential = Program.Tokens.VerifyClaims;
+        LoginHandler.VerifyPassword = DemoAccounts.Verify;
+        LoginHandler.VerifyTicket = Program.Tokens.VerifyClaims;
         LoginHandler.IssueSession = (uid, sessionId, expiresAt) =>
             Program.Tokens.IssueSession(uid, expiresAt, sessionId);
         server.Serializers.RegisterAll();
@@ -224,7 +225,7 @@ internal static class Soak
     /// <summary>一个连接：登录一次，然后在途窗口之内持续发请求，读到响应就记一次延迟。</summary>
     private static async Task WorkerAsync(
         int port, string account, TimeSpan duration, Stats stats, CancellationToken ct,
-        string? externalToken = null)
+        string? externalTicket = null)
     {
         FrameClient conn;
         Frame login;
@@ -235,12 +236,12 @@ internal static class Soak
             conn = new FrameClient(port);
             // 外部票据：跨进程压测时客户端没有签名密钥（密钥在服务进程里随机生成），
             // 只能拿服务端自己打印的那张。同一进程内（soak）就用本地签的。
-            var loginReq = externalToken is null
+            var loginReq = externalTicket is null
                 ? Program.Cred(account)
                 : new C2G_LoginRequest
                 {
                     Account = account,
-                    Token = externalToken,
+                    Ticket = externalTicket,
                     ProtocolVersion = MsgIds.ContractVersion,
                 };
             await conn.SendAsync(Program.MakeProto(MsgIds.C2G_LoginRequest, 1, loginReq), ct)
