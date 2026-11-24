@@ -52,6 +52,20 @@ internal sealed class ContractSpec
 
     public List<MsgEntry> Messages { get; } = new();
     public Dictionary<string, MsgEntry> ByName { get; } = new(StringComparer.Ordinal);
+    /// <summary>
+    /// 每个 message 实际所在的 C# 命名空间（由它所在 proto 的 option csharp_namespace 决定）。
+    /// 不能只记一个：proto 允许一个文件一个命名空间（本仓示例按模块分 Login/Common），
+    /// 生成代码引用 DTO 时必须在编译期对着 proto 走，而不是对着「第一个文件的命名空间」走。
+    /// </summary>
+    public Dictionary<string, string> MessageNamespace { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>一个 message 的 DTO 全限定命名空间；号表 extra 里的非 proto 消息用默认值。</summary>
+    public string NamespaceOf(string messageName)
+        => MessageNamespace.TryGetValue(messageName, out var ns) ? ns : CSharpNamespace;
+
+    public IEnumerable<string> MessageNamespaces
+        => MessageNamespace.Values.Distinct(StringComparer.Ordinal);
+
     public string CSharpNamespace { get; private set; } = "";
     public string ConstantsNamespace { get; private set; } = "";
 
@@ -225,41 +239,42 @@ internal sealed class ContractSpec
     }
 
     /// <summary>
-    /// 扫所有 .proto：收消息名与 csharp_namespace，顺带查 namespace 是否一致。
+    /// 扫所有 .proto：收消息名，以及「这个文件里的消息落在哪个命名空间」。
     ///
-    /// 一致是硬要求：生成器给每个 DTO 写 `global::&lt;namespace&gt;.&lt;消息名&gt;`，
-    /// 两个 proto 各自声明不同 namespace 时，另一个文件里的消息就会生成成不存在的类型，
-    /// 而报错信息会指向生成代码，没人能从那里追回 proto。
+    /// 不要求各文件命名空间一致：proto 允许一文件一命名空间，业务按模块分（Login/Bag/Mail…）
+    /// 是正常写法。要求一致的话，要么逼业务把所有 DTO 塞进一个命名空间，
+    /// 要么报一个没人能修的错 —— 所以这里改成逐文件记录，生成代码按 message 查自己的命名空间。
+    /// 缺 option csharp_namespace 才是真的错：protoc 会把它放进全局命名空间，生成代码无从引用。
     /// </summary>
     private static HashSet<string> ParseProtos(
         List<AdditionalText> protos, ContractSpec spec, System.Threading.CancellationToken ct)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
-        string? ns = null;
-        string? nsFile = null;
 
         foreach (var proto in protos)
         {
             var text = proto.GetText(ct)?.ToString() ?? "";
             var file = proto.Path.Replace('\\', '/');
+            var found = NamespaceRegex.Match(text);
+            string ns = found.Success ? found.Groups[1].Value : "";
+            if (spec.CSharpNamespace.Length == 0 && ns.Length != 0) spec.CSharpNamespace = ns;
 
-            foreach (Match m in MessageRegex.Matches(text))
+            var declared = MessageRegex.Matches(text);
+            if (declared.Count != 0 && ns.Length == 0)
+            {
+                spec.Diagnostics.Add(new DiagItem(Diag.NamespaceMismatch, Location.None, file));
+                continue;
+            }
+
+            foreach (Match m in declared)
             {
                 var name = m.Groups[1].Value;
                 if (!names.Add(name))
                     spec.Diagnostics.Add(new DiagItem(Diag.DuplicateMessage, Location.None, name));
+                spec.MessageNamespace[name] = ns;
             }
-
-            var found = NamespaceRegex.Match(text);
-            if (!found.Success) continue;
-            var value = found.Groups[1].Value;
-            if (ns is null) { ns = value; nsFile = file; }
-            else if (ns != value)
-                spec.Diagnostics.Add(new DiagItem(Diag.NamespaceMismatch, Location.None,
-                    nsFile!, ns!, file, value));
         }
 
-        if (ns is not null) spec.CSharpNamespace = ns;
         return names;
     }
 

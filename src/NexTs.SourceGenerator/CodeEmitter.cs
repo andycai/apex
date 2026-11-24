@@ -202,7 +202,7 @@ internal static class CodeEmitter
         for (int i = 0; i < protos.Count; i++)
         {
             var m = protos[i];
-            string type = "global::" + spec.CSharpNamespace + "." + m.Name;
+            string type = "global::" + spec.NamespaceOf(m.Name) + "." + m.Name;
             b.Append("            .RegisterProto<").Append(type).Append(">(MsgIds.")
              .Append(m.Name).Append(", ").Append(type).Append(".Parser, moduleId: moduleId)")
              .AppendLine(i == protos.Count - 1 ? ";" : "");
@@ -220,7 +220,8 @@ internal static class CodeEmitter
         b.AppendLine("using System;");
         b.AppendLine("using System.Threading;");
         b.AppendLine("using System.Threading.Tasks;");
-        b.Append("using ").Append(spec.CSharpNamespace).AppendLine(";");
+        foreach (var ns in spec.MessageNamespaces)
+            b.Append("using ").Append(ns).AppendLine(";");
         b.AppendLine("using NexTs.Sessions;\n");
         b.Append("namespace ").Append(spec.ConstantsNamespace).AppendLine(";\n");
         b.AppendLine("/// <summary>");
@@ -234,10 +235,10 @@ internal static class CodeEmitter
         foreach (var m in spec.Messages)
         {
             if (m.IsExtra) continue;
-            string type = "global::" + spec.CSharpNamespace + "." + m.Name;
+            string type = "global::" + spec.NamespaceOf(m.Name) + "." + m.Name;
             if (m.Kind == "rpc_req" && m.Resp is not null && spec.ByName.ContainsKey(m.Resp))
             {
-                string respType = "global::" + spec.CSharpNamespace + "." + m.Resp;
+                string respType = "global::" + spec.NamespaceOf(m.Resp) + "." + m.Resp;
                 b.Append("    public static ValueTask<").Append(respType).Append("> ")
                  .Append(CallName(m.Name)).AppendLine("(");
                 b.Append("        this Session session, ").Append(type).AppendLine(" request,");

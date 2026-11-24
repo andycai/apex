@@ -92,7 +92,7 @@ internal static class Diag
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor NamespaceMismatch = new(
-        "NXT017", "csharp_namespace 不一致",
-        "csharp_namespace 不一致：{0} 用 {1}，{2} 用 {3}；生成代码只能引用其中一个",
+        "NXT017", "proto 缺 csharp_namespace",
+        "{0} 声明了 message 却没有 option csharp_namespace：DTO 的命名空间由 protoc 从它取，缺了就无从引用",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 }
