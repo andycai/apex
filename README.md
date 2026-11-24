@@ -142,9 +142,10 @@ python3 tools/gen_msgid.py --csharp ../next/UnityProject/Assets/Game.HotUpdate/P
 
 ```csharp
 server.Serializers.RegisterAll();                    // 生成：全量 proto 解析器，AOT 侧
-server.Router.RegisterGenerated();                   // 生成：显式 new handler，零反射
+server.Services.Add(new MyClock());                  // 依赖先登记进服务表（按参数类型取）
+server.RegisterGenerated();                          // 生成：显式 new handler（构造参数从服务表取），零反射
 server.Middlewares.Add(new LoggingMiddleware());
-server.HotReload.LoadModules(HotReloadModules.CreateAll()); // 生成：显式 new 模块
+server.HotReload.LoadModules(HotReloadModules.CreateAll(server.Services)); // 生成：同上，给模块
 
 // handler 只需写 MsgId，响应类型与配对全自动
 [MessageHandler(MsgIds.C2G_LoginRequest)]
