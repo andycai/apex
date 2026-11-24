@@ -34,6 +34,6 @@ handler 与 `IHotReloadModule` 的依赖由**构造参数**声明，源生成器
 
 handler 的构造签名成为对外契约的一部分：新增依赖 = 改构造函数，宿主必须提供；`T?` 是唯一的可选形式。生成器对非法参数（`Session`/`ServerHost`/`IConnection`）报 `NXT021` 并跳过注册，构建期就挡住「换个门牌走后门」。
 
-`ServerServices` 只接纳引用类型，值类型依赖（如自定义结构体时钟）需装箱或改为接口。
+`ServerServices` 只接纳引用类型，值类型依赖（如自定义结构体时钟）需装箱或改为接口。注册键是 `Add<T>` 的**静态类型**：handler 声明 `IClock` 就必须 `Add<IClock>(实例)`，写成 `Add(new SystemClock())` 会注册到具体类型上，取不到——错误消息会点名缺的是 `IClock`，但这条约定靠自觉，编译器管不了。
 
 正式回归由 `./scripts/verify.sh` 执行，其中第 4 步三传输各跑 `samples/Server.Host` 自测；注入相关的断言在 `SelfTestInjection.cs` 与主流程 `[67]` 用例：服务表同实例/后写覆盖、缺必需依赖抛错并点名、可选依赖缺失得 `null`、空表上 `HotReloadModules.CreateAll` 组装期失败、注入的 `HotEcho(3)` 参与 `HotPing 5 → 8` 的热更回包。
