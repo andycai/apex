@@ -110,13 +110,15 @@ internal sealed class FrameClient : IDisposable
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            // 抛普通异常而不是让 OperationCanceledException 冒出去：
-            // 裸的 “The operation was canceled.” 只说“有东西超时了”，不说超时的是哪一条，
-            // 栈顶还落在 FrameClient 里，看日志的人要先找调用方才知道是哪个用例挂了。
-            throw new InvalidOperationException(
+            // 异常**类型**不能变：调用方靠 OperationCanceledException 判定「等到超时为止」
+            // （[1] 等待超时以取消结束而不是崩连接 就是这样用的），换成别的类型等于改契约。
+            // 能换的只有消息：裸的 “The operation was canceled.” 不说超时的是哪一条，
+            // 栈顶又落在 FrameClient 里，看日志的人得自己找调用方。
+            throw new OperationCanceledException(
                 $"等待「{label}」超时（{timeoutMs}ms）：期间跳过 {skipped} 帧"
                 + (skipped == 0 ? "，一帧都没收到（服务端没回 / 连接已断）" : $"，最后一帧 0x{lastMsgId:X}")
-                + "。机器满载时可设 NEXTS_WAIT_MS 放大阈值。");
+                + "。机器满载时可设 NEXTS_WAIT_MS 放大阈值。",
+                cts.Token);
         }
     }
 
