@@ -1,0 +1,156 @@
+# Plan 03 — 跨服一致性
+
+> 覆盖：#9 跨服（改为"预留 + 结果回源"，不拆进程）· #10 跨实例状态表 · #15 outbox 多文档一致性 · #17 混沌与万连接压测 · #12（原）写队列优先级已并入 Plan 02
+> 波次 Wave 3｜规模 5–8 周｜前置：Plan 01 + Plan 02 出口判据｜下游：Plan 04 战斗结果校验依赖本计划的跨服回源
+
+---
+
+## 0. 这一份要修正一个判断
+
+初版报告把"gate/game 分离 + 服务发现"列为 P1 必做。**按已确认的规模（单服 5000、全区 20 万 = 40 个逻辑服）重新审视，这个判断要改**：
+
+- SLG 的扩容模型是**分区分服 + 赛季合服 + 跨服战**，不是动态扩缩容。区服数量由策划和运营定，不靠节点心跳自动注册 + rendezvous hash 动态选路。
+- 20 万 CCU 靠 40 个独立逻辑服承载，**每个服仍是单进程**。跨服只发生在少数场景（跨服竞技场、公会战、赛季结算）。
+- 因此正确顺序是：**先预留位置透明，跨服走"跨服服 + 结果回源"，不拆主进程、不上服务发现**。
+
+预留很便宜：4 个接口 + 1 张所有权表 + 1 组 CI 架构测试。提前实现分布式很贵：5 人后端上多进程 + 服务发现会被运维拖死，而且"一次请求经过了哪些服务"没人说得清。
+
+**诚实边界**：如果立项改成无缝大地图、单区 5 万同图，这份计划不够，底座要换。分区服卡牌+SLG 的扩展是"加节点"，不是"换底座"。
+
+---
+
+## 1. 目标
+
+| 目标 | 现在 | 目标值 |
+| --- | --- | --- |
+| 跨服能力 | `proto/topology.json` 只有 `z1/node-1` 占位；`PlayerRouter` 只解决"玩家钉哪台" | 4 个接口 + 所有权表；跨服战通过"跨服服 + 结果回源"跑通 |
+| 去重表 / 会话表 | 进程内 `RequestDeduplicator`、`PlayerSessionRegistry` | 可切换外部实现（默认仍进程内，单服部署零依赖不变） |
+| 多文档原子性 | `CommitAsync` 只保证单 actor 单文档 | outbox + 幂等消费，账目守恒 |
+| 故障注入 | 无 | 杀进程/断网/慢盘三类注入后无脏状态 |
+| 连接规模 | `MaxConnections` 默认 1024，未标定 | 单节点 2 万连接有成文数字（fd/内核参数/内存） |
+
+---
+
+## 2. 完成判据（全部可跑）
+
+| # | 判据 |
+| --- | --- |
+| 1 | **杀任一节点后重连，同一 `IdemToken` 重发不重复执行**（跨连接，不只是跨重发）；未带 `IdemToken` 的旧客户端退回原有行为 |
+| 2 | 注入"第二个写入必失败"，重放后账目守恒（道具总数不变）；outbox 消费幂等 |
+| 3 | 跨服战双进程跑通同一套端到端自测：A 服玩家 vs B 服玩家，双方视角结果一致 |
+| 4 | 杀掉跨服服进程，两个逻辑服的主循环不受影响（结果回源：失败即弃，不阻塞本地） |
+| 5 | 三类故障注入（kill -9 / 断网 / 慢盘 200ms）各 10 次，重启后无脏状态、定时器完整 |
+| 6 | 单节点 2 万连接稳态：p99、内存/连接、fd 占用、内核参数清单成文 |
+| 7 | `tools/check_arch.py` 新增"位置透明"规则：业务代码不得直接 `new TcpClient` 连对端 |
+
+---
+
+## 3. 范围与步骤
+
+### 3.1 #9 位置透明预留（M，1 周）——先做这个，别做服务发现
+
+**新增 4 个接口**（`src/NexTs.Core/Distribution/`）
+```text
+IEndpointResolver        // ActorId.Kind → 节点地址；单服实现永远返回本机
+IActorOwnership          // 所有权表：kind → {zone, node}，由 topology.json 生成
+ICrossServerCall         // 跨服调用：请求 → 应答，带超时/幂等键，结果回源
+IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
+```
+
+`proto/topology.json` 现在的内容是占位：
+```json
+{"local":{"zone":"z1","node":"node-1"},
+ "owners":[{"kind":"player","zone":"z1","node":"node-1"},
+           {"kind":"room","zone":"z1","node":"node-1"}]}
+```
+
+生成器（`src/NexTs.SourceGenerator/TopologySpec.cs`）已经能读它并产出 `Topology.g.cs`（`next/Server/Host/obj/generated/Topology.g.cs` 已存在）。本计划把 `IActorOwnership` 接到这份生成物上，并加一条 NXT 诊断：**同一个 kind 出现在两个 owner 里就是编译错误**（现在 NXT013 只报歧义警告）。
+
+**关键原则（写进文档与架构测试）**：
+- **单一写入者**：一份玩家数据同一时刻只能有一个写入者。跨服线上事故九成根因是这条被破坏（道具复制、等级回退、结算丢包）。
+- **跨服优先结果回源**：跨服战由跨服服算，把**结果**（胜负、奖励列表）回写给各逻辑服，逻辑服自己落库。不要"跨服服直接写 A 服玩家的道具"。
+- **不做**：服务发现、Control Center、K8s 编排、租约式跨服写、分布式事务框架。
+
+### 3.2 #10 跨实例状态表（L，1.5–2 周，条件性）
+
+**前提**：只有在真正需要"多 gate 前置 + 玩家在 gate 间漂移"时才做。单服单进程部署时这块**一行都不用开**——默认实现仍是进程内，零外部依赖不变。
+
+**方案**：把三张表抽接口，给 Redis 实现
+- `RequestDeduplicator`（`src/NexTs.Core/Sessions/RequestDeduplicator.cs`）
+- `PlayerSessionRegistry`（`src/NexTs.Core/Sessions/PlayerSessionRegistry.cs`）
+- 限速配额（Plan 02 #16 的产物）
+
+**必须修正的一个真实缺陷**（本计划发现）
+
+现在的去重键是 `Key(long Uid, long ConnectionId, int MsgId, int RequestId)`（`RequestDeduplicator.cs:33`），且**注释明确解释了为什么必须含 `ConnectionId`**：RequestId 是**按连接**分配的，玩家重连后从 1 重新编号，只按 uid 记会让新连接的第 1 号请求命中旧连接的缓存，回放一份毫不相干的响应。
+
+所以"删掉 ConnectionId"这个看起来显然的修法是**错的**。真实的缺口更窄：**玩家断线重连后，客户端重发同一次请求，会因 uid 相同但 ConnectionId 与 RequestId 都变了而重新执行一次**——对 `AddCoinsReq` 这类非幂等操作就是双倍发币。
+
+**已定方案——`IdemToken`（键 = `(Uid, IdemToken)`）**：
+
+不做"客户端重连后保持 RequestId 单调"那条路——它依赖每个客户端实现正确，一处漏改就是双倍发币，而且没有任何机制能拦住。改成依赖**一个字段传对**。
+
+**帧格式变更**（`src/NexTs.Core/Protocol/Frame.cs`）
+
+`FrameFlags` 新增 `HasIdemToken = 64`。带该标志时，帧头在 `RequestId` 之后追加 **8 字节 `IdemToken`**（`long`，客户端生成的单调序号或 guid 折叠值）：
+
+```
+[Length:4][Flags:1][MsgId:4][RequestId:4]([IdemToken:8])[Payload:N]
+Length = 9 + N            // 无 token
+Length = 17 + N           // 有 token
+```
+
+**去重键改为**：
+```text
+Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
+```
+
+- `ConnectionId` 去掉了：它原本存在的唯一理由是"RequestId 按连接分配、重连后从 1 重新编号会撞车"。换成客户端全局单调的 `IdemToken` 后，重连不再重置，撞车前提消失。
+- `MsgId`/`RequestId` 也去掉了：同一 `IdemToken` 配不同 MsgId 只可能是客户端 bug，此时**应当命中缓存并被拒绝**，而不是当成两个请求各执行一次。
+- 命中缓存时回放第一次的响应帧（现有行为不变）。
+
+**客户端契约（必须写进 proto 与生成器校验）**：
+- `IdemToken` 由客户端**按 uid 持久化**（存本地，重装/换设备重置），进程内单调递增，**重连后继续递增不重置**。
+- 只有声明为 `rpc_req` 的消息才允许带 `IdemToken`；`push`/`notify`/`rpc_resp` 带了就是协议错误（生成器产到 `MsgMeta` 里做运行期断言）。
+- 未带 `HasIdemToken` 的请求退回现有行为（键含 `ConnectionId`，见 `RequestDeduplicator.cs:33` 的注释），保证老客户端不被这个改动打断。
+
+**迁移与兼容**：
+- 新增的是**可选**帧头字段：不带就不占字节，老客户端包体不变。
+- 去重表键变了 → 上线时表内旧条目自然过期（窗口 2 分钟），不需要迁移。
+- 存储从 `Dictionary<Key, Entry>` 改 `(Uid, IdemToken)` 后，容量语义不变（`RequestDeduplicationCapacity` 默认 8192，淘汰最旧）。
+
+**为什么不用 `MsgId` 兜底**：`AddCoinsReq` 现在还有业务层的 `IdemKey` 字段。本方案落地后它变为**冗余**——但不要马上删（客户端灰度期），在 `msg_id.json` 里标记 `deprecated`，下个大版本移除。业务层幂等键的价值只剩"跨账号/跨服幂等"，那属于 Plan 03 §3.1 的 `ICrossServerCall`。
+
+**Redis 依赖**：这是本项目第一次引入外部依赖。`NexTs.Core` 必须保持零依赖 → Redis 实现放在新工程 `src/NexTs.Persistence.Redis`，`check_arch.py` 的依赖方向规则覆盖它。
+
+### 3.3 #15 outbox 多文档一致性（M，1 周，与 Plan 02 的 #5 同设计轮）
+
+**问题**：Plan 02 拆分区后，`CommitAsync` 的"单 actor 单文档"保证不再够用。扣道具（inventory 分区）+ 发邮件（mail 分区）+ 写流水（log 集合）是三次写，中途崩就是半成功。
+
+**方案**：
+- 每个业务操作在 Actor 内构造一个**操作组**（`OpGroup`，带 `OpId`），先写 outbox 记录（`{OpId, uid, ops[], status}`），再按分区写，最后标 `done`。
+- 崩溃恢复：启动时扫 `status != done` 的 outbox，**重放**。每个 op 必须幂等（按 `OpId` 去重）。
+- 消费端幂等：邮件落库时带 `OpId` 作为唯一键。
+- 保留"回包前必须落库"的现有语义（`Actor.CommitAsync` 的注释：经济类操作必须在回包前调用），outbox 不改变这条，只是在落库内部加一层可重放。
+
+**风险**：outbox 让写入变成 2–3 倍往返。必须配合 Plan 02 的 `bulkWrite` 合并，否则写放大治理白做。压测要给出"开 outbox 前后"的写入字节与延迟对比。
+
+### 3.4 #17 混沌与万连接压测（M，1.5 周）
+
+- 单节点 2 万连接标定：fd 上限（`ulimit -n`）、`net.core.somaxconn`、`tcp_max_syn_backlog`、每个连接的服务端内存占用（`Session` + `Channel` + `ArrayPool` 租借量）。
+- 故障注入：kill -9（状态与定时器恢复）、断网（在飞 RPC 的超时与重连）、慢盘（Mongo 200ms 延迟下的行为——落库失败是否会让 Actor 卡死）。
+- 现有 `scripts/drain.sh` 已验证三段停机，扩展到"排空期间有跨服调用在飞"。
+- `MaxConnections` 默认值从 1024 提到可配置的推荐档（2 万需要 OS 参数配合，不能只改代码）。
+
+---
+
+## 4. 规模与风险
+
+| 项 | 规模 | 主要风险 |
+| --- | --- | --- |
+| #9 位置透明预留 | M / 1 周 | 预留变提前实现——必须靠"CI 里没有多进程部署"来约束 |
+| #10 跨实例状态表 | L / 1.5–2 周 | 首次引入 Redis 依赖；`IdemToken` 帧格式变更需客户端同步发版，故排在客户端有版本控制之后 |
+| #15 outbox | M / 1 周 | 2–3 倍写放大，与 Plan 02 bulkWrite 强耦合 |
+| #17 混沌压测 | M / 1.5 周 | 2 万连接受 OS 参数限制，不能只在代码里"支持" |
+
+**出口判断**：判据 1–7 全绿。判据 3（跨服战双进程）是这份计划的核心交付；判据 4（跨服服挂掉不影响本地）是"结果回源"取舍是否成立的唯一证明。

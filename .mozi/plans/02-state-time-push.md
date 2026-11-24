@@ -1,0 +1,116 @@
+# Plan 02 — 状态、时间与推送
+
+> 覆盖：#5 状态分片与写放大 · #6 持久定时器 · #7 推送分组与批量写 · #11–#14 Session 热路径（四项合并）· #16 契约配额
+> 波次 Wave 2｜规模 4–6 周｜前置：Plan 01 的出口判据（尤其基准表）｜下游：Plan 03 的事务边界
+
+---
+
+## 1. 目标
+
+把"单进程内核"从**能跑**推进到**能承载 5000 在线 × 100KB 状态**：
+
+| 目标 | 现在 | 目标值 | 依据 |
+| --- | --- | --- | --- |
+| 单 actor 每 5s 落库字节 | 100 KB（整份 `ReplaceOne`） | **< 5 KB** | 15 万定时器 + 100KB 状态必须只写变更分区 |
+| 5000 在线稳态 Mongo 写入 | 推算 20 MB/s（乐观值，20% dirty） | **< 10 MB/s** | 单副本集可用上限的一半，留扩容余量 |
+| 玩家业务定时器 | 0（只有 `PeriodicTimer` 扫与刷） | 稳态 15 万 / 容量 50 万，抖动 ±100ms | 5000 × 30 |
+| 联盟广播 p99 | 每帧一次 `SendAsync` + 一次 `_sendGate` | **< 10ms**（200 人、1 万帧/s） | 卡牌+SLG 的社交强依赖 |
+| 每帧分配 | 829 B/帧（8 连接空 handler） | **< 200 B/帧** | 10 万 msg/s 时 8MB/s → 2MB/s gen0 |
+
+---
+
+## 2. 完成判据（全部可跑）
+
+| # | 判据 | 验证方式 |
+| --- | --- | --- |
+| 1 | 单 actor 稳态每 5s 写入 < 5 KB | Plan 01 基准工程的 Mongo 写字节计数器，5 次 median |
+| 2 | 5000 在线稳态 Mongo 写入 < 10 MB/s | 同上；同时看 Mongo `serverStatus.opcounters` |
+| 3 | 10 万定时器触发抖动 < 100ms | 定时器工程内置抖动直方图 p99 |
+| 4 | 杀进程重启后定时器一个不丢、重复触发幂等 | kill -9 后重启，比对 `state.timers` 与服务端触发日志 |
+| 5 | 同一 actor 的两个定时器同 tick 到期时**串行执行** | 断言两条处理不交叉（用序号打点） |
+| 6 | 200 人联盟广播 1 万帧/s，p99 < 10ms，单慢连接不影响其余 199 人 | 基准工程注入一个 `SendTimeout` 边缘的慢连接 |
+| 7 | 并发 8 请求 p99 不被最长者决定 | 注入 1 个 200ms 慢 handler + 7 个快 handler |
+| 8 | 每帧分配 < 200 B | `scripts/alloc.sh` |
+| 9 | `FrameFlags.Compressed` 要么真实现、要么删掉 | 代码里不存在"预留但未实现"的位 |
+
+---
+
+## 3. 范围与步骤
+
+### 3.1 #5 状态分片与写放大（L，1.5–2 周）
+
+**现状**：`src/NexTs.Persistence.Mongo/MongoStateRepository.cs` 整份 `TState` `ReplaceOne`；集合名 `actor_state_{typeof(TState).Name.ToLowerInvariant()}`。`PlayerState` 一旦到 100KB，每轮 flush 就是 100KB 走网络。
+
+**方案**：
+- `PlayerState` 拆 4 个 BSON 子文档：`base` / `inventory` / `army` / `quest`。变更时只 replace 被改的分区。
+- 集合按 Kind 分（`StateKey.Of(Id)` 已支持 Kind，现成的），不再按 `TState` 类型名——同一类型不同 Kind 的 Actor 落到同一集合会互相挤索引。
+- 同一轮 flush 的多个 actor 用 `bulkWrite` 合并（现在每个 actor 一次独立往返）。
+- 保留整份快照作为兜底（`snapshot` 字段，低频写），用于灾难恢复与跨分区重建。
+
+**必须同时设计**：拆子文档 = **改事务边界**。扣道具（inventory）+ 写部队（army）变成两次写，中间崩就是半成功。这就是 Plan 03 的 outbox 必须与本计划**同一设计轮**的原因。本计划只定义"哪些字段属于哪个分区、分区的写入顺序与幂等要求"，outbox 的落库协议在 Plan 03。
+
+**风险**：`StateDocument<TState>` 的 `Version` 乐观锁现在覆盖整份文档，拆分区后每个分区要有自己的 `Version`，否则 A 分区改了会让 B 分区的并发写误判冲突。
+
+### 3.2 #6 持久定时器（L，2 周）
+
+**现状**：`src` 内没有任何定时器抽象，只有两处 `PeriodicTimer`（`ServerHost.cs:327` 扫描、`Actor.cs` 落库刷）。
+
+**方案**（新 `src/NexTs.Timers`）
+- 分层时间轮：ms / s / min 三层。A 类定时器精度 ±100ms 落 s 层即可，避免 ms 层的空转成本。
+- **定时器住在 Actor 状态里**（`state.timers[]`），随状态一起落库 → 崩溃即恢复。
+- 启动重建：Mongo 多键索引 `state.timers.nextDueAt`，节点启动只扫自己归属的 Actor。
+- 到期**批量投递回 Actor 邮箱**（而不是在定时器线程里跑 handler）——保证与普通消息**串行**，不破坏 Actor 的单读者语义。
+- **兜底查询与定时器必须走同一个 `Settle()`**：行军到达的结算逻辑，定时器触发与客户端主动拉取要调同一个函数，不能两套代码各算一遍（这是 SLG 数据不一致的经典来源）。
+- 坐标不要每秒记：行军存 `(起点, 终点, T_start, T_end)`，位置用公式推算。
+- B 类系统定时器走独立集合 + 5 字段 cron，运营改了当轮生效，不发版。
+- C 类（战斗结算等 ms 级瞬时）纯内存时间轮，不落库。
+
+**`ActorBase` 需要的新接口**（这是本计划唯一的公共 API 扩张）
+```
+ScheduleAsync(string timerId, DateTimeOffset dueAt, string payload)   // timerId 幂等：同 id 重排覆盖
+CancelAsync(string timerId)
+```
+两个方法都返回 `ValueTask`，内部只改 `state.timers` 并唤醒时间轮；投递由时间轮负责，业务侧不感知。
+
+**风险**：
+- 邮箱投递会与业务消息竞争队列位置 → 定时器项要带优先级（这也是 3.4 的写队列优先级设计的同源问题，一起做）。
+- 时间轮 bucket 粒度与 ±100ms 的取舍要压测定，不要拍脑袋。
+- 50 万定时器在同一秒到期（赛季结算）会打爆邮箱 → 必须有分批投递与削峰参数。
+
+### 3.3 #7 推送分组与批量写（M，1 周）
+
+**现状**：`src` 内 `Group`/`Room`/`Topic`/`Subscribe` 命中 0（只有 `ActorId.Room`）。`Session.SendBytesAsync` 每帧一次 `SendAsync` + 一次 `_sendGate` 信号量。
+
+**方案**：
+- 进程内订阅表，四个命名空间：`guild` / `alliance` / `zone` / `channel`。
+- 组名命名空间化：`"{Service}/{Method}/{group}"`，抄 MagicOnion 的做法（`MagicOnion.Server/Hubs/HubGroupRepository.cs:24,33`）——比裸 string 少一类串用事故。
+- 广播时 payload **只编码一次**，多连接共享同一段 buffer（配合 3.4 的 `ArrayPool`）。
+- 每连接一次 flush 合并写：把 N 个帧拼进一个 `IBufferWriter` 再一次性 `SendAsync`。
+- 慢订阅者隔离：靠已有的 `SendTimeout=10s` + 慢消费者踢除机制（`Session.SendBytesAsync` 已有），广播路径要保证一个卡死的连接**不阻塞**其余 199 人。
+
+### 3.4 #11–#14 Session 热路径（M，1 周，四项必须同批）
+
+> **合并理由**：四项全落在 `src/NexTs.Core/Sessions/Session.cs`（410 行）与 `src/NexTs.Core/Protocol/Frame.cs` 两个文件。按"一个文件同时只能有一个写者"，拆开必冲突。
+
+- **#11 `ArrayPool` 消分配**：`Session.cs:193` 的 `frame.Payload.ToArray()` 是主分配点（`InboundFrame` 携带 `byte[]`）。改成从 `ArrayPool<byte>.Shared` 租，`InboundFrame` 处理完归还。目标 829 B/帧 → < 200 B/帧。**小心**：`ITransportSink.OnData` 的 `ReadOnlyMemory<byte>` 由传输层复用，租来的 buffer 必须在 handler 完成前有效——生命周期要写清楚，否则是 use-after-return。
+- **#12 写队列优先级**：响应/心跳优先于大推送。战报推包不能堵回包。
+- **#13 解队头阻塞**：现在 handler **单连接串行**（`Session.Consumption` → `RunAsync`）。SLG 登录后客户端常并发发 5–8 个请求（拉主城、拉部队、拉邮件、拉任务），一个慢查询会堵住后面全部。方案：按 `msgId` 在契约里声明并行 lane（`msg_id.json` 的 `kinds` 旁边加一个可选 `lane` 字段），只读类 handler 走并发 lane，写类仍串行。
+- **#14 `Compressed` 位**：`FrameFlags.Compressed = 16` 现在预留未实现 = 负债。要么落地（仅在 payload > 阈值时压缩，注意 CPU 换带宽在移动端是负收益），要么删掉这个位。**倾向删掉**，等真有带宽瓶颈再按数据加。
+
+### 3.5 #16 契约按用途配额（S，2–3 天）
+
+`proto/msg_id.json` 的 `ranges` 已有号段，缺按用途的限速配额表。给 `kinds` 旁边加可选 `quota` 字段（如 `{"perSecond": 5, "burst": 10}`），生成器产到 `MsgMeta`。现在是连接级令牌桶（`Session.TryConsumeMessage`），只能防洪水，防不住"某个玩法刷接口"。
+
+---
+
+## 4. 规模与风险
+
+| 项 | 规模 | 主要风险 |
+| --- | --- | --- |
+| #5 状态分片 | L / 1.5–2 周 | 事务边界改动，必须与 Plan 03 outbox 同设计；分区 Version 语义 |
+| #6 定时器 | L / 2 周 | 邮箱竞争、50 万同秒到期削峰、`Settle()` 双实现 |
+| #7 推送分组 | M / 1 周 | 共享 buffer 生命周期；慢订阅者隔离要靠已验证的踢除路径 |
+| #11–14 热路径 | M / 1 周 | `ArrayPool` use-after-return 是最容易引入的内存安全 bug |
+| #16 配额 | S / 2–3 天 | 配额值需要策划给，框架只提供机制 |
+
+**出口判断**：判据 1–9 全绿。特别地，判据 4（杀进程重启定时器不丢）是 Plan 03 多进程的前置——单进程都恢复不了，多进程只会更糟。

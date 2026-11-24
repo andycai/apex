@@ -35,10 +35,14 @@ generated/
 Thumbs.db
 desktop.ini
 
-# ── 过程产物：.mozi/ 只入库存 handoff ──
+# ── 过程产物：.mozi/ 只入库 handoff / idea / plans（publish.json 是本机技能链接状态）──
 .mozi/*
 !.mozi/handoff/
 !.mozi/handoff/**
+!.mozi/idea/
+!.mozi/idea/**
+!.mozi/plans/
+!.mozi/plans/**
 
 # ── 临时现场 ──
 .worktrees/
@@ -46,10 +50,21 @@ desktop.ini
 tmp/
 .tmp/
 
-# 环境本地链接（publish 产出，不入库）
-.agents/
+# Agent / 工具状态（各自带缓冲与数据库，不入库）
 .claude/
+.codex/
+.pi/
+.codegraph/
+.agents/
+.workbuddy/
+.superpowers/
+.ruff_cache/
 
 # Python 工具副产物（tools/*.py 被 import 时生成）
 __pycache__/
 *.pyc
+
+# Node 工具副产物（agent harness 本地安装）
+node_modules/
+package.json
+package-lock.json
