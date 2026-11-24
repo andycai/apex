@@ -5,35 +5,22 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <!-- 生成器产物落在 obj/generated，编译期可见，不再提交到仓库 -->
-    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
-    <CompilerGeneratedFilesOutputPath>$(BaseIntermediateOutputPath)generated</CompilerGeneratedFilesOutputPath>
   </PropertyGroup>
 
+  <!-- 宿主只剩装配与生命周期。演示业务在 ../Demo.Server，断言在 ../../tests/NexTs.SelfTest。
+       契约生成物（MsgIds/MsgMeta/ProtoRegistry/HandlerRegistration/HotReloadModules）与 proto
+       消息类都由 Demo.Server 产出一次：这里若也跑生成器，同一个全限定名会在两个程序集里
+       各出现一份，调用点全部变成 CS0121 二义性。 -->
   <ItemGroup>
     <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
+    <ProjectReference Include="../../src/NexTs.Hosting/NexTs.Hosting.csproj" />
+    <ProjectReference Include="../Demo.Server/Demo.Server.csproj" />
+    <ProjectReference Include="../../tests/NexTs.SelfTest/NexTs.SelfTest.csproj" />
     <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
     <ProjectReference Include="../../src/NexTs.Transport.WebSocket/NexTs.Transport.WebSocket.csproj" />
     <ProjectReference Include="../../src/NexTs.Transport.Kcp/NexTs.Transport.Kcp.csproj" />
     <ProjectReference Include="../../src/NexTs.Transport.Composite/NexTs.Transport.Composite.csproj" />
     <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
     <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
-
-    <!-- 生成器按 Analyzer 方式接入：不把 Roslyn 依赖带进宿主 -->
-    <ProjectReference Include="../../src/NexTs.SourceGenerator/NexTs.SourceGenerator.csproj"
-                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
-
-    <!-- 契约单一数据源，作为 AdditionalFiles 喂给生成器。
-         proto 只管消息形状（可以有多个文件），编号/角色/号段都在 msg_id.json 里。 -->
-    <AdditionalFiles Include="../../proto/*.proto" LinkBase="Contract" />
-    <AdditionalFiles Include="../../proto/msg_id.json" Link="Contract/msg_id.json" />
-    <AdditionalFiles Include="../../proto/topology.json" Link="Contract/topology.json" />
-
-    <!-- Grpc.Tools 自带 protoc + C# 插件：build 时生成消息类 -->
-    <PackageReference Include="Grpc.Tools" Version="2.66.0" PrivateAssets="all" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Protobuf Include="../../proto/messages.proto" ProtoRoot="../../proto" GrpcServices="None" />
   </ItemGroup>
 </Project>

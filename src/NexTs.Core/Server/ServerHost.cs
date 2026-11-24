@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using NexTs.Actors;
+using NexTs.Diagnostics;
 using NexTs.HotReload;
 using NexTs.Protocol;
 using NexTs.Routing;
@@ -368,7 +369,14 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         foreach (var session in _sessions.Values)
         {
             string? reason = null;
-            if (_options.UnauthenticatedTimeout > TimeSpan.Zero && !session.IsAuthenticated
+            // 「在飞」豁免：首包正在处理时不算连着不说话。PBKDF2 抖动、DB 慢查询都会让登录
+            // 跨过窗口，而此时杀连接就是玩家看到登录无响应——最难查的一类线上问题。
+            // 豁免本身必须有界：无凭据客户端持续刷登录请求就能一直保持一帧在飞，
+            // 所以超过 <see cref="ServerOptions.RpcTimeout"/> 还在飞的那帧不再受保护——
+            // handler 本来就该在这个尺度内结束。
+            bool inFlight = session.InFlightSinceUtc is { } since
+                && now.UtcDateTime - since < _options.RpcTimeout;
+            if (_options.UnauthenticatedTimeout > TimeSpan.Zero && !session.IsAuthenticated && !inFlight
                 && now.UtcDateTime - session.CreatedUtc >= _options.UnauthenticatedTimeout)
             {
                 reason = $"连接 {session.Id} 在 {_options.UnauthenticatedTimeout.TotalSeconds:0.#}s 内没有完成认证，断开并归还名额";
@@ -496,6 +504,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             {
                 // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
                 _metrics.SlowConsumerDropped();
+                NexTsTelemetry.SlowConsumerDropped.Add(1);
                 Detach(s);
                 Notice?.Invoke(reason switch
                 {
@@ -555,6 +564,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             Error?.Invoke(ex);
         }
         Notice?.Invoke($"uid={uid} 在另一条连接上重新登录，旧连接 {existing.Id} 收到顶号通知后断开");
+        NexTsTelemetry.Kicked.Add(1);
         Detach(existing);
         existing.Connection.Close();
     }
@@ -637,6 +647,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 // 429 有两条出口（这里的令牌桶 + handler 抛出的限速异常），两边都要计数，
                 // 否则「到底拒了多少」这个问题只有一半答案。
                 _metrics.RateLimited();
+                NexTsTelemetry.RateLimited.Add(1);
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.RateLimited, "请求过于频繁").ConfigureAwait(false);
@@ -733,7 +744,32 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 Flags = flags,
                 Message = message,
             };
-            await _pipeline.InvokeAsync(session, ctx, CancellationToken.None).ConfigureAwait(false);
+
+            // 只量管线执行，不含上面的闸门与反序列化：运维问「哪个 handler 慢」时，
+            // 把限速/鉴权/去重的开销摊进 handler 耗时只会让数字无法归因。
+            // 没有监听者时 activity 为 null、histogram 的 Record 是一次空委托调用。
+            long startedAt = MonotonicTimer.GetTimestamp();
+            var activity = NexTsTelemetry.StartHandler(inbound.MsgId, session.UserId);
+            try
+            {
+                await _pipeline.InvokeAsync(session, ctx, CancellationToken.None).ConfigureAwait(false);
+                NexTsTelemetry.HandlerDuration.Record(
+                    MonotonicTimer.ElapsedMs(startedAt, MonotonicTimer.GetTimestamp()),
+                    new KeyValuePair<string, object?>("nexts.msg_id", inbound.MsgId),
+                    new KeyValuePair<string, object?>("nexts.outcome", "ok"));
+            }
+            catch
+            {
+                NexTsTelemetry.HandlerDuration.Record(
+                    MonotonicTimer.ElapsedMs(startedAt, MonotonicTimer.GetTimestamp()),
+                    new KeyValuePair<string, object?>("nexts.msg_id", inbound.MsgId),
+                    new KeyValuePair<string, object?>("nexts.outcome", "error"));
+                throw;
+            }
+            finally
+            {
+                activity?.Dispose();
+            }
 
             if ((flags & FrameFlags.RpcRequest) == 0) return;
 

@@ -14,10 +14,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 SAMPLES = ROOT / "samples"
+TESTS = ROOT / "tests"
 CORE = "src/NexTs.Core/"
 
 # 扫描范围有两层，别把两者混成一个 True：
-#   lambda p: True          -> src/ 与 samples/ 都查（纯行为约束，宿主里违规一样是违规）
+#   lambda p: True          -> src/ samples/ tests/ 都查（纯行为约束，哪儿违规都是违规）
 #   p.startswith(CORE)      -> 只查 Core（分层约束，只对基底库有意义）
 #   p.startswith("src/")    -> 跳过 samples（示范代码有意偏离框架纪律的地方，见各自 why）
 
@@ -63,13 +64,28 @@ RULES = [
     ),
 ]
 
+# 工程引用层规则。上面 RULES 都是扫 .cs 文本，捕获不到「谁 ProjectReference 了谁」——
+# 而分层恰恰是靠 csproj 表达的那条事实：写代码时看不出来，只有包图能证明。
+# 每项： (名字, 被检查的工程 csproj 相对路径, 禁止出现的引用子串, 为什么)
+PROJECT_RULES = [
+    (
+        "分层不逆转（Core 不得引用 Hosting）",
+        "src/NexTs.Core/NexTs.Core.csproj",
+        "NexTs.Hosting",
+        "Hosting 依赖 Core 才成立；反过来就会让「零依赖基底」一夜之间长出装配、"
+        "HTTP 探针、TLS 与信号处理——那时候 Core 已经不是可移植的基底了。",
+    ),
+]
+
 
 def source_files() -> list[Path]:
     # obj/ 与 bin/ 放的是生成器产物，不是人写的边界。
-    # samples/ 一定在里面：宿主与探针是新增代码最容易被写下 `Assembly.GetTypes()`
-    # 或绕开数据所有权的地方，只扫 src/ 等于把最没纪律的那一半关在门外。
+    # samples/ 与 tests/ 一定在里面：宿主、探针、自测是新增代码最容易被写下
+    # `Assembly.GetTypes()` 或绕开数据所有权的地方，只扫 src/ 等于把最没纪律的那半关在门外。
+    # tests/ 曾经漏在外面——自测体从 samples/ 搬过去时，扫描文件数从 97 掉到 68，
+    # 规则一条没红却少看了 30 个文件。这类"变绿是因为少看了"必须由范围本身兜住。
     return [
-        p for root in (SRC, SAMPLES) for p in root.rglob("*.cs")
+        p for root in (SRC, SAMPLES, TESTS) for p in root.rglob("*.cs")
         if "obj" not in p.parts and "bin" not in p.parts
     ]
 
@@ -117,6 +133,54 @@ def find(pattern: str, files: list[Path], in_scope) -> list[str]:
     return offenders
 
 
+# 允许携带 NuGet 依赖的工程白名单，附带理由。其余 src/ 工程一旦出现 PackageReference 就是破坏
+# 「零依赖」的承诺——而且往往是以「只是个小的工具库」为理由进来的。
+# 每项： (工程相对路径, 为什么它可以有)
+PACKAGE_WHITELIST = {
+    "src/NexTs.SourceGenerator/NexTs.SourceGenerator.csproj":
+        "源生成器必须用 Roslyn（PrivateAssets=all，不进产物）",
+    "src/NexTs.Protobuf/NexTs.Protobuf.csproj":
+        "protobuf 运行时本身就是外部库，没有替代品",
+    "src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj":
+        "仓储实现必然依赖驱动；它已在 src/ 最外层，Core 不引用它",
+}
+
+
+def check_no_new_packages() -> list[tuple[str, list[str]]]:
+    """src/ 下除白名单外不得出现 PackageReference。
+
+    为什么必须是规则而不是「记得别加」：加一个 NuGet 当次永远编译通过、测试通过，
+    代价（AOT 裁剪失败、体积、传递依赖、供应链）要到发布前才暴露。
+    这类“现在没事、以后出事”的约束只能由 CI 拦。
+    """
+    offenders = []
+    for project in sorted((ROOT / "src").rglob("*.csproj")):
+        rel = project.relative_to(ROOT).as_posix()
+        if rel in PACKAGE_WHITELIST:
+            continue
+        text = re.sub(r"<!--.*?-->", "", project.read_text(encoding="utf-8"), flags=re.S)
+        for no, line in enumerate(text.splitlines(), 1):
+            if "<PackageReference" in line:
+                offenders.append(f"{rel}:{no}: {line.strip()}")
+    return [("零依赖（src/ 不得新增 NuGet）", offenders)] if offenders else []
+
+
+def check_project_rules() -> list[tuple[str, list[str]]]:
+    """按 csproj 文本查工程引用。读文本而不是解析 MSBuild：同一份文件里漂开一个
+    Directory.Build.props 引用时，文本检查会漏（那时该补的是另一条规则），
+    但换掉 XML 解析器并不会让那条漏变成不漏。"""
+    failures = []
+    for name, project, forbidden, _why in PROJECT_RULES:
+        path = ROOT / project
+        if not path.exists():
+            failures.append((name, [f"{project}: 文件不存在"]))
+            continue
+        for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if forbidden in line and ("ProjectReference" in line or "PackageReference" in line):
+                failures.append((name, [f"{project}:{no}: {line.strip()}"]))
+    return failures
+
+
 def main() -> int:
     files = source_files()
     failures: list[tuple[str, list[str]]] = []
@@ -134,6 +198,18 @@ def main() -> int:
         if offenders:
             failures.append((name, offenders))
 
+    for name, offenders in check_project_rules():
+        # 同一个工程可能多行越界，按规则名合并成一条，报告里别出现同名两遍。
+        for existing_name, existing in failures:
+            if existing_name == name:
+                existing.extend(offenders)
+                break
+        else:
+            failures.append((name, offenders))
+
+    for name, offenders in check_no_new_packages():
+        failures.append((name, offenders))
+
     if failures:
         for name, offenders in failures:
             print(f"FAIL {name}")
@@ -142,7 +218,7 @@ def main() -> int:
         print(f"=== 架构检查失败：{len(failures)} 项 ===")
         return 1
 
-    print(f"=== 架构检查通过（{len(RULES) + 1} 项 / {len(files)} 个源文件） ===")
+    print(f"=== 架构检查通过（{len(RULES) + len(PROJECT_RULES) + 2} 项 / {len(files)} 个源文件） ===")
     return 0
 
 

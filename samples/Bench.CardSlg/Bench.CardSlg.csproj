@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>NexTs.Bench</RootNamespace>
+    <!--
+      本工程不跑源生成器、不带 proto 项：它只用 Demo.Server 已经生成好的
+      MsgIds / MsgMeta / ProtoRegistry，自己再生成一份就会出现同名的
+      NexTs.Demo.MsgIds 二义性（CS0121）。
+    -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
+    <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
+    <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
+    <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
+    <ProjectReference Include="../Demo.Server/Demo.Server.csproj" />
+  </ItemGroup>
+
+  <!--
+    真表模式：dotnet build -p:BenchRealConfig=true
+    会额外引用业务仓的 Luban 加载器，让「配置表 26 万字节真实解析」进基准。
+    默认关掉，是为了让框架仓在没检出 ../next 时也能独立构建与验证。
+  -->
+  <PropertyGroup Condition="'$(BenchRealConfig)' == 'true'">
+    <DefineConstants>$(DefineConstants);BENCH_REAL_CONFIG</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(BenchRealConfig)' == 'true'">
+    <ProjectReference Include="../../../next/Server/Config/Next.Server.Config.csproj" />
+  </ItemGroup>
+
+</Project>

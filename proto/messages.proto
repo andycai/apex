@@ -123,3 +123,60 @@ message AddCoinsRes {
 message BroadcastNotify {
   string text = 1;
 }
+
+// ── 卡牌 + SLG 负载切片（samples/Bench.CardSlg 用）──
+// 形状刻意贴近真实链路：拉主城 → 行军下达 → 结算 → 拉邮件。
+// 只有请求/响应两个方向，没有 push —— 基准测的是「一来一回」的成本。
+
+message CitySnapshotReq {
+  int64 uid = 1;
+}
+
+message CitySnapshotRes {
+  int32 code       = 1;
+  int32 city_level = 2;
+  int64 power      = 3;
+  int32 item_count = 4;
+  int32 troop_count = 5;
+}
+
+message MarchOrderReq {
+  int64 uid       = 1;
+  int32 troop_id  = 2;
+  int32 target_x  = 3;
+  int32 target_y  = 4;
+  int64 arrive_at = 5;
+  // 业务幂等键：行军下达是最典型的「重发就多一队兵」的操作。
+  string idem_key = 6;
+}
+
+message MarchOrderRes {
+  int32 code     = 1;
+  int64 march_id = 2;
+  int64 arrive_at = 3;
+}
+
+message MarchSettleReq {
+  int64 march_id = 1;
+  // 基准专用：不填则用会话 uid。填了就能从一个连接把负载摊到全部 actor 上，
+  // 否则 64 条连接只能压到 64 个玩家，「2 万 actor 稳态」这条假设根本测不到。
+  int64 uid      = 2;
+}
+
+message MarchSettleRes {
+  int32 code       = 1;
+  int32 loot_items = 2;
+  int64 coins      = 3;
+  int64 mail_id    = 4;
+}
+
+message MailPullReq {
+  int32 page = 1;
+  int64 uid  = 2;   // 同上：0 则用会话 uid
+}
+
+message MailPullRes {
+  int32 code       = 1;
+  int32 mail_count = 2;
+  int64 last_mail_id = 3;
+}

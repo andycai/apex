@@ -1,4 +1,5 @@
 using System.Threading.Channels;
+using NexTs.Diagnostics;
 using NexTs.Persistence;
 using NexTs.Time;
 
@@ -87,6 +88,12 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         _clock = clock;
         LastActiveUtc = _clock.UtcNow.UtcDateTime;
         _persistInterval = persistInterval ?? TimeSpan.FromSeconds(5);
+        // 零或负的落库周期会让 RunLoopAsync 里的 PeriodicTimer 构造抛 ArgumentOutOfRangeException，
+        // 而那个异常会被包成「Actor 最终落库失败」——把「参数写错」伪装成「存储坏了」。
+        // 在构造期直接拒：报错点离错误的人最近。
+        if (_persistInterval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(
+                nameof(persistInterval), "落库周期必须为正数（不落库请用 MarkDirty 之外的手段）");
         _askTimeout = askTimeout ?? TimeSpan.FromSeconds(5);
         if (mailboxCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(mailboxCapacity), "邮箱容量必须为正数");
@@ -101,13 +108,23 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     }
 
-    /// <summary>激活时加载状态；仓储里没有就走 OnCreateDefault。</summary>
-    protected virtual async ValueTask OnActivateAsync(CancellationToken ct)
+    /// <summary>
+    /// 激活：先加载状态，再把控制权交给派生类。
+    ///
+    /// 这里刻意不是 <c>virtual</c>——加载状态一旦能被派生类覆盖或被遗忘（override 了钩子却没调 base），
+    /// 表现是「State 永远是 new TState() 的空对象、落库照常写、读回来却是空的」，
+    /// 而任何一层都不会报错。这类静默丢数据必须由编译器挡住，不能靠纪律。
+    /// </summary>
+    private async ValueTask ActivateStateAsync(CancellationToken ct)
     {
         var loaded = await _repository.LoadAsync(StateKey.Of(Id), ct).ConfigureAwait(false);
         State = loaded?.State ?? OnCreateDefault();
         _version = loaded?.Version ?? 0;
+        await OnActivatedAsync(ct).ConfigureAwait(false);
     }
+
+    /// <summary>状态已就绪（或已用 <see cref="OnCreateDefault"/> 铺好）之后的钩子。</summary>
+    protected virtual ValueTask OnActivatedAsync(CancellationToken ct) => ValueTask.CompletedTask;
 
     /// <summary>当前落库版本号；0 = 还没写进去过。</summary>
     public long Version => _version;
@@ -135,20 +152,34 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     protected async ValueTask CommitAsync(CancellationToken ct)
     {
         if (!_dirty) return;
+        long startedAt = MonotonicTimer.GetTimestamp();
+        var activity = NexTsTelemetry.StartPersist(typeof(TState).Name, Id.ToString());
         try
         {
             _version = await _repository.SaveAsync(StateKey.Of(Id), State, _version, ct).ConfigureAwait(false);
             _dirty = false;
             _lastPersistError = null;
+            RecordPersist(startedAt, "ok");
         }
         catch (Exception ex)
         {
+            RecordPersist(startedAt, "error");
             _lastPersistError = ex;
             _commitError = ex;
             PersistError?.Invoke(Id, ex);
             throw;
         }
+        finally
+        {
+            activity?.Dispose();
+        }
     }
+
+    private static void RecordPersist(long startedAt, string outcome)
+        => NexTsTelemetry.PersistDuration.Record(
+            MonotonicTimer.ElapsedMs(startedAt, MonotonicTimer.GetTimestamp()),
+            new KeyValuePair<string, object?>("nexts.kind", typeof(TState).Name),
+            new KeyValuePair<string, object?>("nexts.outcome", outcome));
 
     protected virtual ValueTask OnDeactivateAsync(CancellationToken ct) => ValueTask.CompletedTask;
 
@@ -159,7 +190,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         {
             try
             {
-                await OnActivateAsync(ct).ConfigureAwait(false);
+                await ActivateStateAsync(ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -247,22 +278,31 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private async ValueTask FlushAsync(CancellationToken ct)
     {
         if (!_dirty) return;
+        long startedAt = MonotonicTimer.GetTimestamp();
+        var activity = NexTsTelemetry.StartPersist(typeof(TState).Name, Id.ToString());
         try
         {
             _version = await _repository.SaveAsync(StateKey.Of(Id), State, _version, ct).ConfigureAwait(false);
             _dirty = false;
             _lastPersistError = null;
+            RecordPersist(startedAt, "ok");
         }
         catch (StateConflictException ex)
         {
+            RecordPersist(startedAt, "conflict");
             _lastPersistError = ex;
             _flushConflict = ex;
             PersistError?.Invoke(Id, ex);
         }
         catch (Exception ex)
         {
+            RecordPersist(startedAt, "error");
             _lastPersistError = ex;
             PersistError?.Invoke(Id, ex);
+        }
+        finally
+        {
+            activity?.Dispose();
         }
     }
 
@@ -289,6 +329,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     {
         EnsureStarted();
         ThrowIfUnavailable();
+        RecordMailboxDepth();
         try
         {
             await _mailbox.Writer.WriteAsync(new TellItem(message), ct).ConfigureAwait(false);
@@ -299,12 +340,20 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         }
     }
 
+    /// <summary>投递前记一次积压深度：排队的是「还没轮到」的活，不是吞吐。</summary>
+    private void RecordMailboxDepth()
+    {
+        if (_mailbox.Reader.CanCount)
+            NexTsTelemetry.MailboxDepth.Record(_mailbox.Reader.Count);
+    }
+
     public async ValueTask<TResp> AskAsync<TResp>(
         object message, TimeSpan? timeout = null, CancellationToken ct = default)
     {
         EnsureStarted();
         ThrowIfUnavailable();
         var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        RecordMailboxDepth();
         try
         {
             await _mailbox.Writer.WriteAsync(new AskItem(message, tcs), ct).ConfigureAwait(false);

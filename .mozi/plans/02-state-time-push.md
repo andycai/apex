@@ -41,6 +41,10 @@
 
 **现状**：`src/NexTs.Persistence.Mongo/MongoStateRepository.cs` 整份 `TState` `ReplaceOne`；集合名 `actor_state_{typeof(TState).Name.ToLowerInvariant()}`。`PlayerState` 一旦到 100KB，每轮 flush 就是 100KB 走网络。
 
+**实测代价（Plan 01 #2 基准，5 轮中位数）**：单玩家状态 BSON 143 KB、落库周期 5s → **每 actor 每 5s 写 270 KB、2000 actor 共 109 MB/s**；本计划的目标是 `<10 MB/s` 与 `<5 KB/actor/5s`，即**超 27 倍 / 54 倍**。同条件换内存仓储只降到 89 MB/s——瓶颈是文档形状，不是 Mongo。按 5000 在线外推 = 273 MB/s。
+
+**跑基准时挖出的形状约束（本计划必须一并解决）**：`Dictionary<int,T>` 写不进 BSON（`BsonSerializationException: When using DictionaryRepresentation.Document key values must serialize as strings`）。内存仓储（JSON）能存，换 Mongo 就在写盘那一刻炸。真实状态里「任务进度」「兵种数量」最容易这么写，而发现它的时机是运行期第一笔写——**太晚了**。所以本计划要加：仓储契约对状态形状的启动自检（遍历一遍可变嵌套类型，非字符串键的字典直接报错并指出字段路径），或者给 `StateKey` 同级加一个 `IStateShape` 契约，让编译期就能拦。
+
 **方案**：
 - `PlayerState` 拆 4 个 BSON 子文档：`base` / `inventory` / `army` / `quest`。变更时只 replace 被改的分区。
 - 集合按 Kind 分（`StateKey.Of(Id)` 已支持 Kind，现成的），不再按 `TState` 类型名——同一类型不同 Kind 的 Actor 落到同一集合会互相挤索引。

@@ -55,14 +55,16 @@ Plan 01 ──> Plan 02 ──> Plan 03
 
 ## 2. 完成判据（全部可跑）
 
-| # | 判据 | 命令 |
-| --- | --- | --- |
-| 1 | 自测连跑 30 次全绿；`verify.sh` 连跑 10 次全绿 | `for i in $(seq 30); do dotnet run --project samples/Server.Host \|\| echo FAIL; done` |
-| 2 | 三传输断言条数一致 | `./scripts/verify.sh`（已有校验） |
-| 3 | `samples/Server.Host` 降到 < 1500 行 | `find samples/Server.Host -name '*.cs' -not -path '*/obj/*' \| xargs cat \| wc -l` |
-| 4 | 基准表产出 5 次 median 的 p50/p99、GC gen0/1/2、Mongo 写放大、Actor 实例数与常驻内存 | `./scripts/bench-cardslg.sh --runs 5` |
-| 5 | `/metrics` 能回答三问：最慢 handler、最深 Actor 队列、Mongo 写延迟分位 | 打 `/metrics` 比对基准表 |
-| 6 | 零新增 NuGet（`src/` 全部工程） | `grep -r PackageReference src/` |
+| # | 判据 | 命令 | 状态 |
+| --- | --- | --- | --- |
+| 1 | 自测连跑 30 次全绿；`verify.sh` 连跑 10 次全绿 | `for i in $(seq 30); do ./samples/Server.Host/bin/Debug/net8.0/Server.Host >/dev/null 2>&1 \|\| echo FAIL; done` | ✅ 30/30（`/tmp/run30.log`）、`verify.sh` 10/10 exit=0 |
+| 2 | 三传输断言条数一致 | `./scripts/verify.sh` | ✅ 389 / 389 / 389 |
+| 3 | `samples/Server.Host` 降到 < 1500 行 | `find samples/Server.Host -name '*.cs' -not -path '*/obj/*' \| xargs cat \| wc -l` | ✅ **291 行** |
+| 4 | 基准表产出 5 次 median 的 p50/p99、GC gen0/1/2、Mongo 写放大、Actor 实例数与常驻内存 | `./scripts/bench-cardslg.sh --runs 5` | ✅ 见 §3.2 实测结果 |
+| 5 | `/metrics` 能回答三问：最慢 handler、最深 Actor 队列、Mongo 写延迟分位 | 打 `/metrics` 比对基准表 | ✅ `handlers[]` 按 p99 降序 / `maxMailboxDepth` / `persists[]` |
+| 6 | 零新增 NuGet（`src/` 全部工程） | `grep -r PackageReference src/` | ✅ 第 9 条架构规则守着 |
+
+架构规则共 9 项（原 6 + `Core 不得引用 Hosting` + `Core 零外部引用` + `src/ 不得新增 NuGet`），扫 `src/` `samples/` `tests/` 共 113 个源文件。
 
 ---
 
@@ -109,6 +111,37 @@ run3 exit=134  PASS 61
 输出进 `README` 性能表，替换现有"8.6 万 msg/s / 829B 每帧"那组空负载数字（保留作为"传输天花板"参照，标注清楚两组的差别）。
 
 **这条是 Plan 02/03 的决策输入**——没有它就不该动架构。
+
+#### 已落地（实测，与计划原文的两处偏差）
+
+工程已建并跑通：`samples/Bench.CardSlg`（8 个源文件 + `scripts/bench-cardslg.sh`），契约新增 8 条消息（`CitySnapshotReq/Res`、`MarchOrderReq/Res`、`MarchSettleReq/Res`、`MailPullReq/Res`，Demo 号段 18007–18014）。
+
+**偏差 1：真表走条件编译而不是硬引用。** `BenchCatalog.ItemIds` 在 `-p:BenchRealConfig=true` 时读 `Next.Server.Config.ConfigTables`，默认用合成目录并在报告里**打印数据源**。理由：跨仓 `ProjectReference` 会让本仓 `verify.sh` 依赖 `../next` 存在，等于把「框架仓可独立验证」换成「必须同时检出两个仓」。下面这组数字因此是**合成道具 id + 真实状态形状**。
+
+**偏差 2：100 KB 目标按 JSON 估算，实测 BSON 143 KB。** BSON 会存字段名，同形状下比 JSON 大 40%。报告里的「状态文档均 143.3 KB」是实测值，判据应按它算。
+
+#### 实测结果（5 轮中位数，`./scripts/bench-cardslg.sh --runs 5 --actors 2000 --rate 5000 --seconds 30`）
+
+| 指标 | 中位数 | 范围 |
+| --- | --- | --- |
+| 吞吐 | 4444 msg/s | 4310–4531 |
+| 延迟 p50 / p99 | 0.58 / 11.85 ms | p99 11.2–15.4 |
+| 落库吞吐 | **109.12 MB/s** | 107.1–109.2 |
+| 落库 / actor / 5s | **270.69 KB** | 265.7–270.9 |
+| 服务端分配 / 帧 | 28136 B | 27890–28517 |
+| 常驻内存 | 739 MB | 736–760 |
+| GC gen2 | 1 | 1–3 |
+
+判据 `<5KB 每 actor 每 5s` → 实测 **270 KB，超 54 倍**。按 5000 在线线性外推 = **约 273 MB/s** 落库吞吐，是 Plan 02 目标（`<10 MB/s`）的 27 倍。这张表就是 Plan 02 的立项依据。
+
+参照组（同条件、内存仓储）：落库 89 MB/s、每帧分配 48.9 KB、吞吐 3746 msg/s——说明慢的不是 Mongo，是「每次落库搬整个文档」这个形状本身。
+
+#### 跑基准时踩到的两个真缺陷（已修）
+
+1. **`ActorBase.OnActivateAsync` 是虚方法且里面就做状态加载**。派生类 override 时忘了 `base.OnActivateAsync(ct)` → State 永远停在 `new TState()` 的空对象，落库照常写、读回来是全空，而且**任何一层都不报错**。基准首跑就是这么挂的（`DivideByZeroException` 除的是空 Troops.Count）。已改成：加载逻辑收进私有 `ActivateStateAsync`，派生类钩子改名 `OnActivatedAsync`（状态就绪后才调）。这样忘调 base 不再可能——编译器直接不给 override。
+2. **`Dictionary<int,T>` 写不进 BSON**。内存仓储（JSON）能存，换 `MongoStateRepository` 就在写盘那一刻抛 `BsonSerializationException: When using DictionaryRepresentation.Document key values must serialize as strings`。真实状态里「任务进度」「兵种数量」最容易这么写。**留给 Plan 02 #5**：状态形状约束要落在仓储契约上（编译期或至少启动自检），不能等运行期第一笔写才炸。
+
+基准侧还修了两个测量错误：`ServerCounters.BytesPerFrame` 是「进程启动至今 ÷ 帧数」，直接读会把启动期开销摊进来，必须取稳态窗口差分；压测客户端与被测服务同进程，GC 统计要把两边分开（服务端每帧分配改取计数器差分）。
 
 ### 3.3 #3 抽 `NexTs.Hosting`（P1，5–8 天）
 

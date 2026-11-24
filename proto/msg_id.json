@@ -3,16 +3,46 @@
   "contract_version": 1,
   "constants_namespace": "NexTs.Demo",
   "ranges": {
-    "System": [10000, 10999],
-    "Login": [11000, 11999],
-    "Bag": [12000, 12999],
-    "Quest": [13000, 13999],
-    "Mail": [14000, 14999],
-    "Friend": [15000, 15999],
-    "Activity": [16000, 16999],
-    "Shop": [17000, 17999],
-    "Demo": [18000, 18999],
-    "Hot": [19000, 19999]
+    "System": [
+      10000,
+      10999
+    ],
+    "Login": [
+      11000,
+      11999
+    ],
+    "Bag": [
+      12000,
+      12999
+    ],
+    "Quest": [
+      13000,
+      13999
+    ],
+    "Mail": [
+      14000,
+      14999
+    ],
+    "Friend": [
+      15000,
+      15999
+    ],
+    "Activity": [
+      16000,
+      16999
+    ],
+    "Shop": [
+      17000,
+      17999
+    ],
+    "Demo": [
+      18000,
+      18999
+    ],
+    "Hot": [
+      19000,
+      19999
+    ]
   },
   "ids": {
     "C2G_LoginRequest": 11001,
@@ -25,20 +55,85 @@
     "AddCoinsRes": 18005,
     "BroadcastNotify": 18006,
     "HotPing": 19001,
-    "HotPong": 19002
+    "HotPong": 19002,
+    "CitySnapshotReq": 18007,
+    "CitySnapshotRes": 18008,
+    "MarchOrderReq": 18009,
+    "MarchOrderRes": 18010,
+    "MarchSettleReq": 18011,
+    "MarchSettleRes": 18012,
+    "MailPullReq": 18013,
+    "MailPullRes": 18014
   },
   "kinds": {
-    "C2G_LoginRequest": { "kind": "rpc_req", "resp": "G2C_LoginResponse" },
-    "G2C_LoginResponse": { "kind": "rpc_resp" },
-    "G2C_LoginPush": { "kind": "push" },
-    "ChatPush": { "kind": "push" },
-    "GetProfileReq": { "kind": "rpc_req", "resp": "GetProfileRes" },
-    "GetProfileRes": { "kind": "rpc_resp" },
-    "AddCoinsReq": { "kind": "rpc_req", "resp": "AddCoinsRes" },
-    "AddCoinsRes": { "kind": "rpc_resp" },
-    "BroadcastNotify": { "kind": "notify" },
-    "HotPing": { "kind": "rpc_req", "resp": "HotPong" },
-    "HotPong": { "kind": "rpc_resp" }
+    "C2G_LoginRequest": {
+      "kind": "rpc_req",
+      "resp": "G2C_LoginResponse"
+    },
+    "G2C_LoginResponse": {
+      "kind": "rpc_resp"
+    },
+    "G2C_LoginPush": {
+      "kind": "push"
+    },
+    "ChatPush": {
+      "kind": "push"
+    },
+    "GetProfileReq": {
+      "kind": "rpc_req",
+      "resp": "GetProfileRes"
+    },
+    "GetProfileRes": {
+      "kind": "rpc_resp"
+    },
+    "AddCoinsReq": {
+      "kind": "rpc_req",
+      "resp": "AddCoinsRes"
+    },
+    "AddCoinsRes": {
+      "kind": "rpc_resp"
+    },
+    "BroadcastNotify": {
+      "kind": "notify"
+    },
+    "HotPing": {
+      "kind": "rpc_req",
+      "resp": "HotPong"
+    },
+    "HotPong": {
+      "kind": "rpc_resp"
+    },
+    "CitySnapshotReq": {
+      "kind": "rpc_req",
+      "resp": "CitySnapshotRes"
+    },
+    "CitySnapshotRes": {
+      "kind": "rpc_resp"
+    },
+    "MarchOrderReq": {
+      "kind": "rpc_req",
+      "resp": "MarchOrderRes"
+    },
+    "MarchOrderRes": {
+      "kind": "rpc_resp"
+    },
+    "MarchSettleReq": {
+      "kind": "rpc_req",
+      "resp": "MarchSettleRes"
+    },
+    "MarchSettleRes": {
+      "kind": "rpc_resp"
+    },
+    "MailPullReq": {
+      "kind": "rpc_req",
+      "resp": "MailPullRes"
+    },
+    "MailPullRes": {
+      "kind": "rpc_resp"
+    }
   },
-  "extra": ["HotPing", "HotPong"]
+  "extra": [
+    "HotPing",
+    "HotPong"
+  ]
 }

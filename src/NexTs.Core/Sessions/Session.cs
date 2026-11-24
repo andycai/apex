@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
+using NexTs.Diagnostics;
 using NexTs.Protocol;
 using NexTs.Rpc;
 using NexTs.Server;
@@ -65,6 +66,8 @@ public sealed class Session
     private readonly DateTime _createdUtc;
     /// <summary>半包停留起点：拆包器里还有残渣时，最近一次收到字节的时刻。</summary>
     private DateTime? _stalledSinceUtc;
+    /// <summary>在飞请求的起始时刻（UTC ticks）；0 = 目前没有在处理的帧。</summary>
+    private long _inFlightSinceTicks;
 
     /// <summary>
     /// 宿主引用，只给框架内部用（RPC 响应回填等）。
@@ -88,6 +91,22 @@ public sealed class Session
 
     /// <summary>连接建立时刻（来自 <see cref="IClock"/>，可被手动推进）。</summary>
     public DateTime CreatedUtc => _createdUtc;
+
+    /// <summary>
+    /// 正在处理的请求是从什么时候开始的；null = 此刻没有在飞的帧。
+    ///
+    /// 存在的理由：未认证截止时间原本只看连接年龄，于是「登录首包正在算哈希」与
+    /// 「连上什么都不发」在扫描器眼里一模一样，而前者被杀就是玩家看到登录无响应。
+    /// 写入只在单读消费线程上发生（<see cref="RunAsync"/>），读取来自扫描线程，所以走 Volatile。
+    /// </summary>
+    public DateTime? InFlightSinceUtc
+    {
+        get
+        {
+            long ticks = Volatile.Read(ref _inFlightSinceTicks);
+            return ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
+        }
+    }
 
     /// <summary>
     /// 半包停留起点：缓冲区里留着一帧的残渣、且最近一次收到字节就在那时。
@@ -179,8 +198,12 @@ public sealed class Session
             // 先减字节再处理：一帧一旦离开队列就不再占额度，否则「一帧处理十分钟」的连接
             // 会永久吃掉它那份预算。至多一帧在途，这个偏差可以接受。
             Interlocked.Add(ref _queuedBytes, -inbound.Payload.Length);
+            // 标记「正在处理」：扫描器据此区分「首包在算」与「连上不说话」。
+            // 必须在进入 handler 之前置位、在所有出口（含异常）清除，漏一条就是新的泄漏点。
+            Volatile.Write(ref _inFlightSinceTicks, _clock.UtcNow.UtcDateTime.Ticks);
             try { await _onFrame(this, inbound).ConfigureAwait(false); }
             catch (Exception ex) { HandlerError?.Invoke(this, ex); }
+            finally { Volatile.Write(ref _inFlightSinceTicks, 0); }
         }
     }
 
@@ -377,17 +400,28 @@ public sealed class Session
         var payload = _serializer.Serialize(msgId, request);
         int requestId = _rpc.NextRequestId();
         var task = _rpc.Register(requestId, timeout ?? _defaultRpcTimeout, ct, expectedResponseMsgId);
+        // 在飞计数必须在「登记之后、发出之前」加、在「拿到结果或失败」时减：
+        // 减早了（发出前就减）会把最慢的那一段藏起来；减晚了（只在成功路径减）
+        // 会让超时/断连的请求永远留在计数里，指标只增不减等于没用。
+        NexTsTelemetry.InFlightRpc.Add(1);
         try
         {
-            await SendFrameAsync(
-                new Frame(FrameFlags.RpcRequest, msgId, requestId, payload), ct).ConfigureAwait(false);
+            try
+            {
+                await SendFrameAsync(
+                    new Frame(FrameFlags.RpcRequest, msgId, requestId, payload), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _rpc.TryFail(requestId, ex);
+                throw;
+            }
+            return (TResp)await task.ConfigureAwait(false);
         }
-        catch (Exception ex)
+        finally
         {
-            _rpc.TryFail(requestId, ex);
-            throw;
+            NexTsTelemetry.InFlightRpc.Add(-1);
         }
-        return (TResp)await task.ConfigureAwait(false);
     }
 
     /// <summary>处理 RpcRequest 时回包，RequestId 原样带回。</summary>

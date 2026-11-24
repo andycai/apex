@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <!-- 生成器产物落在 obj/generated，编译期可见，不再提交到仓库 -->
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+    <CompilerGeneratedFilesOutputPath>$(BaseIntermediateOutputPath)generated</CompilerGeneratedFilesOutputPath>
+  </PropertyGroup>
+
+  <!--
+    演示业务层：消息形状（proto 生成类）、协议常量（MsgIds/MsgMeta）、handler 与 Actor。
+    自测与宿主都引用这一份，否则「同一份业务」会在两个程序集里各长一遍，
+    最先漂开的就是权限表与账号表。
+  -->
+  <ItemGroup>
+    <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
+    <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
+
+    <!-- 生成器按 Analyzer 方式接入：不把 Roslyn 依赖带进引用方 -->
+    <ProjectReference Include="../../src/NexTs.SourceGenerator/NexTs.SourceGenerator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+
+    <!-- 契约单一数据源，作为 AdditionalFiles 喂给生成器。
+         proto 只管消息形状（可以有多个文件），编号/角色/号段都在 msg_id.json 里。 -->
+    <AdditionalFiles Include="../../proto/*.proto" LinkBase="Contract" />
+    <AdditionalFiles Include="../../proto/msg_id.json" Link="Contract/msg_id.json" />
+    <AdditionalFiles Include="../../proto/topology.json" Link="Contract/topology.json" />
+
+    <!-- Grpc.Tools 自带 protoc + C# 插件：build 时生成消息类 -->
+    <PackageReference Include="Grpc.Tools" Version="2.66.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="../../proto/messages.proto" ProtoRoot="../../proto" GrpcServices="None" />
+  </ItemGroup>
+</Project>

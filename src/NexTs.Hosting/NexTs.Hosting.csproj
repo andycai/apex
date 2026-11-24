@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../NexTs.Core/NexTs.Core.csproj" />
+    <ProjectReference Include="../NexTs.Diagnostics/NexTs.Diagnostics.csproj" />
+    <!-- 只为了 TlsServerOptions 这一个类型：装配 TLS 必须有地方放这台类型，
+         复制一份同名字段只会让两边慢慢漂开。传输抽象本身仍由调用方选。 -->
+    <ProjectReference Include="../NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
+  </ItemGroup>
+</Project>

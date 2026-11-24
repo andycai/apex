@@ -1,0 +1,245 @@
+using System.Net;
+using System.Text;
+using NexTs.Diagnostics;
+using NexTs.Server;
+
+namespace NexTs.Hosting;
+
+/// <summary>探针端口的落点。<c>Port = 0</c> 表示不开探针。</summary>
+public sealed class HealthOptions
+{
+    /// <summary>探针监听端口。0 = 不开。</summary>
+    public int Port { get; init; }
+
+    /// <summary>日志出口，通常跟 <see cref="HostOptions.Log"/> 是同一个。</summary>
+    public Action<string> Log { get; init; } = Console.WriteLine;
+
+    /// <summary>
+    /// 指标收集器。给了就额外开 <c>/metrics</c>；不给就只有 <c>/healthz</c>。
+    /// 分开是因为两者的消费者不同：<c>/healthz</c> 给负载均衡（每秒可能数十次），
+    /// <c>/metrics</c> 给人（偶尔 curl 一次），后者的计算量不该压在前者身上。
+    /// </summary>
+    public MetricsCollector? Metrics { get; init; }
+}
+
+/// <summary>
+/// <c>/healthz</c>：给运维、负载均衡与告警用的只读计数快照。
+///
+/// 只回一行 JSON，不含时间戳（时钟属于调用方），不含任何可写操作。
+/// 端口冲突不阻断服务：探针坏了不该让游戏服起不来，打一行日志继续跑。
+/// </summary>
+public static class HealthProbe
+{
+    /// <summary>
+    /// 起一个只读 HTTP 探针。<paramref name="gamePort"/> 会被原样报出去——
+    /// 探针的用途是「这个进程在哪、它好吗」，不含端口的探针等于要人再查一次。
+    /// </summary>
+    public static IDisposable Start(ServerHost host, int gamePort, HealthOptions? options = null)
+    {
+        var opts = options ?? new HealthOptions();
+        if (opts.Port is <= 0 or > 65535) return new Noop();
+
+        int port = opts.Port;
+        Action<string> log = opts.Log;
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        try
+        {
+            listener.Start();
+        }
+        catch (HttpListenerException ex)
+        {
+            log($"[healthz] 端口 {port} 起不来（{ex.Message}），只留周期日志");
+            listener.Close();
+            return new Noop();
+        }
+
+        log($"[healthz] http://127.0.0.1:{port}/healthz");
+        var cts = new CancellationTokenSource();
+        var loop = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                }
+                catch (Exception) when (cts.IsCancellationRequested)
+                {
+                    break; // 停止时 listener.Stop() 会让挂着的 GetContext 抛异常，这是收尾而不是故障
+                }
+                catch (HttpListenerException)
+                {
+                    continue;
+                }
+
+                bool healthPath = ctx.Request.Url?.AbsolutePath == "/healthz";
+                bool metricsPath = opts.Metrics is not null && ctx.Request.Url?.AbsolutePath == "/metrics";
+                bool found = healthPath || metricsPath;
+                // 摘流中必须在响应上看得见：负载均衡看的是状态码，人看的是 draining 字段。
+                // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
+                bool draining = host.IsDraining;
+                var body = healthPath
+                    ? Json(host.Snapshot(), gamePort, draining)
+                    : metricsPath
+                        ? MetricsJson(opts.Metrics!.Snapshot())
+                        : "{\"error\":\"not found\"}";
+                var bytes = Encoding.UTF8.GetBytes(body);
+                try
+                {
+                    ctx.Response.StatusCode = found ? StatusFor(draining) : 404;
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // 对端提前断开：探针的被探测者掉线不是探针的故障
+                }
+                finally
+                {
+                    ctx.Response.Close();
+                }
+            }
+        });
+
+        return new Stopper(cts, listener, loop);
+    }
+
+    /// <summary>摘流 → 503，否则 200。单独暴露是为了能直接断言这个映射。</summary>
+    public static int StatusFor(bool draining) => draining ? 503 : 200;
+
+    /// <summary>探针响应体。字段顺序固定，方便测试做字符串比较。</summary>
+    public static string Json(ServerCounters c, int gamePort, bool draining) =>
+        $"{{\"ok\":{(draining ? "false" : "true")},\"draining\":{(draining ? "true" : "false")}," +
+        $"\"gamePort\":{gamePort}," +
+        $"\"connections\":{c.Connections},\"accepted\":{c.Accepted}," +
+        $"\"rejectedOverflow\":{c.RejectedOverflow},\"rejectedUnauthenticated\":{c.RejectedUnauthenticated}," +
+        $"\"rateLimited\":{c.RateLimited},\"slowConsumerDropped\":{c.SlowConsumerDropped}," +
+        // frames 与 allocatedBytes 给分配归因用：服务端在另一个进程里跑时，只有这一处能读到它的数字
+        $"\"frames\":{c.Frames},\"allocatedBytes\":{c.AllocatedBytes}}}";
+
+    /// <summary>指标尾部。按 p99 降序，第一个就是「最慢的那个」。</summary>
+    public static string MetricsJson(MetricsReport report)
+    {
+        var sb = new StringBuilder(512);
+        sb.Append("{\"maxMailboxDepth\":").Append(report.MaxMailboxDepth);
+        sb.Append(",\"avgMailboxDepth\":").Append(report.AvgMailboxDepth.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
+        sb.Append(",\"inFlightRpc\":").Append(report.InFlightRpc);
+        sb.Append(",\"rateLimited\":").Append(report.RateLimited);
+        sb.Append(",\"kicked\":").Append(report.Kicked);
+        sb.Append(",\"slowConsumerDropped\":").Append(report.SlowConsumerDropped);
+        sb.Append(",\"handlers\":[");
+        for (int i = 0; i < report.Handlers.Count; i++)
+        {
+            var h = report.Handlers[i];
+            if (i != 0) sb.Append(',');
+            sb.Append("{\"msgId\":").Append(h.MsgId)
+              .Append(",\"count\":").Append(h.Count)
+              .Append(",\"p50ms\":").Append(h.P50Ms.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"p99ms\":").Append(h.P99Ms.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"maxMs\":").Append(h.MaxMs.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"errors\":").Append(h.Errors).Append('}');
+        }
+        sb.Append("],\"persists\":[");
+        for (int i = 0; i < report.Persists.Count; i++)
+        {
+            var p = report.Persists[i];
+            if (i != 0) sb.Append(',');
+            sb.Append("{\"kind\":\"").Append(p.Kind).Append("\"")
+              .Append(",\"count\":").Append(p.Count)
+              .Append(",\"p50ms\":").Append(p.P50Ms.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"p99ms\":").Append(p.P99Ms.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"conflicts\":").Append(p.Conflicts).Append('}');
+        }
+        return sb.Append("]}").ToString();
+    }
+
+    private sealed class Noop : IDisposable
+    {
+        public void Dispose() { }
+    }
+
+    private sealed class Stopper : IDisposable
+    {
+        private readonly CancellationTokenSource _cts;
+        private readonly HttpListener _listener;
+        private readonly Task _loop;
+
+        public Stopper(CancellationTokenSource cts, HttpListener listener, Task loop)
+        {
+            _cts = cts;
+            _listener = listener;
+            _loop = loop;
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch (ObjectDisposedException) { }
+            try { _listener.Close(); } catch (ObjectDisposedException) { }
+            try { _loop.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
+            _cts.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// 周期统计行。存在的理由：出事时没人会想到去 curl <c>/healthz</c>，
+/// 但所有人都会看日志尾部；趋势比瞬时值有用，而趋势只能靠周期性行看出来。
+/// </summary>
+public static class StatsReporter
+{
+    /// <summary>按 <paramref name="period"/> 打一行计数快照；传 <see cref="TimeSpan.Zero"/> 或者不调用本方法都可以关掉。</summary>
+    public static IDisposable Start(ServerHost host, Action<string> log, TimeSpan period)
+    {
+        if (period <= TimeSpan.Zero) return new Noop();
+        var cts = new CancellationTokenSource();
+        var loop = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(period, cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                var c = host.Snapshot();
+                log($"[stats] conn={c.Connections} accepted={c.Accepted} overflow={c.RejectedOverflow} " +
+                    $"unauth={c.RejectedUnauthenticated} rateLimited={c.RateLimited} slow={c.SlowConsumerDropped} " +
+                    $"frames={c.Frames} bytesPerFrame={(long)c.BytesPerFrame}");
+            }
+        });
+
+        return new Stopper(cts, loop);
+    }
+
+    private sealed class Noop : IDisposable
+    {
+        public void Dispose() { }
+    }
+
+    private sealed class Stopper : IDisposable
+    {
+        private readonly CancellationTokenSource _cts;
+        private readonly Task _loop;
+
+        public Stopper(CancellationTokenSource cts, Task loop)
+        {
+            _cts = cts;
+            _loop = loop;
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _loop.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
+            _cts.Dispose();
+        }
+    }
+}
