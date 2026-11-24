@@ -14,7 +14,7 @@ handler 与 `IHotReloadModule` 的依赖由**构造参数**声明，源生成器
 
 `Session.Server` 降为 `internal`，只留给框架内部回填 RPC 响应用；登录完成动作改由 `ISessionAuthenticator.CompleteLogin(Session, long)` 提供，handler 拿接口而不拿宿主。
 
-生成物形态据此改变（`NexTs.SourceGenerator/CodeEmitter.cs`）：`RegisterGenerated` 的接收者是 `ServerHost` 而不是 `MessageRouter`（内部先取 `server.Router` 与 `server.Services`），`HotReloadModules.CreateAll` 接收 `ServerServices`。参数类型由 `CtorReader.Read` 解析，`T` 生成 `services.Require<T>()`、`T?` 生成 `services.GetOptional<T>()`。构造不可用（0 个或多个 public 构造、参数类型是 `ServerHost`/`Session`/`IConnection`）时不生成注册代码，改报 `NXT021 HandlerCtorInvalid` / `NXT012 ModuleNoCtor`。
+生成物形态据此改变（`NexTs.SourceGenerator/CodeEmitter.cs`）：`RegisterGenerated` 的接收者是 `ServerHost` 而不是 `MessageRouter`（内部先取 `server.Router` 与 `server.Services`），`HotReloadModules.CreateAll` 接收 `ServerServices`。参数类型由 `CtorReader.Read` 解析，`T` 生成 `services.Require<T>()`、`T?` 生成 `services.GetOptional<T>()`。构造不可用（0 个或多个 public 构造、参数类型是 `ServerHost`/`Session`/`IConnection`/`ServerServices`）时不生成注册代码，改报 `NXT021 HandlerCtorInvalid` / `NXT012 ModuleNoCtor`。
 
 `HotReloadContext.Server` 同步降为 `internal`：模块通过 `ctx.Router`/`ctx.Serializers`/`ctx.Middlewares` 注册东西，依赖走构造参数。
 
@@ -32,7 +32,7 @@ handler 与 `IHotReloadModule` 的依赖由**构造参数**声明，源生成器
 
 缺依赖从「第一条消息进来才 NRE」提前到「组装期抛异常并点名类型」，代价是宿主必须保证 `server.Services.Add(...)` 在 `RegisterGenerated()` / `LoadModules()` 之前执行（`ServerHost` 构造内登记的部件不受影响）。
 
-handler 的构造签名成为对外契约的一部分：新增依赖 = 改构造函数，宿主必须提供；`T?` 是唯一的可选形式。生成器对非法参数（`Session`/`ServerHost`/`IConnection`）报 `NXT021` 并跳过注册，构建期就挡住「换个门牌走后门」。
+handler 的构造签名成为对外契约的一部分：新增依赖 = 改构造函数，宿主必须提供；`T?` 是唯一的可选形式。把 `ServerServices` 本身当依赖同样被 `NXT021` 拒绝——否则 handler 能在运行期任意 `Require<T>`，构造签名重新失去意义。生成器对非法参数（`Session`/`ServerHost`/`IConnection`/`ServerServices`）报 `NXT021` 并跳过注册，构建期就挡住「换个门牌走后门」。
 
 `ServerServices` 只接纳引用类型，值类型依赖（如自定义结构体时钟）需装箱或改为接口。注册键是 `Add<T>` 的**静态类型**：handler 声明 `IClock` 就必须 `Add<IClock>(实例)`，写成 `Add(new SystemClock())` 会注册到具体类型上，取不到——错误消息会点名缺的是 `IClock`，但这条约定靠自觉，编译器管不了。
 

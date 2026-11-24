@@ -43,6 +43,9 @@ internal static class CtorReader
         "global::NexTs.Server.ServerHost",
         "global::NexTs.Sessions.Session",
         "global::NexTs.Sessions.IConnection",
+        // 服务表本身也不能当依赖：注入了它，handler 就能在**运行期**任意 Require<T>，
+        // 构造签名再次失去意义，等于把服务定位器原样装回来。
+        "global::NexTs.Server.ServerServices",
     };
 
     public static CtorInfo Read(INamedTypeSymbol sym)
