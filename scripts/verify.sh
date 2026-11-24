@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n== %s ==\n' "$1"; }
 
-step "1/5 契约校验（proto 注释 / msg_ids.json 双向一致）"
+step "1/5 契约校验（msg_id.json 编号/角色/号段 与 proto 双向一致）"
 python3 tools/test_check_contract.py
 python3 tools/check_contract.py
 

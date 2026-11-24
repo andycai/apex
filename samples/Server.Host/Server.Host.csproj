@@ -24,9 +24,10 @@
     <ProjectReference Include="../../src/NexTs.SourceGenerator/NexTs.SourceGenerator.csproj"
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 
-    <!-- 契约单一数据源，作为 AdditionalFiles 喂给生成器 -->
-    <AdditionalFiles Include="../../proto/messages.proto" Link="Contract/messages.proto" />
-    <AdditionalFiles Include="../../proto/msg_ids.json" Link="Contract/msg_ids.json" />
+    <!-- 契约单一数据源，作为 AdditionalFiles 喂给生成器。
+         proto 只管消息形状（可以有多个文件），编号/角色/号段都在 msg_id.json 里。 -->
+    <AdditionalFiles Include="../../proto/*.proto" LinkBase="Contract" />
+    <AdditionalFiles Include="../../proto/msg_id.json" Link="Contract/msg_id.json" />
     <AdditionalFiles Include="../../proto/topology.json" Link="Contract/topology.json" />
 
     <!-- Grpc.Tools 自带 protoc + C# 插件：build 时生成消息类 -->

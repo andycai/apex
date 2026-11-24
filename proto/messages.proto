@@ -5,21 +5,16 @@ package nexts.demo;
 option csharp_namespace = "NexTs.Demo.Proto";
 
 // ─────────────────────────────────────────────────────────────
-// 注释即路由语义（由 Roslyn Source Generator 在编译期解析）。
-// 标记写法：紧邻 message 的注释行里写 @kind 与 @resp 的真实标记（见下方各消息）。
-//   @kind rpc_req  + @resp XxxRes  → 客户端可 Call，服务端按 @resp 自动组回包
-//   @kind rpc_resp                 → 注册响应解析器，不能单独发请求
-//   @kind notify                   → 客户端 → 服务端单向
-//   @kind push                     → 服务端 → 客户端单向
-//   @kind internal                 → 不走 MsgId 路由，仅注册解析器
-// 严禁只改注释不改 msg_ids.json / 只改编号不改注释：check_contract.py 与生成器都会校验。
+// 这里只定义消息形状。编号与角色（请求/应答/推送）不在这份文件里 ——
+// 它们在 proto/msg_id.json，与游戏端共用同一张号表。
+//
+// 早先的写法是在每条 message 上方写 `// @kind rpc_req @resp Xxx` 注释，
+// 生成器解析注释。那等于同一件事有两个存放处（注释与号表），改一处忘一处
+// 不会让任何东西变红，只会让请求超时。现在注释不再被解析，号表是唯一来源。
+//
 // 字段编号一旦发布只增不改；废弃字段用 reserved，别复用编号。
 // proto 类只做网络 DTO，不要当 MongoDB 文档 / Actor 状态用。
-//
-// 号段（与 msg_ids.json 的 ranges 一致，业务号统一十进制）：
-//   System 10000-10999  会话内部（心跳走 FrameFlags.Heartbeat，不占号）
-//   Login  11000-11999  登录，与游戏端同名同号同形状
-//   Demo   18000-18999  本仓库示范用的其余消息，游戏端不会用到
+// ErrorCode 例外：它的值就是线上语义，客户端与服务端逐值对齐，不能各写一份。
 //
 // 登录契约的所有权归游戏（`next` 仓库）：C2G_LoginRequest / G2C_LoginResponse 的字段名、编号、类型
 // 以游戏端 `UnityProject/Assets/Proto/login/login.proto` 为准，本文件是它的对端副本。
@@ -43,7 +38,6 @@ enum ErrorCode {
 
 // ── 登录（契约归游戏端，字段只增不改） ──
 
-// @kind rpc_req @resp G2C_LoginResponse @range Login
 message C2G_LoginRequest {
   // 账号标识。渠道登录时是渠道返回的 open id。
   string account = 1;
@@ -60,7 +54,6 @@ message C2G_LoginRequest {
   int32 protocol_version = 4;
 }
 
-// @kind rpc_resp @range Login
 message G2C_LoginResponse {
   // 会话令牌。后续请求的鉴权凭据。
   string session = 1;
@@ -72,7 +65,6 @@ message G2C_LoginResponse {
   ErrorCode error = 3;
 }
 
-// @kind push @range Login
 message G2C_LoginPush {
   // 服务端主动下发的登录态变化（顶号 / 过期踢下线）。
   ErrorCode error = 1;
@@ -80,7 +72,6 @@ message G2C_LoginPush {
 
 // ── 本仓库示范用的消息（Demo 段，游戏端不参与） ──
 
-// @kind push @range Demo
 message ChatPush {
   string text     = 1;
   int64  from_uid = 2;
@@ -88,12 +79,10 @@ message ChatPush {
 
 // ── 玩家 Actor 的网络契约 ──
 
-// @kind rpc_req @resp GetProfileRes @range Demo
 message GetProfileReq {
   int64 uid = 1;
 }
 
-// @kind rpc_resp @range Demo
 message GetProfileRes {
   int32  code     = 1;
   string nickname = 2;
@@ -101,7 +90,6 @@ message GetProfileRes {
   int64  coins    = 4;
 }
 
-// @kind rpc_req @resp AddCoinsRes @range Demo
 message AddCoinsReq {
   int64 delta = 1;
   // 业务幂等键：客户端为「一次逻辑操作」生成一次（ULID/GUID），
@@ -110,13 +98,11 @@ message AddCoinsReq {
   string idem_key = 2;
 }
 
-// @kind rpc_resp @range Demo
 message AddCoinsRes {
   int32 code  = 1;
   int64 coins = 2;
 }
 
-// @kind notify @range Demo
 message BroadcastNotify {
   string text = 1;
 }

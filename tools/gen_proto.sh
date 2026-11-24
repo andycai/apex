@@ -20,4 +20,4 @@ protoc -I="${ROOT}/proto" \
 # protoc -I="${ROOT}/proto" --go_out="${OUT}/go" "${PROTO}"
 
 echo "proto -> ${OUT}"
-echo "提示：MsgId 常量由 proto/msg_ids.json + tools/gen_msgid.py 生成，两端共用同一张表。"
+echo "提示：MsgId 常量由 proto/msg_id.json + tools/gen_msgid.py 生成，两端共用同一张表。"

@@ -5,7 +5,7 @@ C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反
 借鉴 Fantasy 框架的「零反射 + 源生成 + 契约即路由」思路，但不搬它的 ECS / FTask / Roaming / Control Center —— 那套是重型分布式范式，和轻量单进程路线不匹配。
 
 ```
-协议契约  proto/messages.proto (@kind/@resp) + proto/msg_ids.json (编号)
+协议契约  proto/msg_id.json（编号 + 角色 + 号段）+ proto/*.proto（消息形状）
               │  Roslyn Source Generator（编译期）
               ▼
 生成 6 张表 ── MsgIds / MsgMeta / ProtoRegistry / HandlerRegistration
@@ -19,8 +19,8 @@ C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反
 | # | v2 | v3 |
 |---|---|---|
 | ① 零反射 | `GetTypes()` + `Activator` 扫程序集找 handler / 模块 | 生成器产出显式 `new XxxHandler()` / `new XxxModule()`；启动期零反射，Native AOT 安全。**反射入口已删除**，不是 `[Obsolete]` 保留 |
-| ② Req/Resp 绑死 | attribute 上手写 `ResponseMsgId`（int），配错运行时才炸 | `MessageHandlerBase<TReq,TResp>` 返回强类型；响应 MsgId 只由 proto `@resp` 推导（`MsgMeta.ResponseOf`），attribute 只剩一个 `MsgId` 参数，想手写都没有位置 |
-| ③ 契约即路由 | `msg_ids.json` 只有 ID↔名字，FrameFlags 到处手写 | `.proto` 注释 `@kind rpc_req\|rpc_resp\|notify\|push\|internal` + `@resp` 驱动生成 `MsgMeta.DefaultFlags`、`CallXxxAsync` / `SendXxxAsync` / `PushXxxAsync` |
+| ② Req/Resp 绑死 | attribute 上手写 `ResponseMsgId`（int），配错运行时才炸 | `MessageHandlerBase<TReq,TResp>` 返回强类型；响应 MsgId 只由 `msg_id.json` 的 `kinds[req].resp` 推导（`MsgMeta.ResponseOf`），attribute 只剩一个 `MsgId` 参数，想手写都没有位置 |
+| ③ 契约即路由 | `msg_id.json` 只有 ID↔名字，FrameFlags 到处手写 | `msg_id.json` 的 `kinds` 声明 `rpc_req\|rpc_resp\|notify\|push\|internal` 与 `resp`，驱动生成 `MsgMeta.DefaultFlags`、`CallXxxAsync` / `SendXxxAsync` / `PushXxxAsync` |
 
 **④ ArrayPool 消分配这次没动**：`Session.OnData` 的 `Payload.ToArray()` 要改成池化数组，就得在 Channel 消费后精确归还，生命周期横跨拆包器 / 中间件 / handler，在没有编译和压测验证的环境里引入它弊大于利。它属于性能优化，不属于「消反射」这条主线。
 
@@ -28,8 +28,8 @@ C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反
 
 ```
 proto/
-  messages.proto                  网络契约 + @kind/@resp 路由语义（唯一语义源）
-  msg_ids.json                    消息名 -> MsgId（唯一编号源）
+  messages.proto                  网络契约的消息形状 + csharp_namespace（可拆多文件）
+  msg_id.json                     编号 + 角色（kinds）+ 号段 + extra（唯一语义源）
   topology.json                   kind -> zone/node 归属 + 本地身份（唯一拓扑源）
 tools/
   check_contract.py               离线严格校验 proto/msg_ids 一致性（无 .NET SDK 时的兜底）
@@ -64,29 +64,36 @@ samples/Server.Host/             完整装配 + 端到端自测
 ## 契约写法
 
 ```proto
-// @kind rpc_req @resp G2C_LoginResponse @range Login
+// messages.proto —— 只有形状，没有任何路由标记
 message C2G_LoginRequest { string account = 1; string token = 2; string app_version = 3; int32 protocol_version = 4; }
-// @kind rpc_resp @range Login
 message G2C_LoginResponse { string session = 1; int64 player_id = 2; ErrorCode error = 3; }
-// @kind push @range Demo
 message ChatPush { string text = 1; }
 ```
 
 ```json
 {
   "contract_version": 1,
+  "constants_namespace": "NexTs.Demo",
   "ranges": { "System": [10000, 10999], "Login": [11000, 11999], "Demo": [18000, 18999] },
-  "proto_messages": [ { "id": "11001", "name": "C2G_LoginRequest" }, ... ]
+  "ids": { "C2G_LoginRequest": 11001, "G2C_LoginResponse": 11002, "ChatPush": 18001 },
+  "kinds": {
+    "C2G_LoginRequest": { "kind": "rpc_req", "resp": "G2C_LoginResponse" },
+    "G2C_LoginResponse": { "kind": "rpc_resp" },
+    "ChatPush": { "kind": "push" }
+  },
+  "extra": []
 }
 ```
 
-`.proto` 管语义、json 管编号，**两边都不重复对方的信息**。生成器会把它们交叉校验，任何一处漏改都会变成编译错误：
+json 管编号与语义（`ids` + `kinds` + `ranges`），`.proto` 只管形状与 `option csharp_namespace`，**两边都不重复对方的信息**。生成器会把它们交叉校验，任何一处漏改都会变成编译错误。
+
+早先的写法是路由标记写在 proto 注释里（`// @kind rpc_req @resp ...`），生成器扫注释。那有两个毛病：同一件事有了两处写法，改一处忘一处只会让请求超时、不会让任何东西变红；而且 Unity 端的号表生成脚本读的是 json，两边对「角色」的认知迟早分叉。现在注释不参与解析。
 
 ### 号段与契约版本
 
 编号按十进制写，且必须落在 `ranges` 声明的号段内——`check_contract.py` 会拒绝越段编号与重叠号段，「新消息随手用个没人用过的号」这种漂移当场变红。号段是**跨仓共用**的：`Login 11000-11999` 在游戏端与这里指同一批号，`Demo 18000-18999` 是服务端示范消息的私有段。
 
-单看「编号落在某段里」还不够：把 `C2G_LoginRequest` 塞进 Quest 段不会撞重号，语义却已经错位。所以每条 message 还要用 `@range <段名>` 声明归属，校验器会比对「声明的段」与「编号实际落进去的段」。
+段只是数值区间，机器判不出「这条消息的语义该不该在这段」：`C2G_LoginRequest` 塞进 Quest 段不会撞重号，语义却已经错位。这条只能靠 code review 守——所以段名要写在 `ranges` 里取名，让 review 时一眼看出越界。
 
 `contract_version` 进登录握手：客户端带上它，服务端版本不符就拒绝并说明双方版本，避免「连得上但字段全错」。
 
@@ -105,11 +112,11 @@ message ChatPush { string text = 1; }
 | 诊断 | 含义 |
 |---|---|
 | NXT000 | csproj 没配 `<AdditionalFiles>`，契约文件没喂给生成器 |
-| NXT001 | proto 消息缺 `@kind` 注释（或取值不在 `rpc_req/rpc_resp/notify/push/internal` 内） |
-| NXT002 | proto 消息缺 MsgId（`msg_ids.json` 里没登记） |
-| NXT003 | `msg_ids.json` 里的名字在 proto 中不存在 |
+| NXT001 | 号表的 `ids` 里有这条消息，但 `kinds` 没声明（或 kind 取值不在 `rpc_req/rpc_resp/notify/push/internal` 内） |
+| NXT002 | proto 里有 message，但 `msg_id.json` 没分配编号 |
+| NXT003 | `msg_id.json` 里的名字在 proto 中不存在（热更消息要写进 `extra`） |
 | NXT004 | MsgId 重复 |
-| NXT005 | `rpc_req` 的 `@resp` 缺填写、指向 proto 里不存在的消息，或指向的消息 `@kind` 不是 `rpc_resp` |
+| NXT005 | `rpc_req` 的 `resp` 缺填写、指向号表里不存在的消息，或指向的消息 kind 不是 `rpc_resp` |
 | NXT006 | handler 的 MsgId 未登记在契约里 |
 | NXT007 | handler 没继承 `MessageHandlerBase<...>` |
 | **NXT008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
@@ -117,6 +124,10 @@ message ChatPush { string text = 1; }
 | NXT011 | handler 未 `sealed`（warning） |
 | NXT012 | 热更模块缺无参构造 |
 | NXT013 | `topology.json` 缺失或结构非法（无归属条目 / kind 重复归属 / `local.zone` 不存在） |
+| NXT014 | MsgId 不属于任何声明的号段（新号段要先去 `ranges` 里加） |
+| NXT015 | 号段之间重叠（同一编号会有两个归属） |
+| NXT016 | message 名在多个 `.proto` 里重复定义 |
+| NXT017 | `csharp_namespace` 不一致（号表与 proto option、或两个 proto 之间） |
 
 只有 Python 的环境先跑契约校验（构建需要 .NET 8+ SDK）：
 
@@ -172,7 +183,7 @@ dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输�
 | 0 | `MsgMeta.ResponseOf` / `KindOf` 由契约推导正确 |
 | 1 | 粘包、自动 RpcResponse、心跳 pong |
 | 2 | 半包 |
-| 3 | `@kind notify` 推送触发 `@kind push` |
+| 3 | `kind=notify` 推送触发 `kind=push` |
 | 4 | **3 连接并发 10 次 +1 → coins 必为 10**（Actor 邮箱串行） |
 | 5 | 断线重连后状态还在 |
 | 6 | **强制回收 Actor → 从仓储重建 → coins 仍为 10**（落库生效） |
@@ -212,14 +223,14 @@ Core 不引用 `Google.Protobuf`，不引用 `MongoDB.Driver`，也**不引用�
 
 **没借**：ECS + `FTask` + `AwakeSystem` 生命周期（会换掉对象模型）、`Roaming` / `Addressable` / `Control Center` / `SphereEvent`（分布式拓扑与 rendezvous hash，对卡牌/小游戏是净负担，且跨进程调用会让堆栈和日志失去定位能力）、`Fantasy.config` 四级拓扑（单进程用 `ServerOptions` 就够）。
 
-Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死在 `msg_ids.json`，由 `check_contract.py` + 生成器双重校验，等价且更直观。
+Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死在 `msg_id.json`，由 `check_contract.py` + 生成器双重校验，等价且更直观。
 
 ## 上生产前要补的清单
 
 - TLS；账号体系对接（当前 `SignedToken` 只验证签名与有效期，由外部认证服务签发令牌）；
   令牌没有 nonce/吊销表，登出即失效需要 jti + 吊销名单
 - `ArrayPool<byte>` 消 `Payload.ToArray()` 分配（队列已是有界 + 背压，见 `ServerOptions`）
-- `Compressed` 位落地、大包分片、`msg_ids.json` 的按用途配额校验
+- `Compressed` 位落地、大包分片、`msg_id.json` 的按用途配额校验
 - Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），并已在真库（MongoDB 7.0）上跑过
   `./scripts/verify_mongo.sh`：两条写入分支、20 并发只一个成功、死端口 1s 放弃；
   仍需补的是按 `ActorId.Kind` 分集合、写关注级别、索引与归档

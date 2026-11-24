@@ -62,7 +62,7 @@ internal static class CodeEmitter
         var b = new StringBuilder();
         b.Append(Header).AppendLine("using System;\n");
         b.Append("namespace ").Append(spec.ConstantsNamespace).AppendLine(";\n");
-        b.AppendLine("/// <summary>MsgId 单一数据源：proto/msg_ids.json。int 常量，查表 O(1)。</summary>");
+        b.AppendLine("/// <summary>MsgId 单一数据源：proto/msg_id.json。int 常量，查表 O(1)。</summary>");
         b.AppendLine("public static class MsgIds");
         b.AppendLine("{");
         int width = spec.Messages.Count == 0 ? 1 : spec.Messages.Max(m => m.Name.Length);
@@ -82,7 +82,7 @@ internal static class CodeEmitter
         b.Append(Header).AppendLine("using NexTs.Protocol;\n");
         b.Append("namespace ").Append(spec.ConstantsNamespace).AppendLine(";\n");
         b.AppendLine("public enum MessageKind { RpcRequest, RpcResponse, Notify, Push, Internal }\n");
-        b.AppendLine("/// <summary>由 messages.proto 的 @kind / @resp 注释推导，编译期固化。</summary>");
+        b.AppendLine("/// <summary>由 msg_id.json 的 kinds / resp 推导，编译期固化。</summary>");
         b.AppendLine("public static class MsgMeta");
         b.AppendLine("{");
         b.AppendLine("    public static MessageKind KindOf(int msgId) => msgId switch");
@@ -224,7 +224,7 @@ internal static class CodeEmitter
         b.AppendLine("using NexTs.Sessions;\n");
         b.Append("namespace ").Append(spec.ConstantsNamespace).AppendLine(";\n");
         b.AppendLine("/// <summary>");
-        b.AppendLine("/// 由 .proto 的 @kind 注释生成：发消息不再手写 MsgId + FrameFlags。");
+        b.AppendLine("/// 由 msg_id.json 的 kinds 生成：发消息不再手写 MsgId + FrameFlags。");
         b.AppendLine("/// rpc_req 生成 CallXxxAsync（自动带 RequestId 并等待强类型响应）；");
         b.AppendLine("/// notify/push 生成单向发送。只覆盖 proto 契约，热更消息由模块自行注册。");
         b.AppendLine("/// </summary>");
@@ -345,7 +345,7 @@ internal static class CodeEmitter
         b.AppendLine("    {");
         foreach (var (h, entry, _) in valid)
         {
-            // ResponseMsgId 完全由 proto @resp 推导（MsgMeta.ResponseOf），不再靠人手写的 attribute 值
+            // ResponseMsgId 完全由号表的 resp 推导（MsgMeta.ResponseOf），不再靠人手写的 attribute 值
             b.Append("        router.Register(MsgIds.").Append(entry.Name)
              .Append(", (IMessageHandler)new ").Append(h.FullName).Append("(), ")
              .Append("MsgMeta.ResponseOf(MsgIds.").Append(entry.Name).AppendLine("), \"aot\");");

@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""离线严格校验 proto 注释 <-> msg_ids.json，并模拟 Source Generator 的产出。
+"""离线严格校验号表（msg_id.json）与 *.proto，并模拟 Source Generator 的判定。
 
     python3 tools/check_contract.py
 
 沙盒/CI 没有 .NET SDK 时用它兜底；有 SDK 时生成器会在编译期再做一次同样的校验。
---emit 参数会把生成器「应该产出」的 C# 打印到 generated/preview/ 便于人工比对。
+--emit 会把生成器「应该产出」的 C# 打印到 generated/preview/ 便于人工比对。
+
+校验分工：号表负责编号、角色（kind）、应答号与号段；proto 负责消息形状与
+csharp_namespace。两者都不写对方的职责——注释不参与解析，改了注释不会改变路由。
 
 它多管两件生成器管不到的事：
-  1. 编号必须落在 msg_ids.json 声明的号段内，且号段之间不重叠。
-  2. 登录契约的字段形状、号值、角色与应答号与游戏端（`next` 仓库）逐项比对。两仓并列检出时它是硬校验，
-     单独检出 `nexts` 时明确 skip 并打印原因——跳过必须是可见的。
+  1. 编号必须落在声明的号段内，且号段之间不重叠。
+  2. 登录契约的字段形状、号值、角色与应答号与游戏端（`next` 仓库）逐项比对。
+     两仓并列检出时它是硬校验，单独检出 `nexts` 时明确 skip 并打印原因——跳过必须是可见的。
 """
 from __future__ import annotations
 
@@ -21,15 +24,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROTO = ROOT / "proto" / "messages.proto"
-SPEC = ROOT / "proto" / "msg_ids.json"
+SPEC = ROOT / "proto" / "msg_id.json"
 
 VALID_KINDS = {"rpc_req", "rpc_resp", "notify", "push", "internal"}
 
 # 契约所有权在游戏端：这些消息的形状以那份 proto 为准，这里只是对端副本。
-# 键是双方共用的消息名，值不重要（只为可读）。
 GAME_OWNED_MESSAGES = ("C2G_LoginRequest", "G2C_LoginResponse")
-# 号表侧的归属：号值、角色、应答号同样以游戏端为准。G2C_LoginPush 只出现在号表里，
-# 不在上面那张 message 名单里，得单独列。
+# 号表侧的归属：号值、角色、应答号同样以游戏端为准。
 GAME_OWNED_IDS = GAME_OWNED_MESSAGES + ("G2C_LoginPush",)
 GAME_OWNED_ENUMS = ("ErrorCode",)
 
@@ -41,6 +42,7 @@ MESSAGE_RE = re.compile(r"^message\s+(\w+)\s*\{")
 ENUM_RE = re.compile(r"^enum\s+(\w+)\s*\{")
 FIELD_RE = re.compile(r"^(?:(repeated|optional|required)\s+)?([\w.]+)\s+(\w+)\s*=\s*(\d+)\s*(?:\[[^\]]*\]\s*)?;")
 ENUM_VALUE_RE = re.compile(r"^([A-Z][A-Z0-9_]*)\s*=\s*(\d+)\s*;")
+NAMESPACE_RE = re.compile(r"^option\s+csharp_namespace\s*=\s*\"([\w.]+)\"\s*;")
 
 
 def parse_id(raw: str | int) -> int:
@@ -51,65 +53,51 @@ def parse_id(raw: str | int) -> int:
     return int(text, 16) if text.lower().startswith("0x") else int(text, 10)
 
 
-def parse_proto(path: Path = PROTO) -> tuple[dict[str, dict[str, str | None]], dict[str, dict[str, int]]]:
-    """返回 (消息 -> {kind, resp}, 枚举 -> {值名: 数值})。"""
-    messages: dict[str, dict[str, str | None]] = {}
-    enums: dict[str, dict[str, int]] = {}
-    pending_kind: str | None = None
-    pending_resp: str | None = None
-    pending_range: str | None = None
-    block: str | None = None      # 当前所在的 message / enum 名
-    enum_values: dict[str, int] = {}
-    depth = 0
+def parse_messages(path: Path | None = None) -> set[str]:
+    path = path or PROTO
+    """proto 里声明的 message 名。形状由 parse_fields 单独解析。"""
+    names: set[str] = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        matched = MESSAGE_RE.match(raw.strip())
+        if matched:
+            names.add(matched.group(1))
+    return names
 
+
+def parse_enum(path: Path) -> dict[str, dict[str, int]]:
+    """enum 名 -> {值名: 数值}。只收顶层枚举值。"""
+    enums: dict[str, dict[str, int]] = {}
+    block: str | None = None
+    depth = 0
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if line.startswith("//"):
-            if "@kind" in line:
-                tail = line.split("@kind", 1)[1].strip()
-                found = re.match(r"\w+", tail)
-                pending_kind = found.group(0) if found else None
-            if "@resp" in line:
-                tail = line.split("@resp", 1)[1].strip()
-                found = re.match(r"\w+", tail)
-                pending_resp = found.group(0) if found else None
-            if "@range" in line:
-                tail = line.split("@range", 1)[1].strip()
-                found = re.match(r"\w+", tail)
-                pending_range = found.group(0) if found else None
             continue
-
         if block is None:
-            matched = MESSAGE_RE.match(line)
-            if matched:
-                messages[matched.group(1)] = {"kind": pending_kind, "resp": pending_resp,
-                                              "range": pending_range}
-                pending_kind = pending_resp = pending_range = None
-                block, depth = "message", line.count("{") - line.count("}")
-                continue
             matched = ENUM_RE.match(line)
             if matched:
-                block, enum_values = "enum", {}
-                enums[matched.group(1)] = enum_values
+                name = matched.group(1)
+                block = name
+                enums[name] = {}
                 depth = line.count("{") - line.count("}")
-                continue
             continue
-
-        # 块内：只收顶层字段 / 枚举值，块结束时收尾
-        if block == "message" and depth == 1:
-            matched = FIELD_RE.match(line)
-            if matched:
-                pass  # 字段形状由 compare_shape 单独解析，这里只跟进花括号
-        if block == "enum" and depth == 1:
+        if depth == 1:
             matched = ENUM_VALUE_RE.match(line)
             if matched:
-                enum_values[matched.group(1)] = int(matched.group(2))
+                enums[block][matched.group(1)] = int(matched.group(2))
         depth += line.count("{") - line.count("}")
         if depth <= 0:
             block = None
-        continue
+    return enums
 
-    return messages, enums
+
+def parse_namespace(path: Path | None = None) -> str | None:
+    path = path or PROTO
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        matched = NAMESPACE_RE.match(raw.strip())
+        if matched:
+            return matched.group(1)
+    return None
 
 
 def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str, str]]]:
@@ -124,8 +112,9 @@ def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str, str]]]:
         if current is None:
             matched = MESSAGE_RE.match(line)
             if matched:
-                current = matched.group(1)
-                out[current] = []
+                name = matched.group(1)
+                current = name
+                out[name] = []
                 depth = line.count("{") - line.count("}")
             continue
         if depth == 1:
@@ -141,7 +130,8 @@ def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str, str]]]:
     return out
 
 
-def compare_shape(errors: list[str], notes: list[str]) -> None:
+def compare_shape(errors: list[str], notes: list[str], proto_path: Path | None = None) -> None:
+    proto_path = proto_path or PROTO
     """与游戏端的登录契约逐字段比对。缺那仓时明确 skip。"""
     game_proto = GAME_PROTO_ROOT / "login" / "login.proto"
     game_enum = GAME_PROTO_ROOT / "common" / "error_code.proto"
@@ -150,7 +140,7 @@ def compare_shape(errors: list[str], notes: list[str]) -> None:
                      "（单独检出 nexts 时的正常情况；设 NEXT_PROTO_ROOT 可启用）")
         return
 
-    ours = parse_fields(PROTO)
+    ours = parse_fields(proto_path)
     theirs = parse_fields(game_proto)
     compared = 0
     for name in GAME_OWNED_MESSAGES:
@@ -168,8 +158,8 @@ def compare_shape(errors: list[str], notes: list[str]) -> None:
             compared += 1
 
     if game_enum.exists():
-        _, game_enums = parse_proto(game_enum)
-        _, our_enums = parse_proto(PROTO)
+        game_enums = parse_enum(game_enum)
+        our_enums = parse_enum(proto_path)
         for name in GAME_OWNED_ENUMS:
             if name not in game_enums:
                 errors.append(f"{name}: 游戏端 error_code.proto 里没有这个枚举")
@@ -189,7 +179,7 @@ def compare_shape(errors: list[str], notes: list[str]) -> None:
 
 
 def compare_ids(errors: list[str], notes: list[str], ids: dict[str, int],
-                proto: dict[str, dict[str, str | None]]) -> None:
+                kinds: dict[str, dict]) -> None:
     """与游戏端 msg_id.json 比对号值、角色与应答号。缺那仓时明确 skip。
 
     只比形状是不够的：两侧的 `C2G_LoginRequest` 字段一致、号值却差一位，症状是「请求没人应」，
@@ -216,7 +206,7 @@ def compare_ids(errors: list[str], notes: list[str], ids: dict[str, int],
             errors.append(f"{name}: 游戏端 msg_id.json 里没有这个协议号，契约所有权已分叉")
             continue
         if name not in ids:
-            errors.append(f"{name}: 本地 msg_ids.json 缺这个协议号")
+            errors.append(f"{name}: 本地 msg_id.json 缺这个协议号")
             continue
         if ids[name] != game_ids[name]:
             errors.append(f"{name}: 协议号与游戏端不一致（本地 {ids[name]}，游戏端 {game_ids[name]}）")
@@ -227,7 +217,7 @@ def compare_ids(errors: list[str], notes: list[str], ids: dict[str, int],
             errors.append(f"{name}: 游戏端 msg_id.json 的 kinds 里没有声明")
             continue
 
-        mine = proto.get(name, {})
+        mine = kinds.get(name, {})
         if mine.get("kind") != declared.get("kind"):
             errors.append(f"{name}: 角色与游戏端不一致（本地 {mine.get('kind')}，"
                           f"游戏端 {declared.get('kind')}）")
@@ -238,18 +228,18 @@ def compare_ids(errors: list[str], notes: list[str], ids: dict[str, int],
             continue
         compared += 1
 
+    also = ("runtime 二进制 / 客户端 _nextnet 配置" if compared == 0 else "")
     if compared:
         notes.append(f"跨仓号表比对通过：{compared} 项（{', '.join(GAME_OWNED_IDS)}）")
+    elif also and not errors:
+        notes.append("[skip] 跨仓号表比对：可比的协议号一个都没对上")
 
 
-def check_ranges(errors: list[str], ids: dict[str, int], spec: dict,
-                 proto: dict[str, dict[str, str | None]]) -> None:
-    ranges = spec.get("ranges")
+def check_ranges(errors: list[str], ids: dict[str, int], ranges: dict) -> None:
     if not ranges:
-        errors.append("msg_ids.json 缺 ranges：没有号段就无法判断新编号是否越界")
+        errors.append("msg_id.json 缺 ranges：没有号段就无法判断新编号是否越界")
         return
 
-    spans = {}
     ordered = []
     for name, pair in ranges.items():
         if not (isinstance(pair, list) and len(pair) == 2):
@@ -258,7 +248,6 @@ def check_ranges(errors: list[str], ids: dict[str, int], spec: dict,
         low, high = int(pair[0]), int(pair[1])
         if low > high:
             errors.append(f"ranges.{name} 低位 {low} 大于高位 {high}")
-        spans[name] = (low, high)
         ordered.append((low, high, name))
 
     ordered.sort()
@@ -270,65 +259,76 @@ def check_ranges(errors: list[str], ids: dict[str, int], spec: dict,
     for name, value in ids.items():
         hit = [r for r in ordered if r[0] <= value <= r[1]]
         if not hit:
-            errors.append(f"{name}={value} 不在任何号段内（可用号段见 msg_ids.json 的 ranges）")
-            continue
-        # 归属校验：消息声明的 @range 必须正是这个编号落进去的那一段。
-        # 只校验「落在某段里」抓不到「把 C2G_LoginRequest 塞进 Quest 段」——那不会撞重号，但语义已经错位。
-        meta = proto.get(name)
-        if meta is None:
-            continue  # extra_ids（热更示范消息）不在 .proto 里，没有 @range 可查
-        declared = meta.get("range")
-        if not declared:
-            errors.append(f"{name}: 缺 // @range 注释（应写 {hit[0][2]}）")
-        elif declared not in spans:
-            errors.append(f"{name}: @range {declared} 不是 msg_ids.json 里声明的号段")
-        elif not (spans[declared][0] <= value <= spans[declared][1]):
-            errors.append(f"{name}={value} 声明在 {declared} 段，但该段是 "
-                          f"{spans[declared][0]}-{spans[declared][1]}")
+            errors.append(f"{name}={value} 不在任何号段内（可用号段见 msg_id.json 的 ranges）")
 
 
-def main() -> int:
-    try:
-        spec = json.loads(SPEC.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        print(f"=== 契约校验失败 ===\n - 找不到 {SPEC}")
-        return 1
-    except json.JSONDecodeError as e:
-        print(f"=== 契约校验失败 ===\n - {SPEC} 不是合法 JSON：{e}")
-        return 1
-    proto, _ = parse_proto()
-    ids: dict[str, int] = {}
-    for item in spec["proto_messages"] + spec.get("extra_ids", []):
-        ids[item["name"]] = parse_id(item["id"])
+def validate(spec_path: Path | None = None, proto_path: Path | None = None
+             ) -> tuple[dict, list[str], list[str], list[str]]:
+    """跑完所有校验，返回 (号表, errors, warnings, notes)。不打印、不退出。
+
+    拆出这一层是为了让变异测试能喂临时文件：main() 只负责打印和退出码，
+    校验规则本身必须能被单测逐条钉住，否则「改了校验器」这件事无人复核。
+    """
+    spec_path = spec_path or SPEC
+    proto_path = proto_path or PROTO
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
 
     errors: list[str] = []
     warnings: list[str] = []
     notes: list[str] = []
 
     if not isinstance(spec.get("contract_version"), int) or spec["contract_version"] < 1:
-        errors.append("msg_ids.json 缺 contract_version（正整数）：登录握手要靠它判断双方是否同一版契约")
+        errors.append("msg_id.json 缺 contract_version（正整数）：登录握手要靠它判断双方是否同一版契约")
 
-    for name, meta in proto.items():
-        if meta["kind"] is None:
-            errors.append(f"{name}: 缺 // @kind 注释")
-        elif meta["kind"] not in VALID_KINDS:
-            errors.append(f"{name}: 非法 @kind={meta['kind']}")
-        if name not in ids:
-            errors.append(f"{name}: .proto 有消息但 msg_ids.json 没分配编号")
-        if meta["kind"] == "rpc_req":
-            resp = meta["resp"]
-            if not resp or resp not in proto:
-                errors.append(f"{name}: rpc_req 的 @resp 缺失或指向不存在消息 ({resp})")
-            elif proto.get(resp, {}).get("kind") != "rpc_resp":
-                errors.append(f"{name}: @resp {resp} 不是 rpc_resp")
+    messages = parse_messages(proto_path)
+    ids: dict[str, int] = {}
+    for name, raw in spec.get("ids", {}).items():
+        try:
+            ids[name] = parse_id(raw)
+        except ValueError as e:
+            errors.append(f"{name}: 编号 {raw!r} 无法解析（{e}）")
+    kinds = spec.get("kinds", {})
+    extra = set(spec.get("extra", []))
 
-    extra_names = {i["name"] for i in spec.get("extra_ids", [])}
+    if not ids:
+        errors.append("msg_id.json 的 ids 为空：没有任何协议号可比对")
+    if not spec.get("constants_namespace"):
+        errors.append("msg_id.json 缺 constants_namespace：生成代码的 MsgIds 类没有命名空间")
+
+    # 号表里除了编号与角色，还要能分辨一条消息是不是「只在号表里存在」（热更模块自带的消息）。
+    # 只在号表里又没写进 extra 的，是拼错名字或漏了管理，必须报错而不是跳过。
     for name in ids:
-        if name not in proto and name not in extra_names:
-            errors.append(f"{name}: msg_ids.json 有编号但 .proto 找不到 message")
-    for name in spec["proto_messages"]:
-        if name["name"] not in proto:
-            errors.append(f"{name['name']}: 登记为 proto 消息但 .proto 里不存在")
+        if name not in messages and name not in extra:
+            errors.append(f"{name}: msg_id.json 有编号，但 .proto 里没有这条 message 且不在 extra 里")
+    for name in messages:
+        if name not in ids:
+            errors.append(f"{name}: .proto 里有 message，但 msg_id.json 没分配编号")
+    for name in extra:
+        if name not in ids:
+            errors.append(f"{name}: extra 里点名了，但 ids 里没有编号")
+
+    for name in ids:
+        meta = kinds.get(name)
+        if not meta:
+            errors.append(f"{name}: 缺 kinds 声明（没有角色就不知道默认标记位，按 Notify 猜会把应答当推送）")
+            continue
+        kind = meta.get("kind")
+        if kind not in VALID_KINDS:
+            errors.append(f"{name}: 非法 kind={kind}")
+        if kind == "rpc_req":
+            resp = meta.get("resp")
+            if not resp:
+                errors.append(f"{name}: rpc_req 缺 resp")
+            elif resp not in ids:
+                errors.append(f"{name}: resp 指向不存在的 {resp}")
+            elif kinds.get(resp, {}).get("kind") != "rpc_resp":
+                errors.append(f"{name}: resp {resp} 不是 rpc_resp")
+        elif meta.get("resp"):
+            errors.append(f"{name}: 只有 rpc_req 能声明 resp（当前 kind={kind}）")
+
+    for name in kinds:
+        if name not in ids:
+            errors.append(f"kinds 里的 {name} 不在 ids 里（拼错名字时它是唯一的信号）")
 
     owners: dict[int, str] = {}
     for name, value in ids.items():
@@ -336,43 +336,50 @@ def main() -> int:
             errors.append(f"MsgId {value} 重复：{owners[value]} / {name}")
         owners[value] = name
 
-    for item in spec.get("extra_ids", []):
-        if item.get("kind") == "rpc_req":
-            resp = item.get("resp")
-            if not resp or resp not in ids:
-                errors.append(f"{item['name']}: extra rpc_req 的 resp 无效 ({resp})")
-        if item.get("kind") and item["kind"] not in VALID_KINDS:
-            errors.append(f"{item['name']}: extra 消息非法 kind={item['kind']}")
+    # proto 侧只被用到两件事：消息名与 csharp_namespace。
+    ns = parse_namespace(proto_path)
+    if not ns:
+        errors.append("proto 缺 option csharp_namespace：DTO 类型无处落脚")
+    if spec.get("csharp_namespace"):
+        errors.append("msg_id.json 不该写 csharp_namespace：DTO 命名空间只由 proto 的 option 决定"
+                      f"（号表写的是 {spec['csharp_namespace']}）；删掉号表那份")
 
-    check_ranges(errors, ids, spec, proto)
-    compare_shape(errors, notes)
-    compare_ids(errors, notes, ids, proto)
+    check_ranges(errors, ids, spec.get("ranges", {}))
+    compare_shape(errors, notes, proto_path)
+    compare_ids(errors, notes, ids, kinds)
+    return spec, errors, warnings, notes
 
-    # 模拟生成结果：@resp 配对表
-    pairs = {n: m["resp"] for n, m in proto.items() if m["kind"] == "rpc_req" and m["resp"]}
-    for item in spec.get("extra_ids", []):
-        if item.get("kind") == "rpc_req" and item.get("resp"):
-            pairs[item["name"]] = item["resp"]
 
-    kinds = {}
-    for name, meta in proto.items():
-        kinds[name] = meta["kind"]
-    for item in spec.get("extra_ids", []):
-        kinds[item["name"]] = item.get("kind", "internal")
+def main() -> int:
+    spec_path = Path(os.environ.get("NEXTS_SPEC", SPEC))
+    try:
+        spec, errors, warnings, notes = validate(spec_path)
+    except FileNotFoundError:
+        print(f"=== 契约校验失败 ===\n - 找不到 {spec_path}")
+        return 1
+    except json.JSONDecodeError as e:
+        print(f"=== 契约校验失败 ===\n - {spec_path} 不是合法 JSON：{e}")
+        return 1
 
-    print(f"contract_version {spec.get('contract_version')} | proto 消息 {len(proto)} 条 "
-          f"| extra {len(extra_names)} 条 | MsgId {len(ids)} 个")
+    ids = {name: parse_id(raw) for name, raw in spec.get("ids", {}).items()}
+    kinds = spec.get("kinds", {})
+    extra = set(spec.get("extra", []))
+    pairs = {n: m["resp"] for n, m in kinds.items()
+             if m.get("kind") == "rpc_req" and m.get("resp")}
+
+    print(f"contract_version {spec.get('contract_version')} | proto 消息 {len(parse_messages())} 条 "
+          f"| extra {len(extra)} 条 | MsgId {len(ids)} 个")
     print(f"rpc_req -> resp 配对 {len(pairs)} 组: " +
           ", ".join(f"{k}->{v}" for k, v in sorted(pairs.items())))
     print("kind 分布: " + ", ".join(
-        f"{k}={sum(1 for v in kinds.values() if v == k)}" for k in sorted(VALID_KINDS)))
+        f"{k}={sum(1 for v in kinds.values() if v.get('kind') == k)}" for k in sorted(VALID_KINDS)))
 
     if "--emit" in sys.argv:
         preview = ROOT / "generated" / "preview"
         preview.mkdir(parents=True, exist_ok=True)
         lines = ["// preview only — 真实产物由 Source Generator 在 obj/generated 生成", ""]
         lines.append("public static class MsgMeta_Preview {")
-        lines.append("  // ResponseOf 由 @resp 推导，handler 注册不再手写 ResponseMsgId")
+        lines.append("  // ResponseOf 由 msg_id.json 的 kinds.resp 推导，handler 注册不再手写 ResponseMsgId")
         for req, resp in sorted(pairs.items()):
             lines.append(f"  // MsgIds.{req} -> MsgIds.{resp}")
         lines.append("}")
@@ -390,7 +397,7 @@ def main() -> int:
         for e in errors:
             print(" -", e)
         return 1
-    print("=== 契约校验通过（proto 注释 / MsgId / 号段 / @resp 四者一致） ===")
+    print("=== 契约校验通过（msg_id.json 的编号/角色/号段 与 proto 的消息/namespace 一致） ===")
     return 0
 
 

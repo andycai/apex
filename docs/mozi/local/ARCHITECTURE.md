@@ -19,7 +19,7 @@
 - **测试：** 本项目没有独立测试工程，端到端自测内嵌在宿主里；每条检查都经「改错期望值 → 必须红」验证过，因此「全绿」是有信号的结果。
 - **实跑：** `dotnet run --project samples/Server.Host --no-build`。判定标准：进程 exit 0，输出含 `== NexTs v3 自测 ==` 与 `== 自测通过 ==`，且 `[0]`–`[28]` 每条检查都是 `PASS`。行为类 `实测` 以它为准；进不去时降级为 `推断`，附日志。
 - **单一断言出口：** 自测里只允许用 `Check(...)` / `CheckEq(...)`，禁止裸 `Console.WriteLine` 断言——它不会让进程失败。
-- **契约校验（无 .NET SDK 时）：** `python3 tools/check_contract.py`。判定标准：输出 `=== 契约校验通过（proto 注释 / MsgId / @resp 三者一致） ===`。
+- **契约校验（无 .NET SDK 时）：** `python3 tools/check_contract.py`。判定标准：输出 `=== 契约校验通过（msg_id.json 的编号/角色/号段 与 proto 的消息/namespace 一致） ===`。
 - **架构边界：** `python3 tools/check_arch.py`。判定标准：输出 `=== 架构检查通过（7 项 / … 个源文件） ===`。它已接进 `verify.sh` 的第 2 步；下面「稳定事实」里能机械判定的那几条都在这里，改坏了会红而不是靠人记。扫描范围是 `src/` **加** `samples/`：宿主和探针才是新增代码最容易写下 `Assembly.GetTypes()` 的地方，只扫 `src/` 等于把最没纪律的那一半关在门外。两条规则明知地只管 `src/`，理由写在规则自己的 `why` 里。
 - **仓储实测（需真 mongod）：** `./scripts/verify_mongo.sh`（连接串可用 `NEXTS_MONGO_URL` 或首个参数覆盖）。判定标准：输出 `== 仓储实测通过 ==` 且 exit 0。它只读写自己的 `nexts_probe` 库，开跑前 drop、跑完再 drop，可以反复执行。自测里的 `--mongo` 跑的是整套内存用例换仓储，与它互补：那一条验证的是「用 Mongo 也能跑完」，这一条验证的是「乐观锁在真库上真的挡住了并发写」。
 - **生成器产物查看：** `dotnet build` 后读 `samples/Server.Host/obj/generated/`。不入库，`.gitignore` 已忽略。
@@ -41,11 +41,11 @@
 
 ## 稳定事实
 
-- **协议单一数据源：** `proto/messages.proto` 承载路由语义（`@kind rpc_req|rpc_resp|notify|push|internal`、`@resp`、`@range`），`proto/msg_ids.json` 承载消息名→MsgId 编号与号段表。两者 + Handler 上的 `[MessageHandler(MsgIds.X)]` 由生成器交叉校验，不一致直接编译失败（NXT000–NXT013），不存在运行期才发现配错的可能。
-- **编号只写十进制：** 业务号段是十进制语义（`11001` = Login 段的 1 号），`msg_ids.json` 里的 `0x…` 仍然可读，但新号一律写十进制——强逼所有人把 `11001` 换算成 `0x2AF9` 只会让人用计算器改号表。`check_contract.py` 校验三件事：编号落在 `ranges` 声明的某段内、段与段不重叠、消息的 `@range` 注释所指的正是那个编号实际落进去的段。第三条是关键：前两条抓不到「把 `C2G_LoginRequest` 塞进 Quest 段」，那不会撞重号，但语义已经错位。
+- **协议单一数据源：** `proto/msg_id.json` 承载四件事——编号（`ids`）、角色与应答号（`kinds`）、号段（`ranges`）、只在号表里存在的热更消息（`extra`）；`proto/*.proto` 只管消息形状与 `option csharp_namespace`。**注释不参与解析**：早先是 `.proto` 注释写 `@kind`/`@resp`，那等于同一件事有两个存放处，改一处忘一处不报错、只让请求超时。号表 + Handler 上的 `[MessageHandler(MsgIds.X)]` 由生成器交叉校验，不一致直接编译失败（NXT000–NXT018），不存在运行期才发现配错的可能。
+- **编号只写十进制：** 业务号段是十进制语义（`11001` = Login 段的 1 号），`msg_id.json` 里的 `0x…` 仍然可读，但新号一律写十进制——强逼所有人把 `11001` 换算成 `0x2AF9` 只会让人用计算器改号表。`check_contract.py` 与生成器都校验三件事：编号落在 `ranges` 声明的某段内、段与段不重叠、每条编号都有 `kinds` 声明。**段内归属靠评论约定而不是机器判据**：`MsgId` 落在 Bag 段却语义是聊天，机器分不出（段只是数值区间），这只能由 code review 守。
 - **登录契约的所有权在游戏端：** `C2G_LoginRequest` / `G2C_LoginResponse` / `G2C_LoginPush` / `ErrorCode` 是游戏（`next` 仓）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 逐字段比对形状与枚举值（`GAME_OWNED_MESSAGES` / `GAME_OWNED_ENUMS`）；单独检出 `nexts` 时它打印 `[skip]` 并给原因。没这条比对，「字段错一个号」只会表现为请求超时。
 - **会话票绑在「账号的第几次登录」上，不绑连接：** `SignedToken` 的票是 `uid.expires.sid.mac` 四段；`sid == 0` 是登录票（换一次登录），非 0 是会话票（重连时静默重登）。会话票只认 `PlayerSessionRegistry` 里这个 uid 当前那一代 sid（`ServerOptions.SessionTicketLifetime`，默认 7 天）——**撤销 = 换一代**，一个整数就够，不需要撤销表。绑连接 id 看起来更紧，但断线重连拿到的是新连接，那样会话票正好在最需要它的时候失效。三段老票一律不认：那是「一张没有会话 id 的长效票」，正是要堵的后门。
-- **命名空间约定：** 所有库项目前缀 `NexTs.`，程序集名与目录名一致（`src/NexTs.<Area>`）；示例宿主是 `samples/Server.Host`，其代码命名空间为 `NexTs.Demo`，生成代码落在 `NexTs.Demo.Generated`。改名前缀时必须连带改 `proto/msg_ids.json` 的 `csharp_namespace` / `constants_namespace`，否则生成器与 protoc 产物的命名空间会分叉。
+- **命名空间约定：** 所有库项目前缀 `NexTs.`，程序集名与目录名一致（`src/NexTs.<Area>`）；示例宿主是 `samples/Server.Host`，其代码命名空间为 `NexTs.Demo`，生成代码落在 `NexTs.Demo.Generated`。改名前缀时必须连带改 `proto/msg_id.json` 的 `csharp_namespace` / `constants_namespace`，否则生成器与 protoc 产物的命名空间会分叉。
 - **依赖方向：** `Core` 零 NuGet 依赖，是唯一被所有其它项目引用的基底；`Protobuf`、`Persistence.Mongo`、`Transport.Tcp`、`Transport.WebSocket`、`Transport.Kcp` 各自单向依赖 `Core`，彼此之间不互相引用。
 - **传输可替换且不影响上层：** 三种传输（裸 TCP、WebSocket、KCP）搬的是同一份 `FrameCodec` 帧，逐字节相同。KCP 是唯一自带线程的传输（UDP 不能阻塞读；Tick、发送、断开和释放都由同一泵线程推进，发送命令与 KCP 积压均有上限），库为 vendored 的 kcp2k（`src/NexTs.Transport.Kcp/kcp2k/`，与客户端 `next` 同源；服务端 `KcpServer.cs` 有指定地址绑定及每 Tick 接收/新 peer 预算补丁，升级时两边一起换并保留这些回归）。KCP 上一条消息就是一条帧，没有字节流可重同步，所以帧结构非法只会丢那一帧而不是断链。判据是跨仓联调用例在两种传输上都必须绿，而客户端代码一行不改。WebSocket 服务端用 `HttpListener` 自实现握手，不引 ASP.NET Core —— 零外部依赖的基底约束优先于「用现成 Web 服务器」。生成器以 `OutputItemType="Analyzer" ReferenceOutputAssembly="false"` 接入宿主，不把 Roslyn 依赖带进运行时。
 - **生成器产物不入库：** `EmitCompilerGeneratedFiles=true` 让产物落在 `obj/generated/` 仅供查看；`.gitignore` 忽略 `generated/`、`bin/`、`obj/`。
@@ -57,5 +57,5 @@
 - **落库键是契约：** `StateKey.Of(ActorId)` = `kind:key`，是目前唯一的生成点，自测 `[27]` 钉住格式（含 `default` 取值必抛、`ToString` 对 default 宽容）。键有独立类型，`IStateRepository` 三个方法都收 `StateKey`：这不是风格偏好，而是让「手拼键」在编译期就失败——`check_arch.py` 曾经用三条正则守这条，实测 `var k = $"{...}"` 这类写法根本拦不住，正则不追数据流；改成类型之后那三条规则已删除。`ActorId` 是领域身份，不是拓扑地址：**zone/节点不进 `ActorId`、也不是持久化分片键**（否则已落库的 `_id` 要全量迁移）。真要做跨节点路由时加只在路由层用的 `ActorAddress(ZoneId, ActorId)`，「迁服」是搬库不是改 id。
 - **乐观锁的两条分支都在真库上验过：** `expectedVersion == 0` 走 `InsertOne` 撞 `_id` 唯一索引，其它走 `ReplaceOne` 带 `Version` 过滤 + `MatchedCount == 0`。两条分支不共享代码路径，所以只测其中一条等于没测——`verify_mongo.sh` 各测一条，并用 20 个同版本并发写钉住「恰好一个成功」。改这两条分支中的任何一条（包括把 filter 去掉）都会让那条命令变红。
 - **空闲回收的判据只认真实消息：** `ActorSystem.SweepLoopAsync` 用 `now - LastActiveUtc >= _idleTimeout` 决定回收，而 `ActorBase` 只在处理**非维护项**时刷新 `LastActiveUtc`。`FlushItem` 是 Actor 自己每 `_persistInterval`（默认 5s）投的定时落库，如果连它也算活跃，`LastActiveUtc` 就永远比 `_idleTimeout`（默认 10 分钟）新，回收 100% 不会触发——`_actors` 会随出现过的 `ActorId` 一路涨下去，而且默认参数下看不出任何异常。这条只能靠时间维度发现，自测 `[29]`（soak）钉的就是「结束后 Actor 数回到 0」。同理：以后再加任何自动投递的内部消息，都要归到 `FlushItem` 那一类，不要放在刷新之后。
-- **契约里新增消息的顺序：** 先在 `messages.proto` 写 message + `@kind` / `@range` 注释，再在 `msg_ids.json` 分配编号，最后才写 Handler。反序会先撞 NXT006（MsgId 不在契约里）；不写 `@range` 会被 `check_contract.py` 拦下（生成器不管这条，所以它只能由 Python 侧守）。
+- **契约里新增消息的顺序：** 先在 `msg_id.json` 的 `ids` 分配编号、`kinds` 声明角色，再在 `.proto` 写 message，最后才写 Handler。两步都写反会先撞 NXT002/NXT003（编号与 message 对不上）或 NXT006（handler 的 MsgId 不在契约里）；消息只在号表里存在（热更模块自带）时，还要把名字写进 `extra`，否则 NXT003 报「号表里的名字在 proto 里找不到」。
 - **拓扑也是编译期常量：** `proto/topology.json` 是 kind 归属（`kind → zone/node`）与「本机是谁」（`local`）的唯一数据源，生成器产出 `Topology.ZoneOfKind/NodeOfKind/IsLocalKind` 与 `LocalZone/LocalNode`。字段顺序无关，但**块不能嵌套**；一个 kind 只能归属一处（重复即 NXT013）——路由上的静默歧义比编译错误贵得多。未登记的 kind 一律 `null` / `false`，不要写成「没登记就当本地」。

@@ -152,7 +152,7 @@ internal static partial class Program
 
         Console.WriteLine("== NexTs v3 自测 ==");
 
-        // [0] 契约自检：全部由 proto 注释 @kind / @resp 编译期推导，不是手写常量
+        // [0] 契约自检：全部由 msg_id.json 的 kinds / resp 编译期推导，不是手写常量
         CheckEq("[0] ResponseOf(C2G_LoginRequest)", MsgMeta.ResponseOf(MsgIds.C2G_LoginRequest), MsgIds.G2C_LoginResponse);
         CheckEq("[0] KindOf(ChatPush)", MsgMeta.KindOf(MsgIds.ChatPush), MessageKind.Push);
         CheckEq("[0] KindOf(BroadcastNotify)", MsgMeta.KindOf(MsgIds.BroadcastNotify), MessageKind.Notify);
@@ -374,7 +374,7 @@ internal static partial class Program
                 f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 2, "半包 G2C_LoginResponse").ConfigureAwait(false);
             Check("[2] 半包拆帧正常", true);
 
-            // ── 推送：@kind notify 不回包，服务端按 uid 推 @kind push 消息 ──
+            // ── 推送：kind=notify 不回包，服务端按 uid 推 kind=push 消息 ──
             await c1.SendAsync(MakeProto(MsgIds.BroadcastNotify, 0,
                 new BroadcastNotify { Text = "hello" })).ConfigureAwait(false);
             var push = await c1.WaitForAsync(f => f.MsgId == MsgIds.ChatPush, "ChatPush").ConfigureAwait(false);
@@ -1123,7 +1123,7 @@ internal static partial class Program
         return GetProfileRes.Parser.ParseFrom(frame.Payload.ToArray()).Coins;
     }
 
-    /// <summary>客户端侧也用 MsgMeta.DefaultFlags：FrameFlags 不再手写，由 @kind 推导。</summary>
+    /// <summary>客户端侧也用 MsgMeta.DefaultFlags：FrameFlags 不再手写，由号表的 kind 推导。</summary>
     internal static byte[] MakeProto<T>(int msgId, int reqId, T body) where T : IMessage
         => FrameCodec.ToArray(new Frame(MsgMeta.DefaultFlags(msgId), msgId, reqId, body.ToByteArray()));
 

@@ -15,7 +15,7 @@ internal static class ActorsOf
     public static long UidOf(Session session) => session.UserId;
 }
 
-// v3：attribute 只写 MsgId。ResponseMsgId 由生成器从 proto 注释 @resp 推导（MsgMeta.ResponseOf），
+// v3：attribute 只写 MsgId。ResponseMsgId 由生成器从号表的 resp 推导（MsgMeta.ResponseOf），
 //     返回类型 G2C_LoginResponse 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
 //     写错 MsgId / 泛型 / 响应配对，生成器直接报 NXT006~NXT008，编译不过。
 [MessageHandler(MsgIds.C2G_LoginRequest)]
@@ -163,7 +163,7 @@ public sealed class AddCoinsHandler : MessageHandlerBase<AddCoinsReq, AddCoinsRe
     }
 }
 
-/// <summary>@kind notify：生成器不给它 ResponseMsgId，也不生成 Call 方法。</summary>
+/// <summary>kind=notify：生成器不给它 ResponseMsgId，也不生成 Call 方法。</summary>
 [MessageHandler(MsgIds.BroadcastNotify)]
 public sealed class BroadcastHandler : MessageHandlerBase<BroadcastNotify>
 {
@@ -177,7 +177,7 @@ public sealed class BroadcastHandler : MessageHandlerBase<BroadcastNotify>
         foreach (var uid in session.Server.Players.Uids)
         {
             if (session.Server.Players.TryGet(uid, out var target) && target is not null)
-                // 生成的 PushChatAsync：@kind push，自动带 MsgIds.ChatPush + Notify 标志
+                // 生成的 PushChatAsync：kind=push，自动带 MsgIds.ChatPush + Notify 标志
                 await target.PushChatAsync(
                     new ChatPush { Text = msg.Text, FromUid = uid }, ct).ConfigureAwait(false);
         }

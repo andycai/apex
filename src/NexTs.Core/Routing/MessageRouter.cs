@@ -6,7 +6,7 @@ namespace NexTs.Routing;
 /// <summary>
 /// 把「消息 ID」绑到处理器上。MsgId 用 int/常量，不用字符串：省带宽、查表 O(1)。
 ///
-/// 只有 MsgId 一个参数：响应 MsgId 完全由 proto 的 @resp 推导（MsgMeta.ResponseOf）。
+/// 只有 MsgId 一个参数：响应 MsgId 完全由号表的 resp 推导（MsgMeta.ResponseOf）。
 /// 以前还能手写 ResponseMsgId / Rpc，两个属性除了让生成器报「你写错了」没有任何作用，
 /// 于是被删掉了——手写它现在根本编译不过，比编译期诊断更早拦住。
 /// </summary>
@@ -43,7 +43,7 @@ public abstract class MessageHandlerBase<T> : IMessageHandler<T>
 
 /// <summary>
 /// 强类型版本：返回类型就是响应类型，配错在编译期就失败。
-/// 生成器会校验 TReq/TResp 与 .proto 的 @kind / @resp 是否一致（NXT008）。
+/// 生成器会校验 TReq/TResp 与 msg_id.json 的 kinds 是否一致（NXT008）。
 /// </summary>
 public interface IMessageHandler<in TReq, TResp> : IMessageHandler
 {

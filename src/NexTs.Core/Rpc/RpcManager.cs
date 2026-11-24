@@ -28,7 +28,7 @@ public sealed class RpcManager : IDisposable
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Timer? Timer;
         public CancellationTokenRegistration CallerReg;
-        /// <summary>期望的响应 MsgId（由契约 @resp 推导）；0 表示调用方未声明，不校验。</summary>
+        /// <summary>期望的响应 MsgId（由号表的 resp 推导）；0 表示调用方未声明，不校验。</summary>
         public int ExpectedMsgId;
 
         public void Cleanup()

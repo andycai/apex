@@ -6,24 +6,24 @@ internal static class Diag
 {
     private static readonly DiagnosticDescriptor Make = new(
         "NXT000", "契约文件缺失",
-        "未找到 messages.proto / msg_ids.json，请在 csproj 里加 <AdditionalFiles Include=\"...\" />",
+        "未找到 *.proto 与 msg_id.json，请在 csproj 里加 <AdditionalFiles Include=\"...\" />",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor ContractFileMissing = Make;
 
     internal static readonly DiagnosticDescriptor ProtoMissingKind = new(
-        "NXT001", "proto 消息缺 @kind 注释",
-        "消息 {0} 缺少 @kind 注释，生成器无法推断路由语义",
+        "NXT001", "号表缺 kind 声明",
+        "消息 {0} 在号表的 ids 里，但没有 kinds 声明，生成器无法推断路由语义",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor ProtoMissingId = new(
         "NXT002", "proto 消息缺 MsgId",
-        "消息 {0} 在 .proto 里存在但 msg_ids.json 没有分配编号",
+        "消息 {0} 在 .proto 里存在但 msg_id.json 没有分配编号",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor IdMissingProto = new(
         "NXT003", "MsgId 指向不存在的消息",
-        "msg_ids.json 的 {0} 在 messages.proto 里找不到对应 message",
+        "msg_id.json 的 {0} 在 .proto 里找不到对应 message（非 proto 消息请写进 extra）",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor DuplicateId = new(
@@ -33,12 +33,12 @@ internal static class Diag
 
     internal static readonly DiagnosticDescriptor MissingResp = new(
         "NXT005", "rpc_req 的响应配对无效",
-        "消息 {0} 标了 rpc_req，但 @resp {1} 无效：{2}",
+        "消息 {0} 声明了 rpc_req，但 resp {1} 无效：{2}",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor HandlerUnknownMsgId = new(
         "NXT006", "handler 的 MsgId 未登记",
-        "handler {0} 的 MsgId {1} 不在 msg_ids.json 里，请先在契约里分配编号",
+        "handler {0} 的 MsgId {1} 不在 msg_id.json 里，请先在契约里分配编号",
         "NexTs.Handlers", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor HandlerBadBase = new(
@@ -48,7 +48,7 @@ internal static class Diag
 
     internal static readonly DiagnosticDescriptor HandlerTypeMismatch = new(
         "NXT008", "handler 泛型与契约不符",
-        "handler {0} 的 {1} 期望 {2}，实际 {3}（契约由 proto @kind / @resp 推导，不能手改）",
+        "handler {0} 的 {1} 期望 {2}，实际 {3}（契约由 msg_id.json 的 kinds 推导，不能手改）",
         "NexTs.Handlers", DiagnosticSeverity.Error, true);
 
     internal static readonly DiagnosticDescriptor DuplicateHandler = new(
@@ -70,4 +70,29 @@ internal static class Diag
         "NXT013", "拓扑配置无效",
         "topology.json 解析失败：{0}",
         "NexTs.Topology", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor IdOutOfRange = new(
+        "NXT014", "MsgId 不在任何号段内",
+        "消息 {0} 的编号 {1} 不属于 msg_id.json 里声明的任何号段",
+        "NexTs.Contract", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor RangeOverlap = new(
+        "NXT015", "号段重叠",
+        "号段 {0} 与 {1} 重叠，同一编号会有两个归属",
+        "NexTs.Contract", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor DuplicateMessage = new(
+        "NXT016", "message 名重复",
+        "message {0} 在多个 .proto 里重复定义（protoc 会拒绝，但报错指向生成物）",
+        "NexTs.Contract", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor NamespaceInTable = new(
+        "NXT018", "号表不该声明 csharp_namespace",
+        "msg_id.json 里写了 csharp_namespace={0}：DTO 的命名空间只由 proto 的 option 决定（protoc 用的就是它），请删掉号表里这份",
+        "NexTs.Contract", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor NamespaceMismatch = new(
+        "NXT017", "csharp_namespace 不一致",
+        "csharp_namespace 不一致：{0} 用 {1}，{2} 用 {3}；生成代码只能引用其中一个",
+        "NexTs.Contract", DiagnosticSeverity.Error, true);
 }
