@@ -81,7 +81,10 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
     public Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
         if (!_store.TryGetValue(key.Value, out var entry)) return Task.FromResult<StateEnvelope<TState>?>(null);
-        var state = JsonSerializer.Deserialize(entry.Bytes, TypeInfo);
+        // 与 SaveAsync 同理：元数据为空时走反射重载，而不是把 null 传给要求非空的参数
+        var state = TypeInfo is null
+            ? JsonSerializer.Deserialize<TState>(entry.Bytes)
+            : JsonSerializer.Deserialize(entry.Bytes, TypeInfo);
         return Task.FromResult<StateEnvelope<TState>?>(state is null ? null : new(state, entry.Version));
     }
 
@@ -94,7 +97,10 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
             if (actual != expectedVersion)
                 throw new StateConflictException(key, expectedVersion, actual);
 
-            var next = new Entry(JsonSerializer.SerializeToUtf8Bytes(state, TypeInfo), expectedVersion + 1);
+            var bytes = TypeInfo is null
+                ? JsonSerializer.SerializeToUtf8Bytes(state)
+                : JsonSerializer.SerializeToUtf8Bytes(state, TypeInfo);
+            var next = new Entry(bytes, expectedVersion + 1);
             bool ok = existing is null
                 ? _store.TryAdd(key.Value, next)
                 : _store.TryUpdate(key.Value, next, existing);   // 比对整条，等价于「版本没被别人改过」
