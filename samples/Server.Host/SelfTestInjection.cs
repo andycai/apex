@@ -7,6 +7,7 @@
 //      回包值必须等于「请求值 + 注入的增量」（[67] 注入服务参与热更回包，在 Program.cs 主流程里）。
 
 using NexTs.Server;
+using NexTs.Time;
 
 namespace NexTs.Demo;
 
@@ -43,6 +44,18 @@ internal static partial class Program
         catch (InvalidOperationException ex) { unwired = ex; }
         Check("[67] 模块构造表缺依赖在组装期失败",
             unwired?.Message.Contains(nameof(HotEcho), StringComparison.Ordinal) == true);
+
+        // 可选依赖（DemoHotModule 的 IClock?）：登记了就有值，没登记是 null 而不是组装失败。
+        // 这两条同时也是生成器 GetOptional 分支的常驻回归 —— 它没有别的使用点了。
+        var withClock = new ServerServices();
+        withClock.Add(new HotEcho(1)).Add<IClock>(SystemClock.Instance);
+        var wired = Generated.HotReloadModules.CreateAll(withClock).OfType<DemoHotModule>().Single();
+        Check("[67] 可选依赖登记后有值", wired.LoadedAt is not null);
+
+        var noClock = new ServerServices();
+        noClock.Add(new HotEcho(1));
+        var unwiredClock = Generated.HotReloadModules.CreateAll(noClock).OfType<DemoHotModule>().Single();
+        Check("[67] 可选依赖缺失不阻断组装，且得到 null", unwiredClock.LoadedAt is null);
 
         return Task.CompletedTask;
     }

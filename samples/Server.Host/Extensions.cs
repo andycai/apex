@@ -2,6 +2,7 @@ using System.Text.Json;
 using NexTs.HotReload;
 using NexTs.Routing;
 using NexTs.Sessions;
+using NexTs.Time;
 
 namespace NexTs.Demo;
 
@@ -43,14 +44,27 @@ public sealed class HotPingHandler : MessageHandlerBase<HotPing>
 public sealed class DemoHotModule : IHotReloadModule
 {
     private readonly HotEcho _echo;
+    private readonly IClock? _clock;
 
     /// <summary>
     /// 热更模块的依赖同样走构造注入：<c>HotReloadModules.CreateAll(services)</c> 是生成器产出的
     /// 显式 new 表，模块要什么写在构造参数上，宿主在 LoadModules 之前 Add 进服务表。
+    ///
+    /// <paramref name="clock"/> 写成可空：这是<b>可选</b>依赖，服务表里没有时得到 null 而不是组装失败。
+    /// 仓库里必须至少有一处这样的声明，否则生成器的 <c>GetOptional</c> 分支没人编译、没人跑，
+    /// 坏了也要等下一个用到可选依赖的人才发现。
     /// </summary>
-    public DemoHotModule(HotEcho echo) => _echo = echo;
+    public DemoHotModule(HotEcho echo, IClock? clock)
+    {
+        _echo = echo;
+        _clock = clock;
+        LoadedAt = clock?.UtcNow;
+    }
 
     public string ModuleId => "demo.battle.v1";
+
+    /// <summary>可选依赖注入结果：宿主登记了时钟就有值，没登记就是 null。</summary>
+    public DateTimeOffset? LoadedAt { get; }
 
     public void OnLoad(HotReloadContext ctx)
     {
@@ -62,7 +76,9 @@ public sealed class DemoHotModule : IHotReloadModule
                 m => JsonSerializer.SerializeToUtf8Bytes(m, DemoJson.Default.HotPong),
                 p => JsonSerializer.Deserialize(p.Span, DemoJson.Default.HotPong)!, ModuleId);
         ctx.Router.Register(MsgIds.HotPing, new HotPingHandler(_echo), MsgIds.HotPong, ModuleId);
-        Console.WriteLine("[hot] demo.battle.v1 loaded (Json serializer)");
+        Console.WriteLine(_clock is null
+            ? "[hot] demo.battle.v1 loaded (Json serializer, 无时钟)"
+            : $"[hot] demo.battle.v1 loaded (Json serializer, at {LoadedAt:O})");
     }
 
     public void OnUnload(HotReloadContext ctx) => Console.WriteLine("[hot] demo.battle.v1 unloaded");
