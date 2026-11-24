@@ -114,7 +114,9 @@ internal sealed class ContractSpec
         ParseJson(tableText, spec);
 
         // ids -> messages：每条都要有 kind，且 no-proto 的必须在 extra 里点名
-        var extras = ParseExtraNames(tableText);
+        var lists = ParseNameLists(tableText);
+        var extras = lists["extra"];
+        var dtos = lists["dto"];
         foreach (var kv in spec.IdsRaw)
         {
             var name = kv.Key;
@@ -172,8 +174,18 @@ internal sealed class ContractSpec
 
         // proto -> json：写了消息却没分配编号
         foreach (var name in declared)
-            if (!spec.IdsRaw.ContainsKey(name) && !extras.Contains(name))
+            if (!spec.IdsRaw.ContainsKey(name) && !extras.Contains(name) && !dtos.Contains(name))
                 spec.Diagnostics.Add(new DiagItem(Diag.ProtoMissingId, Location.None, name));
+
+        // dto 清单只在「解释一条消息为何不需要编号」时有用。
+        // 写成不存在的名字或同时给了编号，都不是笔误而是理解错了这张表，直接报错。
+        foreach (var name in dtos)
+        {
+            if (spec.IdsRaw.ContainsKey(name))
+                spec.Diagnostics.Add(new DiagItem(Diag.DtoHasId, Location.None, name));
+            else if (!declared.Contains(name))
+                spec.Diagnostics.Add(new DiagItem(Diag.DtoUnknown, Location.None, name));
+        }
 
         CheckRanges(spec);
 
@@ -284,18 +296,25 @@ internal sealed class ContractSpec
     private static readonly Regex NamespaceRegex = new(
         @"^\s*option\s+csharp_namespace\s*=\s*""([\w.]+)""\s*;", RegexOptions.Compiled | RegexOptions.Multiline);
 
-    private static readonly Regex ExtraRegex = new(
-        @"""extra""\s*:\s*\[(.*?)\]", RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex NameListRegex = new(
+        @"""(extra|dto)""\s*:\s*\[(.*?)\]", RegexOptions.Compiled | RegexOptions.Singleline);
 
     private static readonly Regex NameOnlyRegex = new(@"""(\w+)""", RegexOptions.Compiled);
 
-    private static HashSet<string> ParseExtraNames(string text)
+    /// <summary>号表里按名字列举的两张清单：<c>extra</c>（有编号但不是 proto）与 <c>dto</c>（是 proto 但没有编号）。</summary>
+    private static Dictionary<string, HashSet<string>> ParseNameLists(string text)
     {
-        var set = new HashSet<string>(StringComparer.Ordinal);
-        var block = ExtraRegex.Match(text);
-        if (!block.Success) return set;
-        foreach (Match m in NameOnlyRegex.Matches(block.Groups[1].Value)) set.Add(m.Groups[1].Value);
-        return set;
+        var result = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["extra"] = new HashSet<string>(StringComparer.Ordinal),
+            ["dto"] = new HashSet<string>(StringComparer.Ordinal),
+        };
+
+        foreach (Match block in NameListRegex.Matches(text))
+            foreach (Match m in NameOnlyRegex.Matches(block.Groups[2].Value))
+                result[block.Groups[1].Value].Add(m.Groups[1].Value);
+
+        return result;
     }
 
     /// <summary>

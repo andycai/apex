@@ -95,4 +95,14 @@ internal static class Diag
         "NXT017", "proto 缺 csharp_namespace",
         "{0} 声明了 message 却没有 option csharp_namespace：DTO 的命名空间由 protoc 从它取，缺了就无从引用",
         "NexTs.Contract", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor DtoHasId = new(
+        "NXT019", "dto 清单里的消息不该有编号",
+        "消息 {0} 同时出现在 ids 与 dto 里：有编号就意味着它会被路由，dto 只用来解释无编号的内嵌结构",
+        "NexTs.Contract", DiagnosticSeverity.Error, true);
+
+    internal static readonly DiagnosticDescriptor DtoUnknown = new(
+        "NXT020", "dto 清单指向不存在的消息",
+        "msg_id.json 的 dto 里写了 {0}，但没有任何 .proto 定义这个 message（笔误的话，内嵌结构会被当成忘编号的路由消息）",
+        "NexTs.Contract", DiagnosticSeverity.Error, true);
 }

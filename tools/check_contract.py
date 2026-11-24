@@ -289,6 +289,9 @@ def validate(spec_path: Path | None = None, proto_path: Path | None = None
             errors.append(f"{name}: 编号 {raw!r} 无法解析（{e}）")
     kinds = spec.get("kinds", {})
     extra = set(spec.get("extra", []))
+    # dto：.proto 里内嵌在消息里的结构。它们没编号、不单独发包，
+    # 但没有这条清单，任何内嵌结构都会被当成「忘编号的路由消息」报错。
+    dto = set(spec.get("dto", []))
 
     if not ids:
         errors.append("msg_id.json 的 ids 为空：没有任何协议号可比对")
@@ -301,11 +304,16 @@ def validate(spec_path: Path | None = None, proto_path: Path | None = None
         if name not in messages and name not in extra:
             errors.append(f"{name}: msg_id.json 有编号，但 .proto 里没有这条 message 且不在 extra 里")
     for name in messages:
-        if name not in ids:
-            errors.append(f"{name}: .proto 里有 message，但 msg_id.json 没分配编号")
+        if name not in ids and name not in dto:
+            errors.append(f"{name}: .proto 里有 message，但 msg_id.json 没分配编号（内嵌结构请写进 dto）")
     for name in extra:
         if name not in ids:
             errors.append(f"{name}: extra 里点名了，但 ids 里没有编号")
+    for name in dto:
+        if name in ids:
+            errors.append(f"{name}: 同时在 ids 与 dto 里 —— 有编号就会被路由，dto 只能列无编号的结构")
+        elif name not in messages:
+            errors.append(f"{name}: dto 里点名了，但没有任何 .proto 定义这条 message")
 
     for name in ids:
         meta = kinds.get(name)
@@ -364,11 +372,12 @@ def main() -> int:
     ids = {name: parse_id(raw) for name, raw in spec.get("ids", {}).items()}
     kinds = spec.get("kinds", {})
     extra = set(spec.get("extra", []))
+    dto = set(spec.get("dto", []))
     pairs = {n: m["resp"] for n, m in kinds.items()
              if m.get("kind") == "rpc_req" and m.get("resp")}
 
     print(f"contract_version {spec.get('contract_version')} | proto 消息 {len(parse_messages())} 条 "
-          f"| extra {len(extra)} 条 | MsgId {len(ids)} 个")
+          f"| extra {len(extra)} 条 | dto {len(dto)} 条 | MsgId {len(ids)} 个")
     print(f"rpc_req -> resp 配对 {len(pairs)} 组: " +
           ", ".join(f"{k}->{v}" for k, v in sorted(pairs.items())))
     print("kind 分布: " + ", ".join(

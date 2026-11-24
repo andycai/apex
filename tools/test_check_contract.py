@@ -107,6 +107,28 @@ class ShapeRuleTests(unittest.TestCase):
         errors = self.errors(spec=spec)
         self.assertTrue(any("NotInIds" in e for e in errors), errors)
 
+    def test_nested_message_may_be_listed_as_dto(self):
+        """内嵌结构不单独发包，但生成器看不到「谁引用了谁」：没这份清单就只能全报错。"""
+        proto = BASE_PROTO + "message Slot { int32 index = 1; }\n"
+        self.assertTrue(any("Slot" in e for e in self.errors(proto=proto)))
+
+        spec = json.loads(json.dumps(BASE_SPEC))
+        spec["dto"] = ["Slot"]
+        self.assertEqual([], self.errors(spec=spec, proto=proto))
+
+    def test_dto_with_id_is_rejected(self):
+        """有编号就会被路由，同时又声称只是内嵌结构，两种说法只能对一种。"""
+        spec = json.loads(json.dumps(BASE_SPEC))
+        spec["dto"] = ["G2C_LoginResponse"]
+        errors = self.errors(spec=spec)
+        self.assertTrue(any("同时在 ids 与 dto" in e for e in errors), errors)
+
+    def test_dto_naming_an_unknown_message_is_rejected(self):
+        spec = json.loads(json.dumps(BASE_SPEC))
+        spec["dto"] = ["NoSuchMessage"]
+        errors = self.errors(spec=spec)
+        self.assertTrue(any("NoSuchMessage" in e and "dto" in e for e in errors), errors)
+
     def test_namespace_in_table_is_rejected(self):
         spec = json.loads(json.dumps(BASE_SPEC))
         spec["csharp_namespace"] = "NexTs.Demo.Proto"
