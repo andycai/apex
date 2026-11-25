@@ -190,38 +190,62 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
         await conn.OpenAsync(timeout.Token).ConfigureAwait(false);
         var now = MySqlSession.UtcNow();
 
-        for (int i = 0; i < writes.Count; i++)
+        // 中途断连（连接被库踢掉、网络抖）时不能把已经写完的那几条一起丢掉：
+        // Actor 看到「整批失败」会重放,而 writes[0] 其实已经落库了——重放等于二次扣款。
+        // 所以按 done 记住进度,中断时已完成的 outcome 原样返回,当前与没跑到的显式标失败。
+        int done = 0;
+        try
         {
-            var write = writes[i];
-            if (write.Dirty.Count == 0)
+            for (; done < writes.Count; done++)
             {
-                // 没有脏分区：必须回「成功、版本不变」。返回失败会让 Actor 把实例换掉，
-                // 而它其实什么都没改。
-                outcomes[i] = StateWriteOutcome.Success(write.ExpectedVersion);
-                continue;
-            }
-
-            var next = write.ExpectedVersion + 1;
-            StateWriteOutcome outcome = StateWriteOutcome.Success(next);
-
-            foreach (var partition in write.Dirty)
-            {
-                var body = JsonSerializer.SerializeToUtf8Bytes(
-                    write.State.BodyOf(partition) ?? throw new InvalidOperationException(
-                        $"{typeof(TState).Name} 的分区「{partition.Name}」BodyOf 返回 null"),
-                    write.State.BodyTypeOf(partition));
-
-                if (await UpsertAsync(conn, write.Key, partition, body, write.ExpectedVersion, next, now,
-                        timeout.Token).ConfigureAwait(false))
+                var write = writes[done];
+                if (write.Dirty.Count == 0)
+                {
+                    // 没有脏分区：必须回「成功、版本不变」。返回失败会让 Actor 把实例换掉，
+                    // 而它其实什么都没改。
+                    outcomes[done] = StateWriteOutcome.Success(write.ExpectedVersion);
                     continue;
+                }
 
-                outcome = StateWriteOutcome.Failure(write.ExpectedVersion,
-                    new StateConflictException(write.Key, write.ExpectedVersion,
-                        await ReadVersionAsync(conn, write.Key, timeout.Token).ConfigureAwait(false)));
-                break;
+                var next = write.ExpectedVersion + 1;
+                StateWriteOutcome outcome = StateWriteOutcome.Success(next);
+
+                foreach (var partition in write.Dirty)
+                {
+                    var body = JsonSerializer.SerializeToUtf8Bytes(
+                        write.State.BodyOf(partition) ?? throw new InvalidOperationException(
+                            $"{typeof(TState).Name} 的分区「{partition.Name}」BodyOf 返回 null"),
+                        write.State.BodyTypeOf(partition));
+
+                    if (await UpsertAsync(conn, write.Key, partition, body, write.ExpectedVersion, next, now,
+                            timeout.Token).ConfigureAwait(false))
+                        continue;
+
+                    outcome = StateWriteOutcome.Failure(write.ExpectedVersion,
+                        new StateConflictException(write.Key, write.ExpectedVersion,
+                            await ReadVersionAsync(conn, write.Key, timeout.Token).ConfigureAwait(false)));
+                    break;
+                }
+
+                outcomes[done] = outcome;
             }
-
-            outcomes[i] = outcome;
+        }
+        catch (Exception ex) when (IsBatchAbort(ex, timeout, ct))
+        {
+            // 接两类中断：
+            // 1) 传输层（MySqlException：连接被库踢掉、socket 关掉）；
+            // 2) 本适配器自己的操作超时——LinkedTimeout 到点取消命令,抛的是 OperationCanceledException。
+            // 调用方自己的取消不接,那是它的意图,要原样冒出去。
+            // StateConflictException 也不走这条通道,冲突是正常结局,由 UpsertAsync 的返回值表达。
+            Exception error = ex is MySqlException
+                ? ex
+                : new TimeoutException($"批量写未在 {_operationTimeout} 内完成,已写的照实返回", ex);
+            for (int j = done; j < writes.Count; j++)
+            {
+                // 不能留空数组项：default(StateWriteOutcome) 的 Error 是 null,
+                // 也就是「成功、版本 0」,留在那里等于谎报成功。
+                outcomes[j] = StateWriteOutcome.Failure(writes[j].ExpectedVersion, error);
+            }
         }
 
         return outcomes;
@@ -255,6 +279,14 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
     /// 插入 = 1、真更新 = 2、一个字段都没改 = 0。条件不成立时三个赋值全是 no-op → 0。
     /// </para>
     /// </summary>
+    /// <summary>
+    /// 判断「这批还能不能继续」。<paramref name="timeout"/> 是本次调用自己的链接令牌源：
+    /// 它已取消而调用方未取消 → 是本适配器的操作超时，按批次中断处理。
+    /// </summary>
+    private static bool IsBatchAbort(Exception ex, CancellationTokenSource timeout, CancellationToken ct)
+        => ex is MySqlException
+           || (ex is OperationCanceledException && timeout.IsCancellationRequested && !ct.IsCancellationRequested);
+
     private async Task<bool> UpsertAsync(MySqlConnection conn, StateKey key, StatePartition partition,
         byte[] body, long expectedVersion, long nextVersion, DateTime now, CancellationToken ct)
     {
