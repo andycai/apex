@@ -180,7 +180,7 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
             var value = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             return value is null or DBNull ? 0 : Convert.ToInt64(value);
         }
-        catch (Exception) { return -1; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return -1; }
     }
 
     /// <summary>MySQL 错误码 1062：<c>ER_DUP_ENTRY</c>。</summary>

@@ -284,8 +284,11 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
     /// 它已取消而调用方未取消 → 是本适配器的操作超时，按批次中断处理。
     /// </summary>
     private static bool IsBatchAbort(Exception ex, CancellationTokenSource timeout, CancellationToken ct)
-        => ex is MySqlException
-           || (ex is OperationCanceledException && timeout.IsCancellationRequested && !ct.IsCancellationRequested);
+        // 调用方已经取消时，任何异常都原样冒出去——包括驱动抛的 MySqlException：
+        // 那不是「这批写不下去了」，而是「调用方不要了」，用 Failure 表达会让调用方
+        // 以为这是一次可重试的数据竞争。
+        => !ct.IsCancellationRequested
+           && (ex is MySqlException || (ex is OperationCanceledException && timeout.IsCancellationRequested));
 
     private async Task<bool> UpsertAsync(MySqlConnection conn, StateKey key, StatePartition partition,
         byte[] body, long expectedVersion, long nextVersion, DateTime now, CancellationToken ct)
@@ -323,6 +326,8 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
             var value = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             return value is null or DBNull ? 0 : Convert.ToInt64(value);
         }
-        catch (Exception) { return -1; }
+        // 取消不是「读不到」：吞成 -1 会把一次超时伪装成「冲突，实际版本未知」，
+        // 上层就再也分不出是撞车还是中断。只有真读失败才降级成 -1。
+        catch (Exception ex) when (ex is not OperationCanceledException) { return -1; }
     }
 }

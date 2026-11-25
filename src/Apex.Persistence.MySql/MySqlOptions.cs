@@ -57,7 +57,11 @@ internal static class MySqlSession
         var builder = new MySqlConnectionStringBuilder(options.ConnectionString);
         var seconds = (uint)Math.Max(1, (int)Math.Ceiling(options.OperationTimeout.TotalSeconds));
         builder.ConnectionTimeout = seconds;
-        builder.DefaultCommandTimeout = seconds;
+        // 命令超时比操作超时多 1 秒：OperationTimeout 由 LinkedTimeout 的 CTS 执行，
+        // 两条计时同时到点会让「是谁先到的」变成竞态——有时抛 OperationCanceledException、
+        // 有时抛驱动的 MySqlException，上层就没法稳定区分「我方超时」与「调用方取消」。
+        // 留一秒余量，CTS 稳定先到。
+        builder.DefaultCommandTimeout = seconds + 1;
         if (options.MaxPoolSize > 0) builder.MaximumPoolSize = (uint)options.MaxPoolSize;
         builder.UseAffectedRows = true;
         return builder;
