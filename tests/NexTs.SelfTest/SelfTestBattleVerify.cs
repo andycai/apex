@@ -146,6 +146,9 @@ public static partial class SelfTestSuite
             ActorFactory = (id, clock) => new PlayerActor(id, repo, clock, TimeSpan.FromMilliseconds(60)),
         });
         server.Serializers.RegisterAll();
+        // 录像端是业务侧依赖：框架不认识战斗模型，所以由宿主登记。
+        var recordings = new InMemoryBattleRecordingSink(capacity: 64);
+        server.Services.Add<IBattleRecordingSink>(recordings);
         server.RegisterGenerated();
         await server.StartAsync().ConfigureAwait(false);
 
@@ -175,6 +178,18 @@ public static partial class SelfTestSuite
             CheckEq("[79] 奖励按胜方下发（与客户端算出的胜方一致）", accepted.Coins, expectedCoins);
             CheckEq("[79] 服务端算出的摘要与客户端一致", accepted.ServerHash, clientOutcome.Hash64);
 
+            // 录像：一场通过的战斗也要留证据（申诉时"当时打了什么"只能从录像回答）
+            var recorded = recordings.Find(start.BattleId);
+            Check("[79] 通过的战斗留下录像", recorded is not null);
+            if (recorded is not null)
+            {
+                Check("[79] 录像里记的是「客户端摘要与服务端一致」", recorded.Matched);
+                CheckEq("[79] 录像存的是服务端种子", recorded.Seed, start.Seed);
+                CheckEq("[79] 录像带着当时的规则版本", recorded.RuleVersion, start.RuleVersion);
+                Check("[79] 录像重算出的摘要与当时一致（回放链路可用）",
+                    BattleReplay.Matches(recorded));
+            }
+
             // ② 同一个战斗号再报一次：票已兑换，不能再领一次奖
             var replayed = await ReportAsync(client, requestId: 4, start, clientOutcome, tamperHash: false)
                 .ConfigureAwait(false);
@@ -192,6 +207,17 @@ public static partial class SelfTestSuite
             Check("[79] 不一致时把服务端算出的摘要原样给出（排查数值漂移全靠它）",
                 mismatched.ServerHash == tamperedOutcome.Hash64);
             CheckEq("[79] 校验不过时不发奖", mismatched.Coins, 0L);
+
+            // 不一致的录像最值钱：它是申诉与作弊分析的唯一原始证据，必须也留下来
+            var badRecording = recordings.Find(tamperedRun.BattleId);
+            Check("[79] 摘要不一致的战斗同样留下录像（这是申诉时唯一能看的证据）",
+                badRecording is not null && !badRecording.Matched);
+            if (badRecording is not null)
+            {
+                // 存的是客户端给的哈希，所以"重算后与它不一致"正是它存在的意义
+                Check("[79] 不一致的录像重算后仍然对不上（能复现当时的争议）",
+                    !BattleReplay.Matches(badRecording));
+            }
 
             // ④ 非法指令流：开一场新的，交一段长度不对的字节
             var badRun = await StartBattleAsync(client, requestId: 7).ConfigureAwait(false);

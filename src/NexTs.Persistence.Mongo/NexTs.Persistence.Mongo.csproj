@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../NexTs.Core/NexTs.Core.csproj" />
+    <!-- 只为战斗录像这一个适配器：录像类型定义在战斗内核里，内核不能反向依赖持久化。 -->
+    <ProjectReference Include="../NextBattle.Core/NextBattle.Core.csproj" />
     <!-- 生产环境请锁定到已在压测环境验证过的版本 -->
     <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
   </ItemGroup>

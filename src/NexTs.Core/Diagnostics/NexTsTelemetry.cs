@@ -91,6 +91,19 @@ public static class NexTsTelemetry
             description: "客户端上报的战斗摘要与服务端重算不一致的场次");
 
     /// <summary>
+    /// 录像写失败。正常恒为 0。
+    ///
+    /// <para>
+    /// 单独一个计数器的理由：录像丢失是**延迟暴露**的失败——今天丢了没人知道，
+    /// 三个月后玩家申诉才发现那场战斗查不清。不埋一个当场就能报警的指标，
+    /// 这个功能会一直「看起来在工作」。
+    /// </para>
+    /// </summary>
+    public static readonly Counter<long> BattleRecordingFailed =
+        Meter.CreateCounter<long>("nexts.battle.recording_failed", unit: "{battle}",
+            description: "战斗录像写入失败的场次（正常恒为 0，上升意味着申诉时查不到原始证据）");
+
+    /// <summary>
     /// 审计写入失败的次数。
     /// <para>
     /// 正常恒 0。它非 0 的含义很具体：「有运维动作没有留下记录」。

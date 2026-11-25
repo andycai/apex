@@ -65,7 +65,9 @@ public readonly record struct BattleVerdict(
     int Ticks,
     int Actions,
     int WinnerSide,
-    long Coins);
+    long Coins,
+    int RuleVersion = 0,
+    NextBattle.BattleSetup? Setup = null);
 
 /// <summary>
 /// 把客户端上报的「种子 + 输入流 + 摘要」重新算一遍，与它给的结论比对。
@@ -113,11 +115,13 @@ public static class DemoBattleVerifier
         }
 
         BattleOutcome outcome;
+        BattleSetup? computed = null;
         try
         {
             var setup = new BattleSetup(ticket.RuleVersion, ticket.Seed,
                 DemoBattleRules.UnitsFor(DemoBattleRules.StageOf(req.BattleId)), commands);
             outcome = BattleEngine.Run(setup);
+            computed = setup;
         }
         catch (ArgumentException ex)
         {
@@ -128,16 +132,19 @@ public static class DemoBattleVerifier
         if (outcome.Hash64 != req.ResultHash)
         {
             NexTsTelemetry.BattleMismatch.Add(1);
+            // 不一致也带上 setup：这条录像正是申诉时要看的那一条。
             return new BattleVerdict(false, CodeMismatch,
                 $"摘要不一致（客户端 {req.ResultHash:x16}，服务端 {outcome.Hash64:x16}）",
-                outcome.Hash64, outcome.Ticks, outcome.Actions, outcome.WinnerSide, 0);
+                outcome.Hash64, outcome.Ticks, outcome.Actions, outcome.WinnerSide, 0,
+                ticket.RuleVersion, computed);
         }
 
         // 摘要一致就够了，后面两个字段只是"客户端自报的元数据"：
         // 不拿它们做判据，但对着日志看一眼能立刻区分「数值改了」与「只是元数据算错了」。
         var coins = outcome.WinnerSide == 0 ? DemoBattleRules.WinReward : DemoBattleRules.LoseReward;
         return new BattleVerdict(true, CodeOk, string.Empty, outcome.Hash64,
-            outcome.Ticks, outcome.Actions, outcome.WinnerSide, coins);
+            outcome.Ticks, outcome.Actions, outcome.WinnerSide, coins,
+            ticket.RuleVersion, computed);
     }
 
     private static BattleVerdict Reject(int code, string reason)

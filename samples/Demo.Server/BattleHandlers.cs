@@ -1,7 +1,9 @@
 using System;
 using System.Security.Cryptography;
+using NextBattle;
 using NexTs.Actors;
 using NexTs.Battle;
+using NexTs.Diagnostics;
 using NexTs.Demo.Proto;
 using NexTs.Routing;
 using NexTs.Sessions;
@@ -69,11 +71,45 @@ public sealed class BattleReportHandler : MessageHandlerBase<BattleReportReq, Ba
 {
     private readonly BattleTicketStore _tickets;
     private readonly ActorSystem _actors;
+    private readonly IBattleRecordingSink? _recordings;
 
-    public BattleReportHandler(BattleTicketStore tickets, ActorSystem actors)
+    // 录像端是**可选**依赖：框架不认识战斗模型，所以它只能由宿主登记。
+    // 没登记就别录——但生产宿主必须登记（Program.cs 里显式 add，启动时打印落地端），
+    // 否则「以为有录像、申诉时发现什么都没有」。
+    public BattleReportHandler(BattleTicketStore tickets, ActorSystem actors, IBattleRecordingSink? recordings)
     {
         _tickets = tickets;
         _actors = actors;
+        _recordings = recordings;
+    }
+
+    private void RecordBattle(BattleReportReq req, long uid, in BattleVerdict verdict)
+    {
+        if (_recordings is null || verdict.Setup is null) return;
+
+        try
+        {
+            _recordings.Record(new BattleRecording(
+                req.BattleId,
+                uid,
+                verdict.Setup.Seed,
+                verdict.RuleVersion,
+                BattleSetupCodec.Encode(verdict.Setup),
+                req.CommandStream.ToByteArray(),
+                verdict.Accepted ? verdict.ServerHash : req.ResultHash,
+                verdict.Ticks,
+                verdict.Actions,
+                verdict.WinnerSide,
+                verdict.Accepted,
+                DateTimeOffset.UtcNow));
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            // 录像写失败不影响本次裁定：玩家已经打完这一局。
+            // 但必须让它可见——「录像静默丢失」要到三个月后玩家申诉时才会暴露。
+            NexTsTelemetry.BattleRecordingFailed.Add(1);
+            Console.Error.WriteLine($"战斗 {req.BattleId} 录像失败：{ex.Message}");
+        }
     }
 
     public override async ValueTask<BattleReportRes> HandleAsync(
@@ -84,6 +120,13 @@ public sealed class BattleReportHandler : MessageHandlerBase<BattleReportReq, Ba
             return new BattleReportRes { Code = DemoBattleVerifier.CodeNotLoggedIn };
 
         var verdict = DemoBattleVerifier.Verify(_tickets, req, uid);
+
+        // 录像先写、发奖后写。
+        // 顺序理由是：录像写失败时宁可不发奖（玩家重试一次即可），
+        // 反过来「奖已经发了、录像没留下」意味着将来这场战斗永远查不清。
+        // 不一致的录像更要留——它是申诉与作弊分析的唯一原始证据。
+        RecordBattle(req, uid, verdict);
+
         if (!verdict.Accepted)
         {
             // 不一致时不发奖，但把服务端算出的摘要原样给出：

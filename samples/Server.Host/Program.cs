@@ -5,6 +5,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Net.Sockets;
 using System.Text.Json;
 using Google.Protobuf;
+using NextBattle;
 using NexTs.Actors;
 using NexTs.Demo.Generated;
 using NexTs.Diagnostics;
@@ -204,6 +205,19 @@ internal static class Program
             await mongoAudit.EnsureIndexesAsync().ConfigureAwait(false);
         IAuditSink auditSink = (IAuditSink?)mongoAudit ?? new InMemoryAuditSink();
 
+        // 战斗录像：Mongo 用带 TTL 的集合（30 天），没配 Mongo 时退回内存。
+        // 退回内存一定要在启动时说出来——「以为有录像、申诉时发现什么都没有」
+        // 是这类功能最典型的失败方式。
+        MongoBattleRecordingSink? mongoRecordings = mongo is null
+            ? null
+            : MongoBattleRecordingSink.Create(new MongoOptions { ConnectionString = mongo });
+        mongoRecordings?.EnsureIndexes();
+        IBattleRecordingSink battleRecordings =
+            (IBattleRecordingSink?)mongoRecordings ?? new InMemoryBattleRecordingSink();
+        Console.WriteLine(mongoRecordings is null
+            ? "[battle] 录像落地端 = 内存（重启即丢，仅开发环境可接受）"
+            : "[battle] 录像落地端 = MongoDB battle_recordings（TTL 30 天）");
+
         var options = new ServerOptions
         {
             MaxUnauthenticatedConnections = maxUnauthenticated,
@@ -293,6 +307,10 @@ internal static class Program
         // ② 宿主自有服务：框架不认识、但 handler / 热更模块构造参数点名的东西。
         //    必须在这里显式给出——生成器按类型 Require，缺一个就在这里抛，不会等到第一条消息。
         server.Services.Add(new HotEcho(increment: 3));
+        // 战斗录像：生产必须落库——录像丢了，将来的申诉就再也还原不出当时的战斗。
+        // 演示环境没有 Mongo 时退回内存，并在启动时明说（不说的后果是
+        // 「以为有录像、申诉时发现什么都没有」）。
+        server.Services.Add(battleRecordings);
         // ③ handler：生成器产出的显式 new 表，替代 Assembly.GetTypes() 扫描
         server.RegisterGenerated();
         // ④ 中间件 + 热更模块：生成器产出的显式模块实例列表，替代 Activator.CreateInstance
