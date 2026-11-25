@@ -200,6 +200,22 @@ public static partial class SelfTestSuite
             Check("[68] 不给指标时统计行与旧格式逐字相同",
                 StatsReporter.FormatLine(ServerCounters.Empty) ==
                 "[stats] conn=0 accepted=0 overflow=0 unauth=0 rateLimited=0 slow=0 frames=0 bytesPerFrame=0");
+
+            // 采样抛异常不能把统计循环打死：循环一死，日志尾部就永久静默，
+            // 而「静默」正是这两个计数要揪出来的病。这里直接断言「不向外抛」+ 下一行照打。
+            var statsLines = new List<string>();
+            StatsReporter.TryEmit(statsLines.Add, () => "[stats] ok");
+            StatsReporter.TryEmit(statsLines.Add, () => throw new InvalidOperationException("snapshot 炸了"));
+            StatsReporter.TryEmit(statsLines.Add, () => "[stats] 下一轮");
+            Check("[68] 采样抛异常只丢一行，循环不受影响",
+                statsLines.Count == 3 && statsLines[0] == "[stats] ok" && statsLines[2] == "[stats] 下一轮",
+                $"(count={statsLines.Count})");
+            Check("[68] 采样失败留下一条可见的失败行",
+                statsLines[1].Contains("采样失败", StringComparison.Ordinal), $"({statsLines[1]})");
+            StatsReporter.TryEmit(_ => throw new IOException("控制台关了"), () => "[stats] 无人接收");
+            StatsReporter.TryEmit(statsLines.Add, () => "[stats] 还在");
+            Check("[68] 连日志都写不出去也不向外抛，下一次照样打",
+                statsLines.Count == 4 && statsLines[3] == "[stats] 还在", $"(count={statsLines.Count})");
         }
     }
 

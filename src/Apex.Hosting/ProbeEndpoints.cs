@@ -215,7 +215,7 @@ public static class StatsReporter
                     return;
                 }
 
-                log(FormatLine(host.Snapshot(), metrics?.Invoke()));
+                TryEmit(log, () => FormatLine(host.Snapshot(), metrics?.Invoke()));
             }
         });
 
@@ -236,6 +236,24 @@ public static class StatsReporter
         return metrics is { } m
             ? line + $" dedupeDropped={m.DedupeDropped} dedupeEvicted={m.DedupeEvicted} maxDedupeEntries={m.MaxDedupeEntries}"
             : line;
+    }
+
+    /// <summary>
+    /// 采样并打一行。任何异常都只丢这一行，不向上传。
+    /// 统计线是卫生检查，不是业务：它自己抛异常把循环打死，日志尾部就永久静默了——
+    /// 而「静默」正是这两个去重计数要发现的东西，不能由统计线自己制造。
+    /// </summary>
+    public static void TryEmit(Action<string> log, Func<string> build)
+    {
+        try
+        {
+            log(build());
+        }
+        catch (Exception)
+        {
+            // 写日志本身失败（管道断了、控制台关了）也只能放弃：再试一次没有意义。
+            try { log("[stats] 采样失败（下一轮继续）"); } catch (Exception) { }
+        }
     }
 
     private sealed class Noop : IDisposable
