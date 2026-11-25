@@ -248,10 +248,110 @@ public static class MySqlProbe
         await timers.DeleteAsync(ecoId, "t1", ct).ConfigureAwait(false);   // 幂等
         SelfTestSuite.CheckEq("定时器删除后计数为 0", await timers.CountAsync(ct).ConfigureAwait(false), 0);
 
+        // ── 分区仓储：`UseAffectedRows` 真正起作用的地方 ──
+        // 分区写走 INSERT … ON DUPLICATE KEY UPDATE … IF(v <= @expected, …)。
+        // 冲突时它一行都不改，所以「found-rows 报 1 行」会把冲突读成成功；
+        // 而这条路径在单份状态仓储上测不出来（那边的冲突是 WHERE 不匹配，两种语义都报 0 行）。
+        await PartitionedAsync(options).ConfigureAwait(false);
+
         // 探针表保持干净，下一轮从零开始
         await DropTableAsync(options, repo.Table).ConfigureAwait(false);
         await DropTableAsync(options, outbox.Table).ConfigureAwait(false);
         await DropTableAsync(options, timers.Table).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 分区仓储：只写脏分区、陈旧版本必须报冲突、批量写里一条冲突不得拖垮整批。
+    /// </summary>
+    private static async Task PartitionedAsync(MySqlOptions options)
+    {
+        var ct = CancellationToken.None;
+        var partitioned = new MySqlPartitionedStateRepository<ProbePartitionedState>(options);
+        await DropTableAsync(options, partitioned.Table).ConfigureAwait(false);
+        await partitioned.CreateSchemaAsync().ConfigureAwait(false);
+
+        var key = StateKey.Of(ActorId.Player(9500));
+        var state = new ProbePartitionedState { Coins = 30, Wins = 3 };
+        SelfTestSuite.CheckEq("分区首次写入返回 1",
+            await partitioned.SavePartitionsAsync(key, state, 0,
+                new[] { ProbePartitionedState.Wallet, ProbePartitionedState.Stats }, ct).ConfigureAwait(false), 1L);
+
+        var loaded = await partitioned.LoadAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("分区状态版本读回 1", loaded?.Version, 1L);
+        SelfTestSuite.CheckEq("两个分区都合并回了内存", (loaded?.State.Coins, loaded?.State.Wins), (30L, 3L));
+
+        // 只写钱包分区：另一个分区在内存里被改成 999 也不该落库
+        state.Wins = 999;
+        state.Coins = 40;
+        SelfTestSuite.CheckEq("只写脏分区返回 2",
+            await partitioned.SavePartitionsAsync(key, state, 1,
+                new[] { ProbePartitionedState.Wallet }, ct).ConfigureAwait(false), 2L);
+        var afterDirty = await partitioned.LoadAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("脏分区写进去了", afterDirty?.State.Coins, 40L);
+        SelfTestSuite.CheckEq("没脏的分区没被覆盖", afterDirty?.State.Wins, 3L);
+
+        // 陈旧版本：ON DUPLICATE KEY UPDATE 的 IF 条件不成立，影响行数必须是 0
+        var conflict = new ProbePartitionedState { Coins = 777, Wins = 777 };
+        var stale = await ExpectConflictAsync(
+            () => partitioned.SavePartitionsAsync(key, conflict, 1,
+                new[] { ProbePartitionedState.Wallet }, ct)).ConfigureAwait(false);
+        SelfTestSuite.Check("分区陈旧版本写入被拒（UseAffectedRows 分支）", stale is not null);
+        SelfTestSuite.CheckEq("分区冲突报出当前真实版本", stale?.ActualVersion, 2L);
+        var afterConflict = await partitioned.LoadAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("分区冲突没有覆盖数据", afterConflict?.State.Coins, 40L);
+
+        // 批量写：一条成功一条冲突，不得用异常表达部分失败
+        var freshKey = StateKey.Of(ActorId.Player(9501));
+        var writes = new[]
+        {
+            new StateWrite<ProbePartitionedState>(freshKey,
+                new ProbePartitionedState { Coins = 5, Wins = 1 }, 0, new[] { ProbePartitionedState.Wallet }),
+            new StateWrite<ProbePartitionedState>(key, conflict, 1, new[] { ProbePartitionedState.Wallet }),
+        };
+        var outcomes = await partitioned.SaveBatchAsync(writes, ct).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("批量写返回与输入一一对应的结果", outcomes.Length, 2);
+        SelfTestSuite.Check("批量写里干净的那条成功", outcomes[0].Succeeded);
+        SelfTestSuite.Check("批量写里冲突的那条失败而不是抛", !outcomes[1].Succeeded);
+        SelfTestSuite.Check("失败原因是状态冲突", outcomes[1].Error is StateConflictException);
+        SelfTestSuite.CheckEq("批量写成功后新键真的落库",
+            (await partitioned.LoadAsync(freshKey, ct).ConfigureAwait(false))?.State.Coins, 5L);
+
+        await partitioned.DeleteAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("分区删除后读回 null",
+            await partitioned.LoadAsync(key, ct).ConfigureAwait(false) is null);
+
+        await DropTableAsync(options, partitioned.Table).ConfigureAwait(false);
+    }
+
+    /// <summary>探针自己的分区状态：两份大小一致的快照，用来验「只写脏分区」。</summary>
+    private sealed class ProbePartitionedState : IPartitionedState
+    {
+        public static readonly StatePartition Wallet = StatePartition.Named("wallet");
+        public static readonly StatePartition Stats = StatePartition.Named("stats");
+
+        public long Coins { get; set; }
+        public long Wins { get; set; }
+
+        public IReadOnlyList<StatePartition> Partitions => new[] { Wallet, Stats };
+
+        public object BodyOf(StatePartition partition) => new ProbePartitionBody
+        {
+            Value = partition.Equals(Wallet) ? Coins : Wins,
+        };
+
+        public void MergeBody(StatePartition partition, object body)
+        {
+            var value = ((ProbePartitionBody)body).Value;
+            if (partition.Equals(Wallet)) Coins = value;
+            else Wins = value;
+        }
+
+        public Type BodyTypeOf(StatePartition partition) => typeof(ProbePartitionBody);
+    }
+
+    private sealed class ProbePartitionBody
+    {
+        public long Value { get; set; }
     }
 
     private static async Task DropTableAsync(MySqlOptions options, string table)
