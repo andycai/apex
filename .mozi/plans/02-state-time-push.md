@@ -33,7 +33,7 @@
 | 8 | **框架侧**每帧分配 < 200 B（业务序列化单列，不计入） | `--alloc-attr` 归因表 + `scripts/alloc.sh` 端到端；后者现在会硬拒「被限速/被认证闸门拒掉」的跑次 |
 | 9 | `FrameFlags.Compressed` 要么真实现、要么删掉 | 代码里不存在"预留但未实现"的位 |
 
-**判据进度（截至 #7 完成）**：✅ 1、2（`0.74 KB/actor/5s`、`0.30 MB/s`）· ✅ 3（10 万条零丢失、p99 19.8ms）· ✅ 4（`[69]` "重启后从存储恢复定时器"；把计划里的 `state.timers` 读作 `actor_timers` 集合）· ✅ 5（`[69]` "定时器走 OnTimerAsync 而不是业务的未知消息分支"——投递进邮箱即与业务消息串行）· ✅ 6（`--push-bench 20 --push-members 200 --push-rate 50`：10,000 帧/s、p99 1.59ms、零掉帧；慢连接隔离由 `[70]` 断言）· ⬜ 7、8、9（#11–#14 在开工中）。
+**判据进度（截至 #7 完成）**：✅ 1、2（`0.74 KB/actor/5s`、`0.30 MB/s`）· ✅ 3（10 万条零丢失、p99 19.8ms）· ✅ 4（`[69]` "重启后从存储恢复定时器"；把计划里的 `state.timers` 读作 `actor_timers` 集合）· ✅ 5（`[69]` "定时器走 OnTimerAsync 而不是业务的未知消息分支"——投递进邮箱即与业务消息串行）· ✅ 6（`--push-bench 20 --push-members 200 --push-rate 50`：10,000 帧/s、p99 1.59ms、零掉帧；慢连接隔离由 `[70]` 断言）· ✅ 7（`[71]` 4 条：串行 241ms → 并行 62ms、上限 2 时 182ms、写屏障生效）· ✅ 8a（测量不再骗人；8b「框架侧 < 200 B」需池化等待原语，与 Plan 03 一起设计）· ✅ 9（`Compressed` 位已删）。
 
 ---
 
@@ -168,7 +168,7 @@ CancelAsync(string timerId)
 - **#13 解队头阻塞**：现在 handler **单连接串行**（`Session.Consumption` → `RunAsync`）。SLG 登录后客户端常并发发 5–8 个请求（拉主城、拉部队、拉邮件、拉任务），一个慢查询会堵住后面全部。方案：按 `msgId` 在契约里声明并行 lane（`msg_id.json` 的 `kinds` 旁边加一个可选 `lane` 字段），只读类 handler 走并发 lane，写类仍串行。
 - **#14 `Compressed` 位**：`FrameFlags.Compressed = 16` 现在预留未实现 = 负债。要么落地（仅在 payload > 阈值时压缩，注意 CPU 换带宽在移动端是负收益），要么删掉这个位。**倾向删掉**，等真有带宽瓶颈再按数据加。
 
-#### 实施记录（#11 已完成；#12–#14 未开工）
+#### 实施记录（#11–#14 全部完成）
 
 **先说一个把前面所有数字作废的发现（实测，`[probe]` 计数已删）**：`alloc.sh` 与 `--load` 一直在量**未认证拒绝路径**。链条是——`--serve` 打印的是 `interop-cred=账号:密码`，而 `--load` 把第二段塞进 `C2G_LoginRequest.Ticket`；服务端按票验签必然失败，回 `G2C_LoginResponse{Error=TokenExpired}`；客户端只比对 `MsgId + RequestId`、不看 `Error`，于是当作登录成功、`uid=0` 跑到底。131 万帧里 131 万帧在认证闸门被拒（`auth=1310721 ctx=2`），而「发出 == 收到」照样成立（401 也是应答）。历史上记的 `760B/帧`、`34 万 msg/s` 全是拒绝路径的成绩。
 
@@ -203,6 +203,45 @@ CancelAsync(string timerId)
 3. `Session.SendRawAsync` 复用一条连接一只的 `CancellationTokenSource`（`TryReset` 失败才换新的），`ct.CanBeCanceled` 时才链外部令牌——正常 handler 回包传 `default`，走零分配分支。
 4. `MessageContext.Items` 改为惰性（`_items ??=`）：全仓一次都没读过它，却每帧付一只字典（160 B → 80 B，剩下 80 B 是上下文对象本身）。
 5. `ActorSystem` 去掉三处按请求分配：`Func<IActor, ValueTask<TResult>>` 闭包委托（改传消息 + `isAsk`）、`GetOrAdd(键, 工厂)` 每次的闭包（先 `TryGetValue`）、每次 0→1 重新 new 的 `Idle` TCS（改停机路径轮询）。容器层成本从 560 B/请求降到 ~370 B。
+
+#### #12 写队列优先级（已完成）
+
+**做法不是加优先级队列，而是把推送从回包路径上摘走**：`SendFrameAsync`（handler 回包、心跳）
+仍直连 `_sendGate` → `Connection.SendAsync`；只有推送走 `OutboundQueue` 的抽水循环。
+于是「大推送堵回包」这件事在结构上不存在——推送方连 `await` 都没有。
+
+**实测（`--push-bench 20 --push-members 200 --push-rate 50`，1 万帧/s 洪流）**：
+洪流中回包 `p50 2.24ms / p99 14.25ms`，空载基线 `p99 10.47ms` → **1.36×**。
+判据是「不超过空载基线的 10 倍且绝对值 < 50ms」，通过。这条探针（每连接 5 次/秒
+的 `GetProfileReq` 往返）现在常驻基准，回包被堵会立刻变红。
+
+#### #13 解队头阻塞（已完成）
+
+**`SessionOptions` 新增两个旋钮**：`ConcurrentLaneMsgIds`（哪些 MsgId 可以在同一连接上并行）
+与 `MaxLaneConcurrency`（默认 4）。声明放在契约侧而不是让 handler 自己猜：
+写类请求必须串行，否则同一连接上「刚读到的余额」与「刚写下的余额」会互相覆盖。
+
+**实现**：`Session.RunAsync` 里只读请求走 `RunLaneAsync`（不 await），写类请求先
+`DrainLaneAsync()` 等前序只读全部结束再执行——**屏障**。`_inFlightCount` 计数
+保证扫描器在并发下不会把「还有一帧在算」误判成无进展。
+
+**`[71]` 4 条断言（相对判据，不用绝对门槛——别处抢 CPU 时绝对门槛会假红）**：
+| 场景 | 实测 |
+| --- | --- |
+| 未声明并发，4 × 60ms 只读 | **241ms**（串行，符合预期） |
+| 声明并发，同 4 个请求 | **62ms**（≈ 1× 延迟） |
+| 并发上限 2 时 | **182ms**（= 2 轮） |
+| 写请求屏障 | 写 handler 看到只读已完成 |
+
+**踩坑**：判据一开始写成恒 `false`（把计数器当 bool 用，而写入的是 `1`/`2`），
+是自带 bug 的假红；另外逐个 `WaitForAsync` 等 reqId=1,2,3,4 是错的——并发下应答
+乱序到达，等 1 的过程中会把已到的 2、3、4 当「不匹配」丢掉，必须按到达顺序收。
+
+#### #14 `Compressed` 位（已完成，删掉）
+
+`FrameFlags.Compressed` 全仓只有定义处一处命中，从未置位也从未判读。留着等于给对端
+一个「可能有压缩」的错误承诺。已删除，`1 << 4` 空着并写明理由：真需要压缩时按数据
+重新设计协商位，而不是复用这个没人实现过的编号。
 
 **判据 8 现状（诚实结论）**：框架侧每帧 **840 B 是 Actor Ask 往返的地板**，端到端 3698 B 里还剩约 2.6 KB 铺在每帧的 async 状态机与内存仓储的 JSON 快照上（未逐项归因）。**<200 B 在当前 Ask 设计下不可能达成**——它需要池化的 `IValueTaskSource` + 无超时分配的等待，是一次独立的设计轮，不是 #11 的收尾。建议把判据 8 拆成两级：
 - 8a（本轮）：端到端 876 → 3698 B 的对比作废后重新立基线，**先把「测量不再骗人」这步做完**（已完成）；

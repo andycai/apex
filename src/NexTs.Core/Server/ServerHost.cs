@@ -165,6 +165,19 @@ public sealed class ServerOptions
     public IReadOnlyCollection<int> AnonymousMsgIds { get; init; } = Array.Empty<int>();
 
     /// <summary>
+    /// 允许在同一个连接上并行执行的 MsgId（只读类请求）。空 = 全部串行。
+    /// <para>
+    /// 只放<b>不改状态</b>的请求：登录后客户端常一口气发 5–8 个拉取，串行时一个慢查询
+    /// 会把后面全堵住，而这些请求彼此没有顺序依赖。写类必须串行，否则同一连接上
+    /// 「刚读到的余额」与「刚写下的余额」会互相覆盖。
+    /// </para>
+    /// </summary>
+    public IReadOnlyCollection<int> ConcurrentLaneMsgIds { get; init; } = Array.Empty<int>();
+
+    /// <summary>单连接同时执行的只读请求上限。默认 4：再多只是把慢查询的排队搬到内存里。</summary>
+    public int MaxLaneConcurrency { get; init; } = 4;
+
+    /// <summary>
     /// 消息 → 必需权限。空 = 不做权限判断（旧行为）。
     ///
     /// 存在的理由：认证只回答「你是谁」，不回答「你能干什么」。没有这一层，
@@ -237,6 +250,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private Task? _disposeTask;
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
+    private readonly HashSet<int>? _concurrentLaneMsgIds;
     private readonly RequestDeduplicator? _dedupe;
     private readonly PlayerRouter? _ownership;
 
@@ -329,6 +343,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         if (_options.ConnectionSweepInterval <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ConnectionSweepInterval 必须为正数");
         _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
+        if (_options.MaxLaneConcurrency <= 0)
+            throw new ArgumentOutOfRangeException(nameof(_options), "MaxLaneConcurrency 必须为正数");
+        _concurrentLaneMsgIds = _options.ConcurrentLaneMsgIds.Count == 0
+            ? null
+            : new HashSet<int>(_options.ConcurrentLaneMsgIds);
         _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
             ? new RequestDeduplicator(
                 _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
@@ -529,7 +548,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 _options.MaxFrameSize, _options.RpcTimeout, _options.SendTimeout, _options.InboundQueueCapacity,
                 _options.InboundQueueBytes,
                 _options.MessagesPerSecondPerConnection, _options.MessageBurst,
-                _options.PushQueueCapacity, _options.PushBatchBytes);
+                _options.PushQueueCapacity, _options.PushBatchBytes,
+                _concurrentLaneMsgIds, _options.MaxLaneConcurrency);
             session.HandlerError += (_, ex) => Error?.Invoke(ex);
             // 推送抽水失败与业务异常分开报：前者是“连接写不动了”，后者是“代码抛了”。
             // 两者都上错误通道，但文本不同——告警分得清是网络还是 bug。

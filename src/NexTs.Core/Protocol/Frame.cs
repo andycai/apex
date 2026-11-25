@@ -11,7 +11,8 @@ public enum FrameFlags : byte
     RpcRequest  = 1 << 1, // 请求，RequestId 必须 > 0
     RpcResponse = 1 << 2, // 响应，RequestId 与请求一致
     Error       = 1 << 3, // 仅与 RpcResponse 合用，Payload 为 UTF8 错误文本
-    Compressed  = 1 << 4, // 预留：Payload 压缩
+    // 1 << 4 空着：这里曾有 Compressed「预留」，从没实现过。留一个永不置位的位等于
+    // 给对端一个「可能有压缩」的错误承诺——真需要压缩时按数据重新设计协商位。
     Heartbeat   = 1 << 5, // MsgId 固定为 0，Payload 为空
 }
 

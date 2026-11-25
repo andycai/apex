@@ -194,6 +194,12 @@ internal static class Program
             ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200), timers: timers),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
+            // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
+            // 串行时一个慢查询会把后面全堵住，而它们之间没有顺序依赖。
+            ConcurrentLaneMsgIds = new[]
+            {
+                MsgIds.GetProfileReq, MsgIds.CitySnapshotReq, MsgIds.MailPullReq,
+            },
             // 广播影响所有在线玩家，属于管理侧操作：只有 admin 能发
             MessagePermissions = new Dictionary<int, string>
             {

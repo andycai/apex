@@ -121,6 +121,14 @@ public sealed class Session
     private DateTime? _stalledSinceUtc;
     /// <summary>在飞请求的起始时刻（UTC ticks）；0 = 目前没有在处理的帧。</summary>
     private long _inFlightSinceTicks;
+    private int _inFlightCount;
+
+    // 并发 lane：只读类请求在这个连接上并行跑，写类请求仍与之串行。
+    // 判据不是「吞吐变高」，而是「一个慢查询不再把后面的请求全堵住」。
+    private readonly List<Task> _laneTasks = new();
+    private int _laneInFlight;
+    private readonly int _maxLaneConcurrency;
+    private readonly IReadOnlySet<int>? _concurrentLaneMsgIds;
 
     /// <summary>
     /// 宿主引用，只给框架内部用（RPC 响应回填等）。
@@ -221,7 +229,9 @@ public sealed class Session
         double messagesPerSecond = 0,
         int messageBurst = 0,
         int pushQueueCapacity = 0,
-        int pushBatchBytes = 16 * 1024)
+        int pushBatchBytes = 16 * 1024,
+        IReadOnlySet<int>? concurrentLaneMsgIds = null,
+        int maxLaneConcurrency = 4)
     {
         Server = server;
         _connection = connection;
@@ -237,6 +247,10 @@ public sealed class Session
         _assembler = new FrameAssembler(_maxFrameSize);
         _pushQueueCapacity = pushQueueCapacity;
         _pushBatchBytes = pushBatchBytes;
+        _concurrentLaneMsgIds = concurrentLaneMsgIds;
+        if (maxLaneConcurrency <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxLaneConcurrency), "并发 lane 上限必须为正数");
+        _maxLaneConcurrency = maxLaneConcurrency;
         _ratePerSecond = messagesPerSecond;
         _burst = messageBurst > 0 ? messageBurst : Math.Max(1, (int)messagesPerSecond);
         _tokens = _burst;
@@ -263,19 +277,77 @@ public sealed class Session
         {
             // 先减字节再处理：一帧一旦离开队列就不再占额度，否则「一帧处理十分钟」的连接
             // 会永久吃掉它那份预算。至多一帧在途，这个偏差可以接受。
-            Interlocked.Add(ref _queuedBytes, -inbound.Payload.Length);
-            // 标记「正在处理」：扫描器据此区分「首包在算」与「连上不说话」。
-            // 必须在进入 handler 之前置位、在所有出口（含异常）清除，漏一条就是新的泄漏点。
-            Volatile.Write(ref _inFlightSinceTicks, _clock.UtcNow.UtcDateTime.Ticks);
-            try { await _onFrame(this, inbound).ConfigureAwait(false); }
-            catch (Exception ex) { HandlerError?.Invoke(this, ex); }
-            finally
+            Interlocked.Add(ref _queuedBytes, -inbound.PayloadLength);
+
+            // 只读类请求走并发 lane：SLG 登录后客户端常一口气发 5–8 个拉取请求，
+            // 串行语义下一个慢查询会把后面全部堵住，而它们彼此没有任何顺序依赖。
+            // 承不承担并发由契约声明（MsgId 白名单），不靠 handler 自己猜。
+            if (_concurrentLaneMsgIds is not null
+                && _concurrentLaneMsgIds.Contains(inbound.MsgId)
+                && Volatile.Read(ref _laneInFlight) < _maxLaneConcurrency)
             {
-                Volatile.Write(ref _inFlightSinceTicks, 0);
-                // 归还必须在 handler 返回之后：载荷的池化缓冲只在本次处理期间有效。
-                inbound.Release();
+                Interlocked.Increment(ref _laneInFlight);
+                _laneTasks.Add(RunLaneAsync(inbound));
+                continue;
             }
+
+            // 屏障：写类请求必须看到此前所有只读请求已完成，否则「刚读到的余额」与
+            // 「刚写下的余额」在同一个连接上会自己打自己。
+            await DrainLaneAsync().ConfigureAwait(false);
+            await ProcessOneAsync(inbound).ConfigureAwait(false);
         }
+
+        // 连接结束时把还在跑的只读请求收干净，避免 Complete 之后还有 handler 在写 State。
+        await DrainLaneAsync().ConfigureAwait(false);
+    }
+
+    private async Task ProcessOneAsync(InboundFrame inbound)
+    {
+        // 标记「正在处理」：扫描器据此区分「首包在算」与「连上不说话」。
+        // 必须在进入 handler 之前置位、在所有出口（含异常）清除，漏一条就是新的泄漏点。
+        EnterInFlight();
+        try { await _onFrame(this, inbound).ConfigureAwait(false); }
+        catch (Exception ex) { HandlerError?.Invoke(this, ex); }
+        finally
+        {
+            ExitInFlight();
+            // 归还必须在 handler 返回之后：载荷的池化缓冲只在本次处理期间有效。
+            inbound.Release();
+        }
+    }
+
+    private async Task RunLaneAsync(InboundFrame inbound)
+    {
+        try { await ProcessOneAsync(inbound).ConfigureAwait(false); }
+        finally { Interlocked.Decrement(ref _laneInFlight); }
+    }
+
+    /// <summary>
+    /// 等所有在跑的只读请求结束。异常已经在 <see cref="ProcessOneAsync"/> 里走
+    /// <see cref="HandlerError"/>，所以这里不会看到故障任务。
+    /// </summary>
+    private async ValueTask DrainLaneAsync()
+    {
+        while (_laneTasks.Count > 0)
+        {
+            var pending = Task.WhenAll(_laneTasks);
+            _laneTasks.Clear();
+            await pending.ConfigureAwait(false);
+        }
+    }
+
+    private void EnterInFlight()
+    {
+        // 每一帧都刷新起点：一条持续有话可说的连接不该被「无进展」判据误杀。
+        Volatile.Write(ref _inFlightSinceTicks, _clock.UtcNow.UtcDateTime.Ticks);
+        Interlocked.Increment(ref _inFlightCount);
+    }
+
+    private void ExitInFlight()
+    {
+        // 只有最后一帧退出才清空：并发 lane 下「还有一帧在算」不能算无进展。
+        if (Interlocked.Decrement(ref _inFlightCount) == 0)
+            Volatile.Write(ref _inFlightSinceTicks, 0);
     }
 
     /// <summary>

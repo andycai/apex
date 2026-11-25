@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -48,6 +49,9 @@ internal static class PushBench
         host.Error += ex => Console.WriteLine($"   (server error) {ex.Message}");
         host.Serializers.RegisterAll();
         host.Router.Register(MsgIds.AddCoinsReq, new JoinHandler(() => host!), MsgIds.AddCoinsRes);
+        // 回包探针：推送洪流下「业务请求还能不能按时回」——判据 6 的后半句「战报推包不能堵回包」
+        // 只能这样量，靠广播耗时是量不出来的（广播方根本不 await 任何人）。
+        host.Router.Register(MsgIds.GetProfileReq, new PingHandler(), MsgIds.GetProfileRes);
         await host.StartAsync().ConfigureAwait(false);
 
         int port = transport.BoundPort;
@@ -66,6 +70,11 @@ internal static class PushBench
 
         // 先空转 1 秒让各连接的读循环全部就位，否则前几十次广播打的是「还没开始读」的窗口。
         await Task.Delay(1000).ConfigureAwait(false);
+
+        // 基线：此刻还没有任何推送，只跑回包探针。
+        foreach (var c in clients) c.StartProbe();
+        await Task.Delay(1000).ConfigureAwait(false);
+        foreach (var c in clients) c.MarkBaseline();
 
         var frame = new BroadcastNotify { Text = "march" };
         int broadcasts = perSecond * seconds;
@@ -94,6 +103,20 @@ internal static class PushBench
             }
         }
 
+        // 洪流期间的回包时延：与基线比，涨得太多就说明推送把回包堵住了。
+        int probes = 0;
+        double probeP50 = 0, probeP99 = 0, probeMax = 0;
+        var probeSamples = new List<double>();
+        foreach (var c in clients) probeSamples.AddRange(c.TakeFloodSamples());
+        probeSamples.Sort();
+        probes = probeSamples.Count;
+        if (probes > 0)
+        {
+            probeP50 = Percentile(probeSamples, 0.50);
+            probeP99 = Percentile(probeSamples, 0.99);
+            probeMax = probeSamples[^1];
+        }
+
         var total = sw.Elapsed.TotalSeconds;
         // 队列里可能还有没发完的，等一拍再收尾，否则「已送达」会被系统性低估。
         await Task.Delay(500).ConfigureAwait(false);
@@ -112,6 +135,11 @@ internal static class PushBench
             $"   广播耗时 p50 {p50:0.000}ms  p99 {p99:0.000}ms  max {max:0.000}ms");
         Console.WriteLine(
             $"   实际 {accepted / total:N0} 帧/s，已送达 {delivered:N0}（{delivered / total:N0} 帧/s）");
+        double baseP99 = 0;
+        foreach (var c in clients) baseP99 = Math.Max(baseP99, c.BaselineP99());
+        Console.WriteLine(
+            $"   回包时延（洪流中，{probes:N0} 样本） p50 {probeP50:0.00}ms  p99 {probeP99:0.00}ms  max {probeMax:0.00}ms"
+            + $";空载基线 p99 {baseP99:0.00}ms");
 
         foreach (var c in clients) c.Dispose();
         await host.DisposeAsync().ConfigureAwait(false);
@@ -129,7 +157,14 @@ internal static class PushBench
         Console.WriteLine(
             dropped == 0 ? "   ✓ 零掉帧" : $"   ✗ 掉帧 {dropped:N0}（{100.0 * dropped / Math.Max(1, membersSum):0.00}%）");
 
-        bool ok = inGroup == members && p99 < 10.0 && dropped == 0 && membersSum == expected;
+        // 判据：洪流中的回包 p99 不超过空载基线的 10 倍、且绝对值 < 50ms。
+        // 倍数而不是绝对值：不同机器空载回包本来就有几毫秒，绝对值门槛会把机器差异算成架构问题。
+        bool probeOk = probes > 0 && probeP99 < Math.Max(50.0, baseP99 * 10);
+        Console.WriteLine(probeOk
+            ? $"   ✓ 回包不被推送洪流堵住（{probeP99:0.00}ms vs 基线 {baseP99:0.00}ms）"
+            : $"   ✗ 回包被推送堵住（{probeP99:0.00}ms vs 基线 {baseP99:0.00}ms）");
+
+        bool ok = inGroup == members && p99 < 10.0 && dropped == 0 && membersSum == expected && probeOk;
         Console.WriteLine(ok ? "== 推送分组基准通过 ==" : "== 推送分组基准未达标 ==");
         return ok;
     }
@@ -149,6 +184,11 @@ internal static class PushBench
         private readonly FrameAssembler _assembler = new();
         private readonly byte[] _buffer = new byte[16 * 1024];
         private readonly CancellationTokenSource _cts = new();
+        private readonly ConcurrentDictionary<int, long> _probeSent = new();
+        private readonly List<double> _baseline = new();
+        private readonly List<double> _flood = new();
+        private volatile bool _flooding;
+        private int _probeSeq;
         private long _received;
 
         public BenchSubscriber(int port)
@@ -192,12 +232,60 @@ internal static class PushBench
                     while (_assembler.TryRead(out var frame))
                     {
                         if (frame.MsgId == MsgIds.AddCoinsRes) Interlocked.Exchange(ref _joined, 1);
+                        else if (frame.MsgId == MsgIds.GetProfileRes)
+                        {
+                            // 探针回包：按 RequestId 找回发出时刻，算一次往返。
+                            if (_probeSent.TryRemove(frame.RequestId, out long sentTicks))
+                            {
+                                double ms = (Stopwatch.GetTimestamp() - sentTicks) * 1000.0 / Stopwatch.Frequency;
+                                if (_flooding) { lock (_flood) _flood.Add(ms); }
+                                else { lock (_baseline) _baseline.Add(ms); }
+                            }
+                        }
                         else Interlocked.Increment(ref _received);
                     }
                 }
             }
             catch (Exception) when (_cts.IsCancellationRequested) { }
             catch (Exception ex) { Console.WriteLine($"   (subscriber) {ex.GetType().Name}: {ex.Message}"); }
+        }
+
+        /// <summary>每秒 5 次探针：够密到能看出洪流影响，又不至于自己把连接压满。</summary>
+        public void StartProbe() => _ = Task.Run(ProbeLoopAsync);
+
+        private async Task ProbeLoopAsync()
+        {
+            try
+            {
+                var payload = new GetProfileReq().ToByteArray();
+                while (!_cts.IsCancellationRequested)
+                {
+                    int requestId = Interlocked.Increment(ref _probeSeq);
+                    var bytes = FrameCodec.ToArray(new Frame(
+                        FrameFlags.RpcRequest, MsgIds.GetProfileReq, requestId, payload));
+                    _probeSent[requestId] = Stopwatch.GetTimestamp();
+                    await _stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                    await Task.Delay(200, _cts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception) when (_cts.IsCancellationRequested) { }
+            catch (Exception ex) { Console.WriteLine($"   (probe) {ex.GetType().Name}: {ex.Message}"); }
+        }
+
+        public void MarkBaseline() => _flooding = true;
+
+        public IReadOnlyList<double> TakeFloodSamples() { lock (_flood) return _flood.ToArray(); }
+
+        public double BaselineP99()
+        {
+            lock (_baseline)
+            {
+                if (_baseline.Count == 0) return 0;
+                var sorted = _baseline.ToArray();
+                Array.Sort(sorted);
+                int i = (int)Math.Ceiling(0.99 * sorted.Length) - 1;
+                return sorted[Math.Clamp(i, 0, sorted.Length - 1)];
+            }
         }
 
         public void Dispose()
@@ -207,6 +295,12 @@ internal static class PushBench
             _client.Dispose();
             _cts.Dispose();
         }
+    }
+
+    private sealed class PingHandler : MessageHandlerBase<GetProfileReq>
+    {
+        public override ValueTask<object?> HandleAsync(Session session, GetProfileReq message, CancellationToken ct)
+            => ValueTask.FromResult<object?>(new GetProfileRes());
     }
 
     /// <summary>进组 handler：组 id 编在 Delta 里，避免为基准新增协议。</summary>
