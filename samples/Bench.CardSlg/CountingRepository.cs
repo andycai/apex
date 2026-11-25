@@ -22,10 +22,11 @@ namespace NexTs.Bench;
 /// 每次落库都序列化一遍会把测量本身变成被测负载的一部分。
 /// </para>
 /// </summary>
-public sealed class CountingRepository : IPartitionedStateRepository<BenchPlayerState>
+public sealed class CountingRepository : IPartitionedStateBatchWriter<BenchPlayerState>
 {
     private readonly IStateRepository<BenchPlayerState> _inner;
     private readonly IPartitionedStateRepository<BenchPlayerState>? _partitioned;
+    private readonly IPartitionedStateBatchWriter<BenchPlayerState>? _batchWriter;
     private readonly ConcurrentDictionary<string, int> _docBytes = new();
     private readonly ConcurrentDictionary<string, int> _partBytes = new();
     private long _saves;
@@ -33,11 +34,14 @@ public sealed class CountingRepository : IPartitionedStateRepository<BenchPlayer
     private long _loads;
     private long _conflicts;
     private long _partitionWrites;
+    private long _batchCalls;
+    private long _maxBatch;
 
     public CountingRepository(IStateRepository<BenchPlayerState> inner)
     {
         _inner = inner;
         _partitioned = inner as IPartitionedStateRepository<BenchPlayerState>;
+        _batchWriter = inner as IPartitionedStateBatchWriter<BenchPlayerState>;
     }
 
     public bool SupportsPartitions => _partitioned is not null;
@@ -49,6 +53,16 @@ public sealed class CountingRepository : IPartitionedStateRepository<BenchPlayer
 
     /// <summary>实际发出的分区文档写入条数（一次 SavePartitions 可能写多个分区）。</summary>
     public long PartitionWrites => Interlocked.Read(ref _partitionWrites);
+
+    /// <summary>
+    /// 真正发出去的批量写次数 = 存储往返次数。
+    /// 它与 <see cref="Saves"/> 的比值就是实测批大小——合批有没有生效只看这一个比值，
+    /// 因为 <see cref="Saves"/> 按 Actor 计（那是写放大判据的分母，两轮必须可比）。
+    /// </summary>
+    public long BatchCalls => Interlocked.Read(ref _batchCalls);
+
+    /// <summary>实测单批最大条数。</summary>
+    public long MaxBatch => Interlocked.Read(ref _maxBatch);
 
     /// <summary>本进程见过的玩家状态文档平均字节数（整份状态，不是单次写入量）。</summary>
     public double AverageDocumentBytes
@@ -122,6 +136,64 @@ public sealed class CountingRepository : IPartitionedStateRepository<BenchPlayer
             Interlocked.Increment(ref _conflicts);
             throw;
         }
+    }
+
+    /// <summary>
+    /// 跨 Actor 合批写的计数入口。
+    ///
+    /// <para>
+    /// 必须在这里逐个 Actor 累加，而不是「按批算一次」：写放大判据的分母是 Actor 数量，
+    /// 按批记会让合批开 / 关两轮的数字不可比（合批后批次少了 64 倍，
+    /// 按批记会让写放大看起来降了 64 倍，而实际一个字节都没省）。
+    /// </para>
+    /// </summary>
+    public async Task<StateWriteOutcome[]> SaveBatchAsync(
+        IReadOnlyList<StateWrite<BenchPlayerState>> writes, CancellationToken ct)
+    {
+        var target = _batchWriter;
+        if (target is null)
+        {
+            var outcomes = new StateWriteOutcome[writes.Count];
+            for (int i = 0; i < writes.Count; i++)
+            {
+                var write = writes[i];
+                try
+                {
+                    long version = await SavePartitionsAsync(write.Key, write.State, write.ExpectedVersion, write.Dirty, ct)
+                        .ConfigureAwait(false);
+                    outcomes[i] = StateWriteOutcome.Success(version);
+                }
+                catch (Exception ex)
+                {
+                    outcomes[i] = StateWriteOutcome.Failure(write.ExpectedVersion, ex);
+                }
+            }
+            return outcomes;
+        }
+
+        Interlocked.Increment(ref _batchCalls);
+        long current = Volatile.Read(ref _maxBatch);
+        if (writes.Count > current) Volatile.Write(ref _maxBatch, writes.Count);
+
+        // 与单条路径完全相同的字节累加规则，只是循环在批次上。
+        foreach (var write in writes)
+        {
+            Interlocked.Increment(ref _saves);
+            Interlocked.Add(ref _partitionWrites, write.Dirty.Count);
+            int size = 0;
+            foreach (var partition in write.Dirty)
+                size += _partBytes.GetOrAdd($"{write.Key.Value}#{partition.Name}", _ => MeasurePart(write.State, partition));
+            Interlocked.Add(ref _bytes, size);
+        }
+
+        var results = await target.SaveBatchAsync(writes, ct).ConfigureAwait(false);
+        foreach (var write in writes)
+        {
+            if (write.Dirty.Count > 0) _docBytes.TryAdd(write.Key.Value, Measure(write.State));
+        }
+        for (int i = 0; i < results.Length; i++)
+            if (results[i].Error is StateConflictException) Interlocked.Increment(ref _conflicts);
+        return results;
     }
 
     public Task DeleteAsync(StateKey key, CancellationToken ct)

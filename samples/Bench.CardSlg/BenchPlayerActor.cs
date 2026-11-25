@@ -33,8 +33,10 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
         IClock clock,
         TimeSpan? persistInterval = null,
         IOutboxStore? outbox = null,
-        IOutboxSink? outboxSink = null)
-        : base(id, repository, clock, persistInterval, outbox: outbox, outboxSink: outboxSink)
+        IOutboxSink? outboxSink = null,
+        StateWriteBatcher<BenchPlayerState>? writeBatcher = null)
+        : base(id, repository, clock, persistInterval,
+            outbox: outbox, outboxSink: outboxSink, writeBatcher: writeBatcher)
     {
         _uid = long.Parse(id.Key);
         _clock = clock;

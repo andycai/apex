@@ -123,7 +123,38 @@
 空花名册 + 倒序装回仍能被分区文档重建；花名册按 id 升序与加载顺序无关；
 只剩一份残留下的动态分区文档也能装回。这就是本项遗留的「分区写路径自测断言」。
 
-**仍欠的一项**：`MongoOptions` 加了 `MaxConnectionPoolSize` / `MaxConnectionPoolWaitQueueSize`，但那只是缓解。2000 个 actor 各自 `bulkWrite` 时，Mongo 连接池（默认 100）会被瞬时挤满，超出的写**直接失败而不是排队**。真正的解法是计划原文那条「同一轮 flush 的多个 actor 用 bulkWrite 合并」——需要一个跨 actor 的共享写队列 + 有界并发，属于本项剩余工作。
+**曾经的欠项：跨 Actor 合批——已补上（2026-11-25）**
+
+`MongoOptions` 那时只加了 `MaxConnectionPoolSize` / `MaxConnecting`，属于缓解：2000 个 actor 各自 `bulkWrite` 时连接池会被瞬时挤满。真正的解法是「同一批 flush 的多个 actor 合成一次 `bulkWrite`」，现在按 **B 方案（Actor 层让出批票）** 落地：
+
+- `src/NexTs.Core/Persistence/StateWriteBatch.cs`：`StateWrite<TState>`（**只读快照**：排队期间 Actor 还在处理消息，持活引用会得到「版本号 A、内容 B」）、`StateWriteOutcome`（用结果值而非异常——「一批里第 3 条冲突、其余成功」异常表达不了）、`IPartitionedStateBatchWriter<TState>`。
+- `src/NexTs.Core/Persistence/StateWriteBatcher.cs`：`MaxBatchSize = 64`、`Window = 2ms`；**等待不接受取消**；空脏分区在提交侧拦掉；取批必须切块。
+- `MongoPartitionedStateRepository` 实现 `SaveBatchAsync`：按 `Key.Kind` 分组（不同 kind 落在不同集合，bulkWrite 只能作用于一个集合），`IsOrdered = false`，逐条按 `error.Index → owners[...]` 回填冲突。
+- `Actor` 构造期校验「传了合批器但仓储不支持批量写」→ `ArgumentException`（静默退回单条写会让问题长期隐形）。
+
+**四个实测出来的缺陷（每一个都让合批从「优化」变成「故障」）**：
+
+| 缺陷 | 症状 | 修法 |
+|---|---|---|
+| 等待接受取消 | 调用方 RPC 超时一取消，Actor 以为写失败→用旧版本号重发→同一份写在途两份→`期望 0，实际 1`，预载 48 个 Actor 中招、停机 `AggregateException` exit=134 | 进批的写不可撤回，必须等真实结果 |
+| 满批要等满窗口 | 窗口 500ms 时凑满一批仍耗 502ms（回包延迟被写死） | 已有的窗口等待可被「催醒」（`CancellationTokenSource`） |
+| 取批不切块 | 停机时 2064 个 Actor 的最后一次写合成一次 bulkWrite（4400 文档 / ~600MB）→ 撞 5s 超时 → exit=134 | `TakeAll(_maxBatchSize)` 循环切块 |
+| 写完后零延迟接力 | 自旋：每轮只带走 1 条、永不回窗口；窗口 20ms 时平均批大小反而只有 1.8 | 接力按窗口攒，只有积压已满批才零延迟 |
+
+**实测（真 Mongo、2000 actor、64 连接、500 msg/s、稳态 60s、各自全新库）**：
+
+| | 关闭合批 | 窗口 2ms | 窗口 20ms |
+|---|---|---|---|
+| 吞吐 | 376 msg/s | 475 msg/s | 474 msg/s |
+| p50 / p99 | 4.31 / 594 ms | 0.25 / 167 ms | **0.16 / 101 ms** |
+| 落库往返 | 114/s | 105/s | **42/s** |
+| 平均每批 | 1 | 1.3 | **3.3** |
+| 落库/actor/5s | 0.61 KB | — | 0.75 KB |
+| 分区写/次 | 2.17 | — | 2.17 |
+
+**判据成立的部分**：往返次数降 63%、写放大一个字节都没变（`0.66 → 0.75 KB/请求` 的差在轮间波动内）、延迟全面改善。
+**不能吹的部分**：批大小只有 3.3，因为写到达率本身只有约 140/s（2000 actor × 5s 落库周期），窗口再大也攒不到 64。**合批的收益上限由「写到达率 × 窗口」决定，不是由 `MaxBatchSize` 决定**——这是它与推送合批最大的不同。
+**没做**：按字节切批（现在只按条数；单个 137KB 的 inventory 分区让一批的实际体积可达数 MB，`MaxBatchDocuments` 是下一步）。
 
 ### 3.2 #6 持久定时器（L，2 周）
 

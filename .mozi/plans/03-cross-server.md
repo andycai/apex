@@ -321,7 +321,9 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 
 **已完成**：开 / 不开对比已测（结论见上）。
 
-**未完成**：跨 actor 合批 `bulkWrite`（当前是「每个 actor 每轮一次 bulkWrite」，跨 actor 未合批）。
+**跨 actor 合批：已补上（2026-11-25）**。`IPartitionedStateBatchWriter<TState>` + `StateWriteBatcher<TState>`（Actor 层让出批票，B 方案），实测落库往返降 63%（114/s → 42/s）、写放大不变、p99 594ms → 101ms。细节见 `02-state-time-push.md` §3.1「曾经的欠项：跨 Actor 合批」。
+
+**仍未完成**：按字节切批（现在只按条数，`MaxBatchDocuments` 未做）。
 
 ### 3.4 #17 混沌与万连接压测（M，1.5 周）
 

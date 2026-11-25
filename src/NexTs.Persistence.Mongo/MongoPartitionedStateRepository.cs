@@ -70,7 +70,7 @@ public sealed class PartitionDocument
 /// upsert 会撞 <c>_id</c> 唯一索引，变成 <see cref="StateConflictException"/>。
 /// </para>
 /// </summary>
-public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateRepository<TState>
+public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateBatchWriter<TState>
     where TState : class, IPartitionedState, new()
 {
     private readonly IMongoDatabase _database;
@@ -253,6 +253,139 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateR
             // 这正是分裂脑该被捉住的地方：拿旧版本号去覆盖别人写的新数据是不允许的。
             throw new StateConflictException(key, expectedVersion,
                 await ReadVersionAsync(collection, key).ConfigureAwait(false));
+        }
+    }
+
+    /// <summary>
+    /// 一次写完多个 Actor 的脏分区：同集合的写合并成**一次** <c>bulkWrite</c>。
+    ///
+    /// <para>
+    /// 这是「跨 Actor 合批」的落地端。没有它，合批只是把 N 个 Actor 排进一个队列，
+    /// 然后照样发 N 次只有一个文档的 <c>bulkWrite</c> —— 往返次数一个都没省。
+    /// 实测依据见 <see cref="NexTs.Persistence.StateWriteBatcher{TState}"/> 的类注释：
+    /// 2000 Actor × 每 5s 一次 = 400 次/s 的单文档批量写把连接池占满，
+    /// 抛 12748 条 <c>MongoWaitQueueFullException</c> 而状态没落库。
+    /// </para>
+    ///
+    /// <para>
+    /// **按集合分组**：不同 kind 落在不同集合（<c>{prefix}_{kind}</c>），
+    /// 而 <c>bulkWrite</c> 只能作用于一个集合。所以一批里若有多个 kind，
+    /// 就是每个 kind 一次批量写 —— 这仍然是合批（通常只有一个 kind）。
+    /// </para>
+    ///
+    /// <para>
+    /// **允许部分失败**：<c>IsOrdered = false</c> 时 Mongo 会尽量把能写的都写掉，
+    /// 失败的那些在 <c>WriteErrors</c> 里带模型下标。这里按下标回填到对应 Actor 的结果上，
+    /// 一条冲突不会让同批其余人白等一轮超时。
+    /// </para>
+    /// </summary>
+    public async Task<StateWriteOutcome[]> SaveBatchAsync(
+        IReadOnlyList<StateWrite<TState>> writes, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(writes);
+        var outcomes = new StateWriteOutcome[writes.Count];
+        if (writes.Count == 0) return outcomes;
+
+        // 没有脏分区的条目不参与写入，但必须回一个「成功、版本不变」——
+        // 返回失败会让 Actor 把实例换掉，而它其实什么都没改。
+        var byKind = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (int i = 0; i < writes.Count; i++)
+        {
+            var write = writes[i];
+            if (write.Dirty.Count == 0)
+            {
+                outcomes[i] = StateWriteOutcome.Success(write.ExpectedVersion);
+                continue;
+            }
+
+            if (!byKind.TryGetValue(write.Key.Kind, out var indexes))
+                byKind[write.Key.Kind] = indexes = new List<int>();
+            indexes.Add(i);
+        }
+
+        if (byKind.Count == 0) return outcomes;
+
+        using var timeout = LinkedTimeout(ct);
+        foreach (var indexes in byKind.Values)
+            await WriteGroupAsync(writes, indexes, outcomes, timeout.Token).ConfigureAwait(false);
+
+        return outcomes;
+    }
+
+    private async Task WriteGroupAsync(IReadOnlyList<StateWrite<TState>> writes, List<int> indexes,
+        StateWriteOutcome[] outcomes, CancellationToken ct)
+    {
+        var collection = CollectionFor(writes[indexes[0]].Key);
+        var now = DateTime.UtcNow;
+        var models = new List<WriteModel<PartitionDocument>>();
+        // 模型下标 → 批次下标。部分失败时要靠它把错误还给正确的那个 Actor。
+        var owners = new List<int>();
+
+        foreach (int i in indexes)
+        {
+            var write = writes[i];
+            long next = write.ExpectedVersion + 1;
+            foreach (var partition in write.Dirty)
+            {
+                var id = DocId(write.Key, partition);
+                var doc = new PartitionDocument
+                {
+                    Id = id,
+                    Partition = partition.Name,
+                    Version = next,
+                    Body = write.State.BodyOf(partition).ToBsonDocument(write.State.BodyTypeOf(partition)),
+                    UpdatedAtUtc = now,
+                };
+                models.Add(new ReplaceOneModel<PartitionDocument>(VersionFilter(id, write.ExpectedVersion), doc)
+                {
+                    IsUpsert = true,
+                });
+                owners.Add(i);
+            }
+        }
+
+        try
+        {
+            await collection
+                .BulkWriteAsync(models, new BulkWriteOptions { IsOrdered = false }, ct)
+                .ConfigureAwait(false);
+
+            foreach (int i in indexes) outcomes[i] = StateWriteOutcome.Success(writes[i].ExpectedVersion + 1);
+        }
+        catch (MongoBulkWriteException<PartitionDocument> ex)
+        {
+            if (ex.WriteErrors.Count == 0)
+            {
+                // 整个请求没发出去（连接、选主、超时）。逐条标记，
+                // 不能因为「没有单条错误」就当成功。
+                var whole = new IOException($"批量写失败：{ex.Message}", ex);
+                foreach (int i in indexes) outcomes[i] = StateWriteOutcome.Failure(writes[i].ExpectedVersion, whole);
+                return;
+            }
+
+            var failed = new Dictionary<int, Exception>();
+            foreach (var error in ex.WriteErrors)
+            {
+                if (error.Index < 0 || error.Index >= owners.Count) continue;
+                int owner = owners[error.Index];
+                failed[owner] = error.Category == ServerErrorCategory.DuplicateKey
+                    // 版本过滤是 v <= expected，所以「库里已有更新的写入」→ 不匹配 → upsert 撞 _id。
+                    // 这正是分裂脑该被捉住的地方，也是唯一需要回读真实版本的场合。
+                    ? new StateConflictException(writes[owner].Key, writes[owner].ExpectedVersion,
+                        await ReadVersionAsync(collection, writes[owner].Key).ConfigureAwait(false))
+                    : new IOException($"分区写入失败（{error.Category}）：{error.Message}", ex);
+            }
+
+            foreach (int i in indexes)
+            {
+                outcomes[i] = failed.TryGetValue(i, out var error)
+                    ? StateWriteOutcome.Failure(writes[i].ExpectedVersion, error)
+                    : StateWriteOutcome.Success(writes[i].ExpectedVersion + 1);
+            }
+        }
+        catch (Exception ex)
+        {
+            foreach (int i in indexes) outcomes[i] = StateWriteOutcome.Failure(writes[i].ExpectedVersion, ex);
         }
     }
 

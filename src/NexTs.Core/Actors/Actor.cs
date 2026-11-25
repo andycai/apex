@@ -89,6 +89,16 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     /// <summary>构造期算一次：运行期热路径上不再做类型判断。</summary>
     private readonly IPartitionedStateRepository<TState>? _partitioned;
 
+    /// <summary>
+    /// 跨 Actor 合批器；null = 每个 Actor 各自发一次写（默认，也是最不容易出错的形态）。
+    ///
+    /// <para>
+    /// 合批只合并**发送**，不改变**完成**语义：Actor 仍然等到自己那条真的写成功才继续。
+    /// 见 <see cref="Persistence.StateWriteBatcher{TState}"/> 的类注释。
+    /// </para>
+    /// </summary>
+    private readonly Persistence.StateWriteBatcher<TState>? _writeBatcher;
+
     /// <summary>定时器入口；null = 宿主没配定时器服务，业务调用会拿到明确报错而不是静默不排。</summary>
     private readonly ITimerScheduler? _timers;
     private Exception? _lastPersistError;
@@ -137,7 +147,8 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         int mailboxCapacity = DefaultMailboxCapacity,
         ITimerScheduler? timers = null,
         IOutboxStore? outbox = null,
-        IOutboxSink? outboxSink = null)
+        IOutboxSink? outboxSink = null,
+        Persistence.StateWriteBatcher<TState>? writeBatcher = null)
     {
         Id = id;
         _repository = repository;
@@ -156,6 +167,13 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             throw new ArgumentException(
                 $"仓储 {repository.GetType().Name} 要求状态类型实现 {nameof(IPartitionedState)}，但 {typeof(TState).Name} 没实现",
                 nameof(repository));
+        // 传了合批器但仓储不支持批量写，说明装配错了：合批器无法凭空变出别的写通道。
+        // 静默退回单条写的话，性能问题会以「合批好像没生效」的形式存在很久。
+        if (writeBatcher is not null && repository is not IPartitionedStateBatchWriter<TState>)
+            throw new ArgumentException(
+                $"传了合批器，但仓储 {repository.GetType().Name} 没实现 {nameof(IPartitionedStateBatchWriter<TState>)}",
+                nameof(writeBatcher));
+        _writeBatcher = writeBatcher;
         // 没有 `?? SystemClock.Instance`：可选参数会把「宿主忘了把时钟传下来」
         // 变成一次静默降级，而静默降级只在手工钟下暴露——那正是没人测的那条路径。
         _clock = clock;
@@ -310,8 +328,20 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 if (_dirtyPartitions.Contains(partition.Name)) dirty.Add(partition);
 
             if (dirty.Count > 0)
-                return await _partitioned
-                    .SavePartitionsAsync(key, State, _version, dirty, ct).ConfigureAwait(false);
+            {
+                if (_writeBatcher is null)
+                    return await _partitioned
+                        .SavePartitionsAsync(key, State, _version, dirty, ct).ConfigureAwait(false);
+
+                var outcome = await _writeBatcher
+                    .SubmitAsync(new StateWrite<TState>(key, State, _version, dirty), ct).ConfigureAwait(false);
+                // 合批把异常变成了结果值，但上层（CommitAsync / StopAsync）靠异常识别冲突，
+                // 所以这里原样抛出并保留原始堆栈——换成 new 异常会让最关键的
+                // 「期望 0 实际 1」这类信息只剩一句包装文本。
+                if (outcome.Error is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(outcome.Error);
+                return outcome.Version;
+            }
         }
 
         return await _repository.SaveAsync(key, State, _version, ct).ConfigureAwait(false);

@@ -132,6 +132,27 @@ internal static class Program
             Console.WriteLine($"[bench] outbox：开（{(cfg.Mongo is { Length: > 0 } ? "MongoDB" : "内存")}）");
         }
 
+        // 跨 Actor 合批：把 N 个 Actor 的脏分区合成一次 bulkWrite。
+        // 不开时是「每个 Actor 每轮各发一次只带 2 个文档的 bulkWrite」，
+        // 实测 2000 Actor 会把 Mongo 连接池占满并抛 MongoWaitQueueFullException 而状态没落库。
+        StateWriteBatcher<BenchPlayerState>? writeBatcher = null;
+        if (cfg.WriteBatch > 0)
+        {
+            if (storage is not IPartitionedStateBatchWriter<BenchPlayerState> batchWriter)
+            {
+                Console.WriteLine($"[bench] --write-batch {cfg.WriteBatch} 被忽略：当前存储不支持批量写（需要 --partitioned）");
+            }
+            else
+            {
+                writeBatcher = new StateWriteBatcher<BenchPlayerState>(batchWriter, new StateWriteBatcherOptions
+                {
+                    MaxBatchSize = cfg.WriteBatch,
+                    Window = TimeSpan.FromMilliseconds(cfg.WriteBatchWindow),
+                });
+                Console.WriteLine($"[bench] 落库合批：上限 {cfg.WriteBatch} 个 Actor / 窗口 {cfg.WriteBatchWindow}ms");
+            }
+        }
+
         // 登录复用演示仓的 LoginHandler，所以三个静态注入点必须给它
         LoginHandler.VerifyPassword = DemoAccounts.Verify;
         LoginHandler.VerifyTicket = DemoAuth.Tokens.VerifyClaims;
@@ -151,7 +172,7 @@ internal static class Program
             ActorFactory = (id, clock) =>
             {
                 var actor = new BenchPlayerActor(id, storage, clock, TimeSpan.FromSeconds(5),
-                    outbox: outboxStore, outboxSink: outboxSink);
+                    outbox: outboxStore, outboxSink: outboxSink, writeBatcher: writeBatcher);
                 actor.PersistError += (failed, ex) =>
                     Console.WriteLine($"[persist-error] {failed}: {ex.GetType().Name}: {ex.Message}");
                 return actor;
@@ -412,6 +433,13 @@ internal static class Program
         Console.WriteLine($"服务端分配/帧 {serverBytesPerFrame:F0} B（窗口内 {after.Frames - before.Frames} 帧）");
         Console.WriteLine($"Actor 实例    {actorCount}（状态文档均 {docKb:F1} KB，覆盖 {counting.DistinctStates} 个）");
         Console.WriteLine($"落库次数      {saves}（{saves / elapsed.TotalSeconds:F0}/s）");
+        if (counting.BatchCalls > 0)
+        {
+            // 往返次数才是合批省下来的东西：字节一个都没少（那是写放大判据的事），
+            // 而每条往返都要占一个连接、一次网络 RTT、一次驱动状态机。
+            Console.WriteLine($"落库往返      {counting.BatchCalls}（{counting.BatchCalls / elapsed.TotalSeconds:F0}/s），"
+                + $"平均每批 {(double)saves / counting.BatchCalls:F1} 个 Actor，单批最大 {counting.MaxBatch}");
+        }
         Console.WriteLine($"落库吞吐      {writeMbPerSec:F2} MB/s");
         // 写放大按「每次业务请求把多少字节搬到存储」算。不用 Mongo 的 serverStatus：
         // 那会把 WiredTiger 压缩比与 journal 一起算进来，数字大但无法归因。
@@ -474,6 +502,15 @@ internal sealed class BenchConfig
     /// <summary>开启 outbox（结算时多记一笔副作用）。用它跑「开 / 不开」两轮对比写放大。</summary>
     public bool Outbox { get; private init; }
 
+    /// <summary>
+    /// 落库合批上限（0 = 关，每个 Actor 各写各的）。
+    /// 用它跑「开 / 关」两轮，判据是往返次数下降而写放大一个字节都不变。
+    /// </summary>
+    public int WriteBatch { get; private init; }
+
+    /// <summary>合批窗口（毫秒）。这是纯人为延迟，直接加在每次落库上。</summary>
+    public int WriteBatchWindow { get; private init; } = 2;
+
     /// <summary>大于 0 时只跑连接数标定（连接数 = 该值）。判据：全部建立、保持期零掉线、每连接 &lt; 64 KB。</summary>
     public int ConnBench { get; private init; }
 
@@ -513,6 +550,8 @@ internal sealed class BenchConfig
                 case "--push-rate": cfg = cfg.With(pushRate: int.Parse(Value())); break;
                 case "--alloc-attr": cfg = cfg.With(allocAttr: true); break;
                 case "--outbox": cfg = cfg.With(outbox: true); break;
+                case "--write-batch": cfg = cfg.With(writeBatch: int.Parse(Value())); break;
+                case "--write-batch-window": cfg = cfg.With(writeBatchWindow: int.Parse(Value())); break;
                 case "--conn-bench": cfg = cfg.With(connBench: int.Parse(Value())); break;
                 case "--conn-hold": cfg = cfg.With(connHold: int.Parse(Value())); break;
                 case "--battle-bench": cfg = cfg.With(battleBench: int.Parse(Value())); break;
@@ -530,7 +569,8 @@ internal sealed class BenchConfig
         int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
         bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null,
         int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null,
-        bool? outbox = null, int? connBench = null, int? connHold = null,
+        bool? outbox = null, int? writeBatch = null, int? writeBatchWindow = null,
+        int? connBench = null, int? connHold = null,
         int? battleBench = null, int? battleUnits = null, bool? battleVectors = null)
         => new()
         {
@@ -550,6 +590,8 @@ internal sealed class BenchConfig
             PushRate = pushRate ?? PushRate,
             AllocAttr = allocAttr ?? AllocAttr,
             Outbox = outbox ?? Outbox,
+            WriteBatch = writeBatch ?? WriteBatch,
+            WriteBatchWindow = writeBatchWindow ?? WriteBatchWindow,
             ConnBench = connBench ?? ConnBench,
             ConnHold = connHold ?? ConnHold,
             BattleBench = battleBench ?? BattleBench,
