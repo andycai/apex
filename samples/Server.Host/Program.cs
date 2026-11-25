@@ -81,7 +81,7 @@ internal static class Program
         InMemoryStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
 
         // 纯客户端压测：不建服务端，连已经在跑的 --serve 进程。
-        // 票据从服务端日志里抄（密钥在那边随机生成，客户端签不出来），文件每行 account:token。
+        // 凭据从服务端日志里抄，文件每行 account:password（票由服务进程内的随机密钥签出，跨进程造不出来）。
         if (loadPort > 0)
         {
             if (loadTokens is null) throw new ArgumentException("--load 需要 --load-tokens <文件>", nameof(args));
@@ -91,7 +91,7 @@ internal static class Program
                 int sep = line.IndexOf(':');
                 if (sep > 0) creds.Add((line[..sep], line[(sep + 1)..]));
             }
-            if (creds.Count == 0) throw new ArgumentException($"票据文件里没有可用行：{loadTokens}", nameof(args));
+            if (creds.Count == 0) throw new ArgumentException($"凭据文件里没有可用行：{loadTokens}", nameof(args));
             // 300 条连接同时建、每条都阻塞在 connect 上：线程池从 8 个线程慢慢爬，
             // 爬的过程中有 worker 还没开始干活就撞上 3s 登录窗口——那是测量端排队，不是服务端。
             // 所以把最小线程数一次抬到连接数以上，别让工具自己的饥饿写进被测对象的延迟里。
@@ -168,6 +168,12 @@ internal static class Program
         int maxUnauthenticated = int.TryParse(Environment.GetEnvironmentVariable("MAX_UNAUTH"), out int mu) && mu > 0
             ? mu
             : 0;
+        // 每连接限速默认 100 msg/s（生产默认值，防一条连接打满 Actor 邮箱）。
+        // 但压测必须能关掉它：不限速时 8 条连接每秒发几十万帧，限速一开就全变成 429，
+        // 于是「每帧分配」「吞吐」量到的都是拒绝路径——数字好看且毫无意义（实测踩过）。
+        // 所以给一个显式旋钮，并把生效值打进日志，免得下次又要靠猜。
+        double messagesPerSecond = double.TryParse(
+            Environment.GetEnvironmentVariable("SERVE_RATE"), out double sr) ? sr : 100;
         // 定时器与状态分开存：两者写频率差两个数量级（排一条定时器几十字节，状态 143KB），
         // 合在一张文档里就是 #5 花两周修掉的写放大。
         ITimerStore timerStore = mongo is null
@@ -183,6 +189,7 @@ internal static class Program
         var options = new ServerOptions
         {
             MaxUnauthenticatedConnections = maxUnauthenticated,
+            MessagesPerSecondPerConnection = messagesPerSecond,
             RpcTimeout = TimeSpan.FromSeconds(2),
             ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200), timers: timers),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),

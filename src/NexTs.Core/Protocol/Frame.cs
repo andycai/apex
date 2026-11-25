@@ -69,23 +69,48 @@ public static class FrameCodec
         }
     }
 
-    public static byte[] ToArray(in Frame frame, int maxFrameSize = DefaultMaxFrameSize)
+    /// <summary>
+    /// 校验长度并返回这一帧的编码后字节数（含 4 字节长度前缀）。超限直接抛。
+    /// 每一步发送都要过这道闸：发出去的后果不是「对端收到一个大帧」，而是对端按
+    /// 非法帧长度断连 —— 症状是「推一条大消息，连接莫名断了」，本端日志指不到那次发送。
+    /// </summary>
+    public static int EnsureFrameSize(in Frame frame, int maxFrameSize = DefaultMaxFrameSize)
     {
-        // 读写用同一把尺子：超过上限的帧不该被发出去。发出去的下场不是「对端收到一个大家庭帧」，
-        // 而是对端按非法帧长度断连 —— 症状是「推一条大消息，连接莫名断了」，
-        // 而本端日志里没有任何一条能指到那次发送。
         int size = GetFrameSize(frame.Payload.Length);
         if (size > maxFrameSize)
             throw new InvalidOperationException(
                 $"帧超过长度上限：msgId={frame.MsgId} 帧 {size} 字节，上限 {maxFrameSize} 字节");
+        return size;
+    }
 
+    /// <summary>把一帧写进已备好的 <paramref name="destination"/>（长度必须 ≥ <see cref="EnsureFrameSize"/>）。</summary>
+    public static void WriteTo(Span<byte> destination, in Frame frame)
+    {
+        BinaryPrimitives.WriteInt32LittleEndian(destination, BodyHeaderSize + frame.Payload.Length);
+        destination[4] = (byte)frame.Flags;
+        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(5, 4), frame.MsgId);
+        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(9, 4), frame.RequestId);
+        frame.Payload.Span.CopyTo(destination.Slice(HeaderSize));
+    }
+
+    /// <summary>
+    /// 从 <see cref="ArrayPool{T}.Shared"/> 租一段缓冲并编码，返回长度 <paramref name="size"/>。
+    /// 租来的数组比 <paramref name="size"/> 长（池子是 2 的幂），**下游只能看前 size 个字节**：
+    /// 拿整个数组去解析会读到上一任用户留下的残留字节。用完必须 <see cref="ArrayPool{T}.Return{T}"/>。
+    /// </summary>
+    public static byte[] Rent(in Frame frame, int maxFrameSize, out int size)
+    {
+        size = EnsureFrameSize(frame, maxFrameSize);
+        var buffer = ArrayPool<byte>.Shared.Rent(size);
+        WriteTo(buffer.AsSpan(0, size), frame);
+        return buffer;
+    }
+
+    public static byte[] ToArray(in Frame frame, int maxFrameSize = DefaultMaxFrameSize)
+    {
+        int size = EnsureFrameSize(frame, maxFrameSize);
         var buffer = new byte[size];
-        var span = buffer.AsSpan();
-        BinaryPrimitives.WriteInt32LittleEndian(span, BodyHeaderSize + frame.Payload.Length);
-        span[4] = (byte)frame.Flags;
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(5, 4), frame.MsgId);
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(9, 4), frame.RequestId);
-        frame.Payload.Span.CopyTo(span.Slice(HeaderSize));
+        WriteTo(buffer, frame);
         return buffer;
     }
 

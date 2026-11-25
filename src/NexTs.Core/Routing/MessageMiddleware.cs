@@ -11,8 +11,11 @@ public sealed class MessageContext
     public FrameFlags Flags { get; init; }
     public object Message { get; init; } = null!;
 
-    /// <summary>中间件之间传递数据（如 uid、traceId）。</summary>
-    public IDictionary<string, object?> Items { get; } = new Dictionary<string, object?>();
+    /// <summary>中间件之间传递数据（如 uid、traceId）。惰性创建：绝大多数消息一条都不用，
+    /// 而随构造无条件 new 一个空字典等于每帧白付 80B。</summary>
+    public IDictionary<string, object?> Items => _items ??= new Dictionary<string, object?>();
+
+    private Dictionary<string, object?>? _items;
 
     /// <summary>置 true 可短路，不再调用 handler；RpcRequest 会收到 Error 响应。</summary>
     public bool ShortCircuited { get; set; }
@@ -35,7 +38,8 @@ public interface IMessageMiddleware
 /// <summary>
 /// 启动期把中间件数组压成一条委托链：运行期没有数组遍历、没有反射、没有类型查找。
 /// 注意这里只承诺「不查表」——每帧仍然会 new 一个 <see cref="MessageContext"/>
-/// （含一个 Items 字典），解码本身也分配字节数组。要真做到零分配是另一件事，
+/// （它的 <see cref="MessageContext.Items"/> 已改为惰性创建，不用就不分配），
+/// 解码本身也分配字节数组。要真做到零分配是另一件事，
 /// 别把这句话当成性能结论去引用。
 /// </summary>
 public sealed class MiddlewarePipeline

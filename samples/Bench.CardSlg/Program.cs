@@ -44,6 +44,9 @@ internal static class Program
         if (cfg.PushBench > 0)
             return await PushBench.RunAsync(cfg.PushMembers, cfg.PushBench, cfg.PushRate).ConfigureAwait(false) ? 0 : 1;
 
+        if (cfg.AllocAttr)
+            return await AllocAttr.RunAsync().ConfigureAwait(false) ? 0 : 1;
+
         Console.WriteLine("== NexTs 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
         Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
@@ -411,6 +414,9 @@ internal sealed class BenchConfig
 
     public int PushRate { get; private init; } = 50;
 
+    /// <summary>只跑分配归因（每帧 876B 拆到构造级），不建服务端。</summary>
+    public bool AllocAttr { get; private init; }
+
     public static BenchConfig Parse(string[] args)
     {
         var cfg = new BenchConfig();
@@ -433,6 +439,7 @@ internal sealed class BenchConfig
                 case "--push-bench": cfg = cfg.With(pushBench: int.Parse(Value())); break;
                 case "--push-members": cfg = cfg.With(pushMembers: int.Parse(Value())); break;
                 case "--push-rate": cfg = cfg.With(pushRate: int.Parse(Value())); break;
+                case "--alloc-attr": cfg = cfg.With(allocAttr: true); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -444,7 +451,7 @@ internal sealed class BenchConfig
     private BenchConfig With(int? actors = null, int? connections = null, int? rate = null,
         int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
         bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null,
-        int? pushBench = null, int? pushMembers = null, int? pushRate = null)
+        int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -461,6 +468,7 @@ internal sealed class BenchConfig
             PushBench = pushBench ?? PushBench,
             PushMembers = pushMembers ?? PushMembers,
             PushRate = pushRate ?? PushRate,
+            AllocAttr = allocAttr ?? AllocAttr,
         };
 }
 

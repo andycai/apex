@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 using NexTs.Diagnostics;
@@ -9,7 +10,47 @@ using NexTs.Transport;
 
 namespace NexTs.Sessions;
 
-public readonly record struct InboundFrame(FrameFlags Flags, int MsgId, int RequestId, byte[] Payload);
+/// <summary>
+/// 一帧已拆好的入站消息。<see cref="Payload"/> 通常指向 <see cref="ArrayPool{T}.Shared"/> 里租来的一段：
+/// 它只覆盖真正的载荷长度，不含池子里多出来的尾巴（拿整个数组去解析会读到上一任的残留字节）。
+/// <para>
+/// ⚠ 这是一个**带所有权的句柄**，不是值：拷贝结构体等于拷贝所有权，只能由接管者
+/// <see cref="Release"/> 一次。框架内的接管点只有 <see cref="Session"/> 的四处——
+/// 响应快通路、字节闸拒绝、入队失败、消费循环的 finally。归还两次会让两条连接拿到同一块
+/// 缓冲，症状是「偶尔有一帧解析出别人的数据」，几乎无法复现。
+/// </para>
+/// </summary>
+public struct InboundFrame
+{
+    private byte[]? _pooled;
+
+    public InboundFrame(
+        FrameFlags flags, int msgId, int requestId, ReadOnlyMemory<byte> payload, byte[]? pooled = null)
+    {
+        Flags = flags;
+        MsgId = msgId;
+        RequestId = requestId;
+        Payload = payload;
+        _pooled = pooled;
+    }
+
+    public FrameFlags Flags { get; }
+    public int MsgId { get; }
+    public int RequestId { get; }
+    public ReadOnlyMemory<byte> Payload { get; }
+
+    /// <summary>本帧的载荷长度（不是池里那块的容量）。</summary>
+    public int PayloadLength => Payload.Length;
+
+    /// <summary>把池化缓冲还给池子。重复调用是空操作，但「拷贝后两边各调一次」仍会还两次。</summary>
+    public void Release()
+    {
+        var buffer = _pooled;
+        if (buffer is null) return;
+        _pooled = null;
+        ArrayPool<byte>.Shared.Return(buffer);
+    }
+}
 
 /// <summary>入站队列溢出的原因。<see cref="Frames"/> = 处理得比收得慢，<see cref="Bytes"/> = 帧很大且积压很多。</summary>
 public enum SessionOverflowReason
@@ -55,6 +96,13 @@ public sealed class Session
     /// 于是一条死连接能拖住整台服务器的推送。
     /// </summary>
     private readonly TimeSpan _sendTimeout;
+
+    /// <summary>
+    /// 发送超时用的 CTS，<b>每条连接复用一只</b>：串包闸门保证同一时刻只有一个写者，
+    /// 所以超时器不需要每帧新建。实测每帧新建一只 CTS 是 144 B——占框架侧分配的一半以上，
+    /// 而它携带的信息量是 0（超时值对每条连接是常量）。
+    /// </summary>
+    private CancellationTokenSource? _sendTimeoutSource;
     /// <summary>出站推送队列的容量（帧数）；0 = 不建队列（该连接的推送直发）。</summary>
     private readonly int _pushQueueCapacity;
     /// <summary>一次合并写的字节上限。</summary>
@@ -221,7 +269,12 @@ public sealed class Session
             Volatile.Write(ref _inFlightSinceTicks, _clock.UtcNow.UtcDateTime.Ticks);
             try { await _onFrame(this, inbound).ConfigureAwait(false); }
             catch (Exception ex) { HandlerError?.Invoke(this, ex); }
-            finally { Volatile.Write(ref _inFlightSinceTicks, 0); }
+            finally
+            {
+                Volatile.Write(ref _inFlightSinceTicks, 0);
+                // 归还必须在 handler 返回之后：载荷的池化缓冲只在本次处理期间有效。
+                inbound.Release();
+            }
         }
     }
 
@@ -235,18 +288,21 @@ public sealed class Session
         _assembler.Append(data.Span);
         while (_assembler.TryRead(out var frame))
         {
-            var inbound = new InboundFrame(frame.Flags, frame.MsgId, frame.RequestId, frame.Payload.ToArray());
+            var inbound = CopyFrame(frame);
             // 只完成等待，不执行 handler：否则 handler await CallAsync 会阻塞自己的应答。
             if ((frame.Flags & FrameFlags.RpcResponse) != 0)
             {
-                Server.ProcessRpcResponse(this, inbound);
+                try { Server.ProcessRpcResponse(this, inbound); }
+                finally { inbound.Release(); }
                 continue;
             }
             // 字节闸在入队之前：先入队再判超限，那一帧已经躺在队列里，RunAsync 仍会把它
             // 交给 handler——「断开」就变成了「断开但这次照样执行」。
-            if (Interlocked.Add(ref _queuedBytes, inbound.Payload.Length) > _maxInboundBytes)
+            if (Interlocked.Add(ref _queuedBytes, inbound.PayloadLength) > _maxInboundBytes)
             {
-                Interlocked.Add(ref _queuedBytes, -inbound.Payload.Length);
+                Interlocked.Add(ref _queuedBytes, -inbound.PayloadLength);
+                // 先归还再通知：Overflow 只拿到原因，不碰载荷；不还就是每帧漏一块池子。
+                inbound.Release();
                 Overflow?.Invoke(this, SessionOverflowReason.Bytes);
                 _connection.Close();
                 return;
@@ -255,7 +311,8 @@ public sealed class Session
             {
                 // 满了就是慢消费者：断链让它自己重连，而不是把内存交给对端控制。
                 // 注意不能改成丢包——丢一帧会让后续请求永远等不到响应。
-                Interlocked.Add(ref _queuedBytes, -inbound.Payload.Length);
+                Interlocked.Add(ref _queuedBytes, -inbound.PayloadLength);
+                inbound.Release();
                 Overflow?.Invoke(this, SessionOverflowReason.Frames);
                 _connection.Close();
                 return;
@@ -264,6 +321,22 @@ public sealed class Session
         // 半包停留计时从「最近一次收到字节」算起：每次进来都重置，凑满一帧就清空。
         // 不重置的话，一个故意每 10ms 挤一个字节的连接永远不会被判超时。
         _stalledSinceUtc = _assembler.Buffered > 0 ? _clock.UtcNow.UtcDateTime : null;
+    }
+
+    /// <summary>
+    /// 从 <see cref="FrameAssembler"/> 的复用缓冲里搬出一帧。搬是必需的：assembler 的缓冲
+    /// 下一帧就被覆盖，而这一帧要在 handler 里活到处理完。用池子而不是 <c>ToArray</c>，
+    /// 是因为每帧一次新数组会把 GC 从「偶尔 gen0」推到「每帧 gen0」。
+    /// </summary>
+    private static InboundFrame CopyFrame(in Frame frame)
+    {
+        int length = frame.Payload.Length;
+        if (length == 0)
+            return new InboundFrame(frame.Flags, frame.MsgId, frame.RequestId, ReadOnlyMemory<byte>.Empty);
+        var buffer = ArrayPool<byte>.Shared.Rent(length);
+        frame.Payload.Span.CopyTo(buffer);
+        return new InboundFrame(
+            frame.Flags, frame.MsgId, frame.RequestId, new ReadOnlyMemory<byte>(buffer, 0, length), buffer);
     }
 
     internal void Complete()
@@ -277,7 +350,7 @@ public sealed class Session
     {
         if ((inbound.Flags & FrameFlags.Error) != 0)
         {
-            var error = ErrorPayload.Decode(inbound.Payload);
+            var error = ErrorPayload.Decode(inbound.Payload.Span);
             _rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
         }
         // 先确认有人在等这次应答，再反序列化：无人等待的响应帧不需要被解析。
@@ -369,7 +442,26 @@ public sealed class Session
     internal OutboundQueue? PushQueue => _pushQueue;
 
     public ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)
-        => SendRawAsync(FrameCodec.ToArray(frame, _maxFrameSize), ct);
+    {
+        // 长度校验同步举行：超限帧在调用点就能看到，而不是等 await 才炸。
+        int size = FrameCodec.EnsureFrameSize(frame, _maxFrameSize);
+        return SendRentedAsync(frame, size, ct);
+    }
+
+    /// <summary>
+    /// 从池子租一段、编码、直发、归还。租来的数组比 <paramref name="size"/> 长，
+    /// 传给传输的只能是前 <paramref name="size"/> 个字节。
+    /// </summary>
+    private async ValueTask SendRentedAsync(Frame frame, int size, CancellationToken ct)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            FrameCodec.WriteTo(buffer.AsSpan(0, size), frame);
+            await SendRawAsync(buffer.AsMemory(0, size), ct).ConfigureAwait(false);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
 
     /// <summary>发一帧已经编码好的字节（去重命中时直接回放原帧，不重新序列化）。</summary>
     internal ValueTask SendEncodedAsync(byte[] encodedFrame, CancellationToken ct = default)
@@ -422,16 +514,34 @@ public sealed class Session
     /// </summary>
     internal async ValueTask SendRawAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct)
     {
-        using var timeout = _sendTimeout > TimeSpan.Zero
-            ? CancellationTokenSource.CreateLinkedTokenSource(ct)
-            : null;
-        timeout?.CancelAfter(_sendTimeout);
-        var token = timeout?.Token ?? ct;
+        // 排队等闸门不算在超时里：能停在这一行，说明上一位写者还占着闸门，
+        // 而它自己的超时一到就会断连并放手。所以这里的等待天然以 _sendTimeout 为界。
+        await _sendGate.WaitAsync(ct).ConfigureAwait(false);
+        CancellationTokenSource? linked = null;
+        var token = ct;
         try
         {
-            await _sendGate.WaitAsync(token).ConfigureAwait(false);
-            try { await _connection.SendAsync(bytes, token).ConfigureAwait(false); }
-            finally { _sendGate.Release(); }
+            if (_sendTimeout > TimeSpan.Zero)
+            {
+                var timeout = _sendTimeoutSource;
+                // TryReset：上一次超时已经把它打成取消态（那时连接已关），只能换一只新的。
+                // 没超时的时候它只是「上一次的定时器还挂着」，重置就是拆掉那只定时器。
+                if (timeout is null || !timeout.TryReset())
+                    timeout = _sendTimeoutSource = new CancellationTokenSource();
+                timeout.CancelAfter(_sendTimeout);
+                if (ct.CanBeCanceled)
+                {
+                    // 调用方要求可取消时才链接：正常路径（handler 回包）传的是 default，走零分配分支。
+                    linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+                    token = linked.Token;
+                }
+                else
+                {
+                    token = timeout.Token;
+                }
+            }
+
+            await _connection.SendAsync(bytes, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -440,6 +550,11 @@ public sealed class Session
             _connection.Close();
             throw new IOException(
                 $"连接 {Id} 写入超过 {_sendTimeout.TotalSeconds:0.#}s 没有进展，已断开");
+        }
+        finally
+        {
+            linked?.Dispose();
+            _sendGate.Release();
         }
     }
 

@@ -157,12 +157,16 @@ public static class Soak
     /// 拆不开；分成两个进程之后，客户端自报一份，服务端的从 /healthz 的
     /// allocatedBytes/frames 里取，两边才是可比的数字。
     /// </summary>
-    public static async Task RunClientAsync(int port, int seconds, int clients, IReadOnlyList<(string Account, string Token)> creds)
+    /// <remarks>
+    /// 凭据的第二项是**密码**（服务端打印的 <c>interop-cred=账号:密码</c>），不是会话票：
+    /// 票由服务进程内的随机密钥签出，跨进程根本签不出来；密码走的是 PBKDF2 那条生产路径。
+    /// </remarks>
+    public static async Task RunClientAsync(int port, int seconds, int clients, IReadOnlyList<(string Account, string Credential)> creds)
     {
         if (seconds <= 0) throw new ArgumentOutOfRangeException(nameof(seconds), "时长必须为正数");
         if (clients <= 0) throw new ArgumentOutOfRangeException(nameof(clients), "连接数必须为正数");
         if (clients > creds.Count)
-            throw new ArgumentException($"票据不够：{clients} 个连接只有 {creds.Count} 张票", nameof(creds));
+            throw new ArgumentException($"凭据不够：{clients} 个连接只有 {creds.Count} 份", nameof(creds));
 
         Console.WriteLine($"== NexTs v3 load：{seconds}s / {clients} 连接 → 127.0.0.1:{port} ==");
         var stats = new Stats();
@@ -183,7 +187,8 @@ public static class Soak
         long allocBytes = allocEnd - allocStart;
         long frames = Math.Max(1, stats.Sent + stats.Received);
         Console.WriteLine($"  发出 {stats.Sent} / 收到 {stats.Received} / 登录失败 {stats.LoginFailed}" +
-                          $"（超时 {stats.LoginTimeout} / 拒连 {stats.LoginRefused} / 其它 {stats.LoginFailed - stats.LoginTimeout - stats.LoginRefused}）");
+                          $"（超时 {stats.LoginTimeout} / 拒连 {stats.LoginRefused} / 凭据被拒 {stats.LoginRejected}" +
+                          $" / 其它 {stats.LoginFailed - stats.LoginTimeout - stats.LoginRefused - stats.LoginRejected}）");
         Console.WriteLine($"  吞吐 {stats.Sent / (double)seconds:F0} msg/s");
         var (p50, p99, max, samples) = stats.Percentiles();
         Console.WriteLine($"  延迟 p50 {p50:F1}ms  p99 {p99:F1}ms  max {max:F1}ms（{samples} 样本）");
@@ -225,7 +230,7 @@ public static class Soak
     /// <summary>一个连接：登录一次，然后在途窗口之内持续发请求，读到响应就记一次延迟。</summary>
     private static async Task WorkerAsync(
         int port, string account, TimeSpan duration, Stats stats, CancellationToken ct,
-        string? externalTicket = null)
+        string? externalCredential = null)
     {
         FrameClient conn;
         Frame login;
@@ -234,16 +239,15 @@ public static class Soak
             // 连接本身也要在 try 里：300 条连接同时建的时候内核会拒掉几条（backlog/端口），
             // 而一条拒连曾把整轮测量打断——那时连「有几个连不进来」这个数字都拿不到。
             conn = new FrameClient(port);
-            // 外部票据：跨进程压测时客户端没有签名密钥（密钥在服务进程里随机生成），
-            // 只能拿服务端自己打印的那张。同一进程内（soak）就用本地签的。
-            var loginReq = externalTicket is null
+            // 外部凭据：跨进程压测时客户端没有签名密钥（密钥在服务进程里随机生成），
+            // 服务端打印的是「账号:密码」，所以走密码校验那条生产路径。
+            // 曾经把它当票塞进 Ticket 字段——服务端按票验签必然失败，回一个
+            // G2C_LoginResponse{Error=TokenExpired}，而下面只比对 MsgId，于是
+            // uid=0 一路跑到尾：登录「成功」、每条请求都撞认证闸门、
+            // 「发出==收到」还成立（401 也是应答），压测数字全是拒绝路径的。
+            var loginReq = externalCredential is null
                 ? SelfTestSuite.Cred(account)
-                : new C2G_LoginRequest
-                {
-                    Account = account,
-                    Ticket = externalTicket,
-                    ProtocolVersion = MsgIds.ContractVersion,
-                };
+                : SelfTestSuite.Cred(account, externalCredential);
             await conn.SendAsync(SelfTestSuite.MakeProto(MsgIds.C2G_LoginRequest, 1, loginReq), ct)
                 .ConfigureAwait(false);
             login = await conn.WaitForAsync(
@@ -261,7 +265,17 @@ public static class Soak
         }
         // 登录成功之后才接管释放：连接是在 try 里建的，失败路径没有可释放的东西
         using var _conn = conn;
-        long uid = G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
+
+        // 应答回来 ≠ 登录成功：密码错/票失效是业务错误码，帧照样答得出来。
+        // 不查这一下，压测会在「全部未认证」的状态下跑完并自报一切正常。
+        var loginRes = G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray());
+        if (loginRes.Error != ErrorCode.Unspecified || loginRes.PlayerId == 0)
+        {
+            Interlocked.Increment(ref stats.LoginRejected);
+            Interlocked.Increment(ref stats.LoginFailed);
+            return;
+        }
+        long uid = loginRes.PlayerId;
 
         var pending = new ConcurrentDictionary<int, long>();
         using var window = new SemaphoreSlim(InFlightWindow, InFlightWindow);
@@ -403,6 +417,8 @@ public static class Soak
         public long LoginTimeout;
         /// <summary>连接就被拒了：入口/名额/上限问题，与服务端负载无关。</summary>
         public long LoginRefused;
+        /// <summary>应答回来了但凭据不对（密码错/票失效）：这条连接后面每条请求都会被闸门拒掉。</summary>
+        public long LoginRejected;
 
         public void Record(long ms)
         {
