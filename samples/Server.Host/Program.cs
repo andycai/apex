@@ -196,6 +196,14 @@ internal static class Program
             await mongoOutbox.EnsureIndexesAsync().ConfigureAwait(false);
         var ledgerSink = new DemoLedgerSink();
 
+        // 审计：Mongo 用只追加的集合，没配 Mongo 时退回内存（重启即丢——开发够用，生产不行）。
+        MongoAuditSink? mongoAudit = mongo is null
+            ? null
+            : MongoAuditSink.Create(new MongoOptions { ConnectionString = mongo });
+        if (mongoAudit is not null)
+            await mongoAudit.EnsureIndexesAsync().ConfigureAwait(false);
+        IAuditSink auditSink = (IAuditSink?)mongoAudit ?? new InMemoryAuditSink();
+
         var options = new ServerOptions
         {
             MaxUnauthenticatedConnections = maxUnauthenticated,
@@ -222,6 +230,7 @@ internal static class Program
             // 顶号只发给真在服务的那条：主自测里同一个账号会故意在多条连接上并发压同一个
             // actor（[4] 那几条），打开会把它们互相踢掉，判据就变成在测错误的东西。
             KickDuplicateLogins = serve,
+            AuditSink = auditSink,
             DuplicateLoginNotice = _ => new Frame(FrameFlags.Notify, MsgIds.G2C_LoginPush, 0,
                 new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         };
@@ -241,6 +250,10 @@ internal static class Program
         int outboxRecovered = await OutboxRecovery.ReplayAsync(outboxStore, server.Actors!).ConfigureAwait(false);
         Console.WriteLine($"[outbox] 恢复 {outboxRecovered} 个属主，存储 = {(mongo is null ? "InMemory" : "MongoDB")}");
         Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {(mongo is null ? "InMemory" : "MongoDB")}");
+        // 没配审计时要说出来：否则上线后第一个「谁封的」问题就无人可答。
+        Console.WriteLine(mongoAudit is null
+            ? "[audit] 落地端 = 内存（重启即丢，仅开发环境可接受）"
+            : "[audit] 落地端 = MongoDB audit_log（只追加）");
         _ = timers.RunAsync();
 
         // 两条凭据路径都由宿主注入：handler 只认校验出来的 uid，不认客户端自报的账号。

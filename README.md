@@ -228,27 +228,35 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 
 ## 上生产前要补的清单
 
-- TLS；账号体系对接（当前 `SignedToken` 只验证签名与有效期，由外部认证服务签发令牌）；
-  令牌没有 nonce/吊销表，登出即失效需要 jti + 吊销名单
-- `ArrayPool<byte>` 消 `Payload.ToArray()` 分配（队列已是有界 + 背压，见 `ServerOptions`）
-- `Compressed` 位落地、大包分片、`msg_id.json` 的按用途配额校验
-- Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），并已在真库（MongoDB 7.0）上跑过
-  `./scripts/verify_mongo.sh`：两条写入分支、20 并发只一个成功、死端口 1s 放弃；
-  仍需补的是按 `ActorId.Kind` 分集合、写关注级别、索引与归档
-- Actor 迁移 / 跨服路由（当前单进程 ActorSystem）、停服后的状态重建
-  （停机本身已做：见[停机（SIGTERM / Ctrl-C）](#停机sigterm--ctrl-c)）
-- 服务间内部 RPC 重试 / 熔断 / 超时分级；OpenTelemetry 打点
+- TLS（WS/KCP 通道仍明文，见下）；账号体系对接（当前 `SignedToken` 只验证签名与有效期，由外部认证服务签发令牌）
+- 令牌吊销：**已实现**按账号 + 按 `(uid, 设备)` 的签发时刻截止线（`src/NexTs.Core/Security/TokenRevocations.cs`），
+  以及 `kid` 密钥环轮换（`TokenKeyRing`，六段票 `uid.expires.sid.iat.kid.mac`）。缺的是：
+  吊销表仍是**进程内内存表**（重启即遗忘），且没有「带权限闸的管理消息」触发它——
+  目前只有框架 API（`ServerHost.KickDeviceAsync` + `RevokeDevice`）和审计记录
+- ~~`ArrayPool<byte>` 消 `Payload.ToArray()` 分配~~ **已做**（入站 `ReadOnlyMemory<byte>` + 池化，
+  出站 `FrameCodec.Rent/WriteTo`；见 `.mozi/plans/02-state-time-push.md` 的实施记录）
+- ~~`Compressed` 位落地、大包分片、`msg_id.json` 的按用途配额校验~~ **已做**：
+  `Compressed` 从未实现遂删除（位留给幂等键），配额已进契约（`MsgMeta.Quotas` + `Session.TryConsumeQuota`）；
+  大包分片仍未做（当前 `MaxFrameSize` 一帧到底）
+- Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），分片状态已按 `Kind` 分集合 + 按变更频率分区
+  （写放大 270 KB → 0.74 KB / actor / 5s）；仍需补的是写关注级别、跨 actor 合批 `bulkWrite`、归档
+- Actor 迁移仍未做（`ActorSystem` 是进程内容器）；**跨服调用与跨服战仲裁已有**
+  （`src/NexTs.CrossServer`：HMAC 握手 + 幂等键 + 结果回源），但没有自动迁移与所有权转移
+- 服务间内部 RPC：超时/失败语义已有（失败返回 `Error` 不抛、断链立即失败在飞请求），
+  熔断与重试退避仍未做；OpenTelemetry 打点已有出口（`Meter` / `ActivitySource` / `/metrics`），接 exporter 需宿主自行装配
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
-- 去重是单进程内存表：多实例部署时，重发落到另一台机器仍会执行两次（详见[多实例部署（当前不支持）](#多实例部署当前不支持)）
-- 没有 `Notice`/`Error` 之外的观测面（无日志抽象、无指标、无 OpenTelemetry），
-  连接超限与慢消费者现在走 `Notice`，需要接进监控才有意义
+- 去重：单实例内是内存表（键 `(Uid, ConnectionId, MsgId, RequestId)`，带幂等键时是 `(Uid, MsgId, IdemToken)`）；
+  多实例部署时重发落到另一台机器仍会执行两次（详见[多实例部署（当前不支持）](#多实例部署当前不支持)）
+- 观测面已有：`Meter "NexTs"` 十余个仪器、`ActivitySource "NexTs"`、`/metrics`、`ILogSink`，
+  以及 `Error`（程序缺陷）/ `Notice`（预期拒绝）双通道；缺的是把指标接进监控与告警规则
 
 ## 多实例部署（当前不支持）
 
 单个进程是**硬前提**，不是「暂时够用」。跨过它的东西不是一件事，是三件，而且只有第一件有明显的报错：
 
 1. **重发去重表在网络里没有副本。** `RequestDeduplicator` 是一张进程内 `Dictionary`，
-   键是 `(Uid, ConnectionId, MsgId, RequestId)`。客户端重发落到另一台机器，那张表不知道，
+   键是 `(Uid, ConnectionId, MsgId, RequestId)`（客户端带幂等键时是 `(Uid, MsgId, IdemToken)`，
+   因此能跨重连——但同样只在本进程里）。客户端重发落到另一台机器，那张表不知道，
    于是同一次扣币执行两次。`MongoProbe` 验过的是「同一个幂等账本键在两实例并发下只生效一次」——
    那条路护住的是**落库**，不是**执行**。
 2. **同一账号的登录判重跨不了实例。** `Players` 是进程内的 uid → 会话表。
@@ -273,12 +281,15 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 第 5 步需要一个真 mongod（`NEXTS_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
-已实测覆盖（`samples/Server.Host` 自测 [0]–[65]）：契约元数据与 proto 对齐、粘包/半包拆帧、
+已实测覆盖（`samples/Server.Host` 自测 `[0]`–`[82]`，约 660 条）：契约元数据与 proto 对齐、粘包/半包拆帧、
 推送、并发 Actor 串行、断线重连、空闲回收重建、热更、RPC 超时、仓储快照、
 激活失败不僵尸、RPC 响应对不上 MsgId 时拒绝、停服排空在途写入、
 邮箱/入站队列的有界与背压、连接数上限、内部错误不回灌、令牌身份、落库版本冲突、单连接限速、重发去重、
 被踢后名额归还、异常后重发不静默、心跳不绕开限速、限流事件与内部异常分通道、
 时钟注入（去重窗口/令牌宽限/空闲回收可整段推进）、落库键格式、拓扑归属常量、
+幂等键跨重连、状态分区写放大、持久定时器、推送分组与合并写、读写分道、按用途配额、
+跨文档 outbox、慢盘与落库失败、确定性战斗内核与上报校验、跨服通道与跨服战仲裁、
+设备级踢人与审计、
 soak（120s × 8 连接，见下）。
 
 时间维度另有一条命令：`./scripts/soak.sh [秒数] [连接数]`（默认 120s / 8）。

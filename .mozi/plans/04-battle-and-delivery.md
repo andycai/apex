@@ -151,6 +151,31 @@ G2C_BattleResult → { ok | mismatch, 权威奖励 }
 
 现有安全基线已经不弱，别推翻：PBKDF2-SHA256 210k + `FixedTimeEquals` 定长比较（`DemoAccounts.cs`）、HMAC 令牌换代（重登即作废旧票、不用撤销表）、TLS 选项 + 握手超时 + 可选 mTLS（`TlsServerOptions.cs`）。
 
+#### 实施记录（三项已落地框架层 2026-11-25；管理消息未做）
+
+| 计划写的 | 实际做的 | 为什么 |
+|---|---|---|
+| 令牌头带 `kid`，同时接受新旧两把 | 令牌格式五段→**六段** `uid.expires.sid.iat.kid.mac`，`TokenKeyRing` 多把钥共存，`Issue` 用 `IssuingKid` | 没有 `kid` 时验签方只能把所有钥试一遍，而且「旧钥什么时候能删」永远没有依据。六段不向后兼容是故意的：五段票没有编号，留着它等于所有钥永远删不掉 |
+| 设备级踢人需要 jti 级或 `(uid, deviceId)` 级 | 走 `(uid, deviceId)` 坐标的**独立截止线**（`TokenRevocations.RevokeDevice`），**没有**引入 jti | 每张票记一条 jti 会把「一张内存表」变成「每个在线玩家每张票一条」，而需求只是「某台设备的旧票作废」。jti 是另一个需求（单票作废），要单独设计 |
+| GM 审计「落库不可删」 | `AuditLog` + `IAuditSink` + `MongoAuditSink`（**类里没有 Update/Delete 代码路径**，集合 `audit_log` 只 Insert） | 只靠代码自律不够：配套要求数据库账号只给这条集合 `insert` 权限，已写进类注释 |
+| （未写）审计失败怎么办 | **不把运维动作打回去**，只计数（`AuditLog.Failed` + `nexts.audit.failed`） | 审计库短暂不可用就拒绝封号，等于让「库出问题」升级成「出事时没法止血」。代价是可能缺一条，所以失败必须可见 |
+| （未写）两个动作是两件事 | `KickDeviceAsync` 断连接 + `RevokeDevice` 作废票，**调用方必须都做** | 只断连接，客户端拿没过期的票立刻重连又回来；只作废票，那条已连上的会话会活到它自己断为止 |
+
+**新增/改动文件**：
+- `src/NexTs.Core/Security/SignedToken.cs`：`TokenKey`（`MaxKidLength=32`、字符集 `[A-Za-z0-9_-]`、材料 ≥ 32 字节）、`TokenKeyRing`（重复 kid 抛、签发 kid 不在环里抛、`Single(material)` 兼容旧构造）；`VerifyClaims` 段数必须 6、`kid` 不在环里先 `TokenUnknownKid.Add(1)` 再拒；全部检查过后才 `TokenKidUsed.Add(1, tag kid)`——**伪造票也顶旧编号计数会让轮换收尾判断反方向**。
+- `src/NexTs.Core/Security/TokenRevocations.cs`：`_deviceCuts`（`ConcurrentDictionary<(long Uid, string Device), Entry>`）、`RevokeDevice`/`IsDeviceRevoked`/`DeviceCount`、`SweepIfCrowded` 两张表一起清；类注释写明「设备级只能在**登录时**判（令牌里没设备字段），已连着的必须靠 `KickDeviceAsync` 主动断，两件事必须同时做」。
+- `src/NexTs.Core/Security/AuditLog.cs`（新 158 行）：`AuditEntry(AtUtc, OperatorUid, Action, TargetUid, DeviceId, Detail)`、`IAuditSink`、`AuditLog`（时间取注入的 `IClock`，写失败吞但计数）、`InMemoryAuditSink`（有界环形，仅开发/测试）。
+- `src/NexTs.Persistence.Mongo/MongoAuditSink.cs`（新 116 行）：只 `InsertOneAsync`，索引 `at_desc` + `tgt_at`。
+- `src/NexTs.Core/Sessions/Session.cs`：`DeviceId`（`MarkAuthenticated(uid, deviceId)` **先落设备再早退**，否则重连后「踢这台设备」找不到它）、64 字符 + 无控制字符校验。
+- `src/NexTs.Core/Server/ServerHost.cs`：`KickDeviceAsync(uid, deviceId, operatorUid, ct)`（返回断开条数、写审计且**断了 0 条也记账**）、`KickSessionAsync`（顶号与踢设备共用出口）、`ServerOptions.AuditSink`、`Audit` 属性。
+- 仪器：`nexts.token.kid_used` / `nexts.token.unknown_kid` / `nexts.audit.failed`。
+
+**`[82]` 19 条全 PASS**：吊销表语义 12 条（未踢不算 / 截止前作废 / 同秒 fail closed / 截止后可用 / 另一台设备不受影响 / 另一账号同名设备不受影响 / 没报设备不判 / 条目计数 / 不后退 / 再踢推进 / uid=0 拒 / 空白拒）+ 端到端 7 条（设备标识落到会话 / 踢断活会话 / 审计记下操作者与目标 / 连断开都留痕 / 同账号另一台设备照常登录 / 再踢是空操作 / 踢另一台只影响它）。
+
+**一个不能回避的事实**：这个框架**一个账号同时只有一条会话**（`PlayerSessionRegistry` 是 uid → 一条连接，再登就是顶号）。所以「踢 iPhone 不踢 iPad」不是「两条里挑一条」，而是「这台设备的存量票作废 + 如果正连着就断掉，它必须重登；另一台设备的票不受影响」。多端同时在线的产品要改的是会话模型本身（uid → 多个 session），不是这条 API。
+
+**仍未做**：带 `admin` 权限闸的 GM 管理消息（现在只有框架 API 与审计原语）；吊销表落 Mongo（重启仍遗忘）；WS/KCP 通道加密。
+
 ### 3.4 #18 IL2CPP 验证（S，3–5 天）
 
 README 自认未验。卡牌+SLG 必过。重点验三处：

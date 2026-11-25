@@ -8,6 +8,7 @@ using NexTs.Protocol;
 using NexTs.Push;
 using NexTs.Routing;
 using NexTs.Rpc;
+using NexTs.Security;
 using NexTs.Sessions;
 using NexTs.Time;
 using NexTs.Transport;
@@ -65,6 +66,12 @@ public sealed class ServerOptions
 
     /// <summary>战斗票表的容量。5000 在线、每人每秒 1 场、5 分钟有效期 → 峰值约 25 万，按需调。</summary>
     public int BattleTicketCapacity { get; init; } = BattleTicketStore.DefaultCapacity;
+
+    /// <summary>
+    /// 审计落地端（只追加）。null = 不配，这时候运维动作照旧可做，但不会留下任何记录，
+    /// <see cref="AuditLog.Enabled"/> 会是 false——启动日志应该把这件事说出来。
+    /// </summary>
+    public IAuditSink? AuditSink { get; init; }
 
     /// <summary>
     /// 一次合并写的字节上限。放队列里攒的帧拼进同一段 buffer 再一次 <c>SendAsync</c>。
@@ -294,6 +301,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// </summary>
     public BattleTicketStore BattleTickets { get; }
 
+    /// <summary>运维审计。谁在什么时候踢了谁、封了谁——只能追加，不能改也不能删。</summary>
+    public AuditLog Audit { get; }
+
     /// <summary>向推送组广播。编码一次、多连接共享。</summary>
     public PushBroadcaster Broadcaster { get; }
 
@@ -344,6 +354,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         Players = new PlayerSessionRegistry(_options.Clock);
         Push = new PushGroups();
         BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
+        Audit = new AuditLog(_options.AuditSink, _options.Clock);
         if (_options.PushQueueCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "PushQueueCapacity 必须为正数");
         if (_options.PushBatchBytes <= 0)
@@ -619,9 +630,14 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// 登录成功后由 handler 调用：把连接绑定到 uid 并登记进注册表。
     /// 走框架而不是让 handler 自己写 State，是为了让「已认证」只有一处真相。
     /// </summary>
-    public void CompleteLogin(Session session, long uid)
+    public void CompleteLogin(Session session, long uid) => CompleteLogin(session, uid, deviceId: null);
+
+    /// <param name="deviceId">
+    /// 客户端上报的设备标识（可为 null）。只用于「踢掉某一台设备」，不参与鉴权。
+    /// </param>
+    public void CompleteLogin(Session session, long uid, string? deviceId)
     {
-        session.MarkAuthenticated(uid);
+        session.MarkAuthenticated(uid, deviceId);
         // 顶号：同账号还有一条活着的连接时，它必须先收到顶号通知再被断开。
         // 只覆盖绑定、不踢旧连接的话，两条连接都「活着」：旧连接仍带着 UserId、
         // 仍能通过鉴权，而 Players 里指向新连接 —— 两边的 actor 状态与推送各走一半。
@@ -629,6 +645,55 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             && Players.TryGet(uid, out var existing) && existing is not null && !ReferenceEquals(existing, session))
             _ = KickDuplicateLoginAsync(existing, uid);
         Players.Bind(uid, session);
+    }
+
+    /// <summary>
+    /// 踢掉某账号在某台设备上的会话（只踢这一台，不动同账号的其他设备）。
+    /// <para>
+    /// 与「顶号」分开：顶号是同一账号又登了一次（新连接接管，旧连接收到通知后走）；
+    /// 这里是运维动作——丢手机、设备落入二手市场、客服收到「我另一台设备被盗」。
+    /// 两者都不能靠关连接就完事：活连接关掉了，客户端拿着还没过期的票重连又回来了，
+    /// 所以配套要用 <see cref="TokenRevocations.RevokeDevice"/> 把该设备的存量票作废。
+    /// </para>
+    /// </summary>
+    /// <returns>被断开的连接数（该账号此刻在这台设备上是 0 或 1 条；重连风暴中可能更多）。</returns>
+    /// <param name="operatorUid">发起这次踢人的操作者（客服/GM）；0 = 系统自动。它会进审计记录。</param>
+    public async Task<int> KickDeviceAsync(long uid, string deviceId, long operatorUid = 0,
+        CancellationToken ct = default)
+    {
+        if (uid <= 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 必须为正数");
+        if (string.IsNullOrWhiteSpace(deviceId))
+            throw new ArgumentException("设备标识不能为空白", nameof(deviceId));
+        if (operatorUid < 0) throw new ArgumentOutOfRangeException(nameof(operatorUid), "操作者 uid 不能为负");
+
+        var kicked = 0;
+        foreach (var session in _sessions.Values)
+        {
+            if (session.UserId != uid) continue;
+            // Ordinal：设备标识是客户端自己起的名字，与区域文化无关。
+            if (!string.Equals(session.DeviceId, deviceId, StringComparison.Ordinal)) continue;
+            await KickSessionAsync(session, uid, $"设备 {deviceId} 被踢下线").ConfigureAwait(false);
+            kicked++;
+        }
+
+        // 记录写的是「做了什么」而不是「成功了几条」：断了 0 条也是一次真实的运维动作
+        // （例如设备已经自己下线了），审计要能回答「他确实按过这个键」。
+        await Audit.WriteAsync("kick.device", operatorUid, uid, deviceId, $"断开 {kicked} 条连接", ct)
+            .ConfigureAwait(false);
+        return kicked;
+    }
+
+    /// <summary>
+    /// 关掉一条会话并记账。先摘字典再关连接：只关连接不摘的话，
+    /// 在下一次 Detach 之前它仍然能通过鉴权、仍然在 Players 里被找到。
+    /// </summary>
+    private Task KickSessionAsync(Session session, long uid, string reason)
+    {
+        Notice?.Invoke($"uid={uid} {reason}，连接 {session.Id} 已断开");
+        NexTsTelemetry.Kicked.Add(1);
+        Detach(session);
+        session.Connection.Close();
+        return Task.CompletedTask;
     }
 
     /// <summary>顶号的执行者：推送（可选）→ 摘出会话 → 关连接。推送失败不影响断开。</summary>
@@ -644,10 +709,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 推不出去也算踢掉：旧连接无论如何都要走，否则顶号就变成「两条都在」。
             Error?.Invoke(ex);
         }
-        Notice?.Invoke($"uid={uid} 在另一条连接上重新登录，旧连接 {existing.Id} 收到顶号通知后断开");
-        NexTsTelemetry.Kicked.Add(1);
-        Detach(existing);
-        existing.Connection.Close();
+        await KickSessionAsync(existing, uid, "在另一条连接上重新登录（顶号）").ConfigureAwait(false);
     }
 
     /// <summary>

@@ -191,6 +191,21 @@ public sealed class Session
 
     public bool IsAuthenticated => UserId != 0;
 
+    /// <summary>设备标识长度上限。它会进日志与审计记录，太长只是噪音。</summary>
+    internal const int MaxDeviceIdLength = 64;
+
+    private string? _deviceId;
+
+    /// <summary>
+    /// 登录时上报的设备标识（null = 没报）。
+    /// <para>
+    /// 它只用于「踢掉某一台设备」这类运维动作，**绝不参与鉴权**：客户端可以随便填，
+    /// 所以它不能成为「这是同一台设备」的证明，也不能拿来做风控判定。
+    /// 真正能证明身份的是令牌，而令牌不区分设备。
+    /// </para>
+    /// </summary>
+    public string? DeviceId => Volatile.Read(ref _deviceId);
+
     /// <summary>被限速丢弃的消息数；运维看这个值判断是不是有人在刷。</summary>
     public long ThrottledCount => Interlocked.Read(ref _throttledCount);
     public Task Consumption { get; }
@@ -527,9 +542,28 @@ public sealed class Session
     /// 但换成另一个 uid 必须拒绝：先登录 A 再「补登录」成 B，会让已经按 A
     /// 授权的在途请求落到 B 的身份上。
     /// </summary>
-    internal void MarkAuthenticated(long uid)
+    internal void MarkAuthenticated(long uid, string? deviceId = null)
     {
         if (uid == 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 不能为 0");
+        // 设备标识先落：同一个账号重复登录时下面会早退，但设备信息仍要更新，
+        // 否则重连之后「踢掉这台设备」就找不到它了。
+        if (deviceId is not null)
+        {
+            var trimmed = deviceId.Trim();
+            if (trimmed.Length == 0)
+                throw new ArgumentException("设备标识不能为空白", nameof(deviceId));
+            if (trimmed.Length > MaxDeviceIdLength)
+                throw new ArgumentException($"设备标识最长 {MaxDeviceIdLength} 个字符", nameof(deviceId));
+            foreach (var c in trimmed)
+            {
+                // 它会进日志与审计记录，控制字符只会把日志弄脏（包括换行注入）。
+                if (char.IsControl(c))
+                    throw new ArgumentException("设备标识不能包含控制字符", nameof(deviceId));
+            }
+
+            Volatile.Write(ref _deviceId, trimmed);
+        }
+
         if (UserId == uid) return;
         if (UserId != 0)
             throw new InvalidOperationException($"连接 {Id} 已认证为 uid={UserId}，不能再改成 {uid}");

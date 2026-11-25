@@ -23,7 +23,111 @@ public readonly record struct TokenClaims(long Uid, long SessionId, long IssuedA
 }
 
 /// <summary>
-/// 自包含的防篡改令牌：<c>uid.expires.sid.iat.HMAC-SHA256</c>。
+/// 一把签名密钥 + 它的编号。
+///
+/// <para>
+/// 编号（<c>kid</c>）本身不保密，它就是这把钥匙的名字。名字进令牌的作用不是加密，
+/// 而是让验签方**不必猜是哪把钥匙签的**：
+/// </para>
+/// <list type="bullet">
+/// <item>没有 <c>kid</c> 时，验签只能对每把钥匙逐个试 HMAC——每次验票 n 次哈希，n 是钥匙数。</item>
+/// <item>更要命的是**旧钥匙永远删不掉**：不知道还有没有票是它签的，删了就可能踢掉一批在线玩家。
+/// 于是一边加钥匙一边不敢删，钥匙环只增不减，直到哪天泄漏了才发现自己有一堆说不清来历的钥匙。</item>
+/// </list>
+/// <para>
+/// 有 <c>kid</c> 之后，轮换是一个可观测、可收尾的动作：加新钥匙（新编号）→ 观察各编号的验签次数 →
+/// 某个编号归零 → 把它删掉。
+/// </para>
+/// </summary>
+public sealed class TokenKey
+{
+    /// <summary>编号长度上限：它会进令牌、进日志、进监控标签，太长只是噪音。</summary>
+    public const int MaxKidLength = 32;
+
+    /// <param name="kid">编号，只允许 <c>[A-Za-z0-9_-]</c>（它会进令牌与日志，不能带分隔符）。</param>
+    /// <param name="material">密钥，至少 32 字节。</param>
+    public TokenKey(string kid, byte[] material)
+    {
+        if (string.IsNullOrEmpty(kid))
+            throw new ArgumentException("密钥编号不能为空", nameof(kid));
+        if (kid.Length > MaxKidLength)
+            throw new ArgumentException($"密钥编号最长 {MaxKidLength} 个字符", nameof(kid));
+        for (var i = 0; i < kid.Length; i++)
+        {
+            var c = kid[i];
+            var ok = c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '-' or '_';
+            if (!ok)
+                throw new ArgumentException($"密钥编号只能包含字母、数字、'-' 和 '_'（'{c}' 不行）", nameof(kid));
+        }
+
+        if (material is null || material.Length < 32)
+            throw new ArgumentException("签名密钥至少 32 字节", nameof(material));
+
+        Kid = kid;
+        Material = (byte[])material.Clone();
+    }
+
+    public string Kid { get; }
+
+    /// <summary>密钥材料。内部保留，不对外暴露——泄露它的唯一方式是配置，不是 API。</summary>
+    internal byte[] Material { get; }
+}
+
+/// <summary>
+/// 一组签名密钥，其中恰好一把负责签发。
+///
+/// <para>
+/// 轮换的完整动作只有三步，而且每一步都可以停下来观察：
+/// </para>
+/// <list type="number">
+/// <item>加一把新钥匙（新编号），把 <c>issuingKid</c> 指过去。旧票仍然验得过——因为它们的
+/// <c>kid</c> 还在这组里。</item>
+/// <item>观察每个编号的验签次数（<see cref="NexTs.Diagnostics.NexTsTelemetry.TokenKidUsed"/>）。
+/// 旧编号还在被打，说明还有存量票。</item>
+/// <item>旧编号归零（或等到最长票寿命过去）→ 从这组里删掉它。**这一步才是真正关闭窗口**，
+/// 只加新钥匙不删旧的，等于从来没有轮换过。</item>
+/// </list>
+/// </summary>
+public sealed class TokenKeyRing
+{
+    private readonly Dictionary<string, byte[]> _keys;
+
+    /// <param name="issuingKid">用哪把钥匙签发；必须在这组里。</param>
+    /// <param name="keys">全部可接受验签的钥匙（含签发那把）。</param>
+    public TokenKeyRing(string issuingKid, params TokenKey[] keys)
+    {
+        if (keys is null || keys.Length == 0)
+            throw new ArgumentException("密钥环至少要有一把钥匙", nameof(keys));
+
+        _keys = new Dictionary<string, byte[]>(keys.Length, StringComparer.Ordinal);
+        foreach (var key in keys)
+        {
+            if (key is null) throw new ArgumentException("密钥环里不能有 null", nameof(keys));
+            // 重复编号不能"后者覆盖前者"：那等于悄悄丢掉一把钥匙，而丢掉的可能是唯一能验旧票的那把。
+            if (!_keys.TryAdd(key.Kid, key.Material))
+                throw new ArgumentException($"密钥编号「{key.Kid}」重复", nameof(keys));
+        }
+
+        if (!_keys.ContainsKey(issuingKid))
+            throw new ArgumentException($"签发编号「{issuingKid}」不在密钥环里", nameof(issuingKid));
+
+        IssuingKid = issuingKid;
+    }
+
+    /// <summary>单钥匙的便捷构造：编号固定 <c>k1</c>。单机/测试够用，上线应该显式给编号。</summary>
+    public static TokenKeyRing Single(byte[] material) => new("k1", new TokenKey("k1", material));
+
+    public string IssuingKid { get; }
+
+    public int Count => _keys.Count;
+
+    public IReadOnlyCollection<string> Kids => _keys.Keys;
+
+    internal bool TryGet(string kid, out byte[] material) => _keys.TryGetValue(kid, out material!);
+}
+
+/// <summary>
+/// 自包含的防篡改令牌：<c>uid.expires.sid.iat.kid.HMAC-SHA256</c>。
 ///
 /// 存在的理由是「客户端声称自己是谁」这件事不能作为身份：
 /// 只凭 C2G_LoginRequest.account 映射出 uid，任何人发一个 account 就能冒充任何人。
@@ -31,13 +135,15 @@ public readonly record struct TokenClaims(long Uid, long SessionId, long IssuedA
 /// </summary>
 public sealed class SignedToken
 {
-    private readonly byte[] _key;
-    private readonly byte[][] _retiredKeys;
+    private readonly TokenKeyRing _ring;
     private readonly TimeSpan _clockSkew;
     private readonly TimeSpan _maxLifetime;
     private readonly IClock _clock;
     private readonly TokenRevocations _revocations;
 
+    /// <summary>
+    /// 单钥匙构造。编号是 <c>k1</c>；需要轮换请用 <see cref="SignedToken(TokenKeyRing, TimeSpan?, TimeSpan?, IClock?, TokenRevocations?)"/>。
+    /// </summary>
     /// <param name="key">HMAC 密钥。要求 32 字节：16 字节虽然够 HMAC-SHA256 用，但「够用」不等于「够强」。</param>
     /// <param name="clockSkew">
     /// 容忍的对端时钟漂移，默认 10 秒。别开大：宽限期的每一秒都是「已经过期的令牌还能用」的时长，
@@ -45,40 +151,30 @@ public sealed class SignedToken
     /// </param>
     /// <param name="maxLifetime">签发时允许的最远有效期，默认 7 天。防「签一个 100 年的令牌」这种自伤。</param>
     /// <param name="clock">时间源；不传用进程时钟。签发与验期都从这里读，测试可以整段推进时间。</param>
-    /// <param name="retiredKeys">
-    /// 轮换期间仍接受验签的旧密钥（只验签，绝不用来签发）。
-    /// 没有它，换密钥的那一刻所有在线玩家同时掉线 —— 于是轮换这件事就会一直往后拖，
-    /// 拖到密钥泄露那天才被迫做。有了它，步骤是：新密钥上线 + 旧密钥留在 retired →
-    /// 等令牌寿命过去 → 把 retired 清空。清空那一步才是真正关闭窗口。
-    /// </param>
+    /// <param name="revocations">吊销表；不传则自建一个同寿的。</param>
     public SignedToken(
         byte[] key,
         TimeSpan? clockSkew = null,
         TimeSpan? maxLifetime = null,
         IClock? clock = null,
-        IReadOnlyCollection<byte[]>? retiredKeys = null,
+        TokenRevocations? revocations = null)
+        : this(TokenKeyRing.Single(key), clockSkew, maxLifetime, clock, revocations)
+    {
+    }
+
+    /// <param name="ring">密钥环。签发用 <see cref="TokenKeyRing.IssuingKid"/>，验签按票里的编号查。</param>
+    /// <param name="clockSkew">容忍的对端时钟漂移，默认 10 秒。</param>
+    /// <param name="maxLifetime">签发时允许的最远有效期，默认 7 天。</param>
+    /// <param name="clock">时间源；不传用进程时钟。</param>
+    /// <param name="revocations">吊销表；不传则自建一个同寿的。</param>
+    public SignedToken(
+        TokenKeyRing ring,
+        TimeSpan? clockSkew = null,
+        TimeSpan? maxLifetime = null,
+        IClock? clock = null,
         TokenRevocations? revocations = null)
     {
-        if (key is null || key.Length < 32)
-            throw new ArgumentException("签名密钥至少 32 字节", nameof(key));
-        _key = key;
-        var retired = Array.Empty<byte[]>();
-        if (retiredKeys is not null && retiredKeys.Count != 0)
-        {
-            retired = new byte[retiredKeys.Count][];
-            var index = 0;
-            foreach (var oldKey in retiredKeys)
-            {
-                if (oldKey is null || oldKey.Length < 32)
-                    throw new ArgumentException("旧密钥同样至少 32 字节", nameof(retiredKeys));
-                // 旧密钥等于新密钥没有意义，还多一次验签开销；直接当配置错误
-                if (oldKey.AsSpan().SequenceEqual(key))
-                    throw new ArgumentException("旧密钥不能与当前密钥相同", nameof(retiredKeys));
-                retired[index++] = oldKey;
-            }
-        }
-        _retiredKeys = retired;
-
+        _ring = ring ?? throw new ArgumentNullException(nameof(ring));
         _clock = clock ?? SystemClock.Instance;
         _clockSkew = clockSkew ?? TimeSpan.FromSeconds(10);
         if (_clockSkew < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(clockSkew), "宽限期不能为负");
@@ -95,13 +191,16 @@ public sealed class SignedToken
     /// </summary>
     public TokenRevocations Revocations => _revocations;
 
+    /// <summary>当前用于签发的编号。运维确认「新钥匙生效了吗」看的就是它。</summary>
+    public string IssuingKid => _ring.IssuingKid;
+
     public static SignedToken CreateRandom(
         TimeSpan? clockSkew = null, TimeSpan? maxLifetime = null, IClock? clock = null,
-        IReadOnlyCollection<byte[]>? retiredKeys = null, TokenRevocations? revocations = null)
+        TokenRevocations? revocations = null)
     {
         var key = new byte[32];
         RandomNumberGenerator.Fill(key);
-        return new SignedToken(key, clockSkew, maxLifetime, clock, retiredKeys, revocations);
+        return new SignedToken(key, clockSkew, maxLifetime, clock, revocations);
     }
 
     /// <summary>签发登录票（<c>SessionId = 0</c>）：只能用一次性的换登录，不能用来续会话。</summary>
@@ -129,8 +228,10 @@ public sealed class SignedToken
         if (expiresAt - _clock.UtcNow > _maxLifetime)
             throw new ArgumentOutOfRangeException(nameof(expiresAt),
                 $"有效期超过上限（{_maxLifetime.TotalDays:0.#} 天），令牌不能比撤销机制活得久");
-        var payload = $"{uid}.{expiresAt.ToUnixTimeSeconds()}.{sessionId}.{_clock.UtcNow.ToUnixTimeSeconds()}";
-        return payload + "." + Sign(payload);
+        var kid = _ring.IssuingKid;
+        var payload = $"{uid}.{expiresAt.ToUnixTimeSeconds()}.{sessionId}.{_clock.UtcNow.ToUnixTimeSeconds()}.{kid}";
+        _ring.TryGet(kid, out var material);
+        return payload + "." + SignWith(material, payload);
     }
 
     /// <summary>验签 + 验期。失败返回 <c>default</c>，不区分原因：对端不需要知道是签名错还是过期。</summary>
@@ -138,35 +239,41 @@ public sealed class SignedToken
     {
         if (string.IsNullOrEmpty(token)) return default;
         var parts = token.Split('.');
-        // 五段是唯一合法形状。写成「四段的当作老票接受」就是在为一张没有签发时刻的
-        // 票留后门 —— 没有签发时刻就无法判定「这张票是不是封号之前签的」。
-        if (parts.Length != 5) return default;
+        // 六段是唯一合法形状：uid / expires / sid / iat / kid / mac。
+        // 这里刻意不留「五段的当作老票接受」的兼容：五段票没有编号，验签方只能把所有钥匙都试一遍，
+        // 那正是 kid 要消除的东西；而且一张没有编号的票永远删不掉对应的钥匙。
+        if (parts.Length != 6) return default;
         if (!long.TryParse(parts[0], out var uid) || uid <= 0) return default;
         if (!long.TryParse(parts[1], out var expiresUnix)) return default;
         if (!long.TryParse(parts[2], out var sessionId) || sessionId < 0) return default;
         if (!long.TryParse(parts[3], out var issuedUnix) || issuedUnix <= 0) return default;
 
-        var payload = parts[0] + "." + parts[1] + "." + parts[2] + "." + parts[3];
-        // 轮换窗口内旧密钥仍然认，但只用它验签：所有新签发的票一律用当前密钥
-        // 签名是最后一段：段数改变后这里必须跟着改，否则会拿 iat 当 mac 比（这正是本轮踩到的）
-        if (!SignatureMatches(_key, payload, parts[4]) && !AnyRetiredKeyMatches(payload, parts[4]))
+        var kid = parts[4];
+        // 编号不认识：可能是这台机器还没加载到新钥匙（配置没下发），也可能是伪造。
+        // 两种情况都只回报一个「无效」，但计数分开——前一种要立刻报警，否则表现为「刚轮换完就大面积掉线」。
+        if (!_ring.TryGet(kid, out var material))
+        {
+            NexTs.Diagnostics.NexTsTelemetry.TokenUnknownKid.Add(1);
             return default;
+        }
+
+        var payload = parts[0] + "." + parts[1] + "." + parts[2] + "." + parts[3] + "." + kid;
+        if (!SignatureMatches(material, payload, parts[5])) return default;
 
         var expiresAt = DateTimeOffset.FromUnixTimeSeconds(expiresUnix);
-        if (expiresAt + _clockSkew < _clock.UtcNow)
-            return default;
+        if (expiresAt + _clockSkew < _clock.UtcNow) return default;
         // 签发端的有效期上限，验签端必须独立再判一次：上限是「别签一张活过撤销机制的票」，
-        // 而轮换期间旧密钥仍在验签——只靠签发端守，等于把这条约束交给「签发代码没被改过」。
-        if (expiresAt - _clock.UtcNow > _maxLifetime + _clockSkew)
-            return default;
+        // 而轮换期间旧钥匙仍在验签——只靠签发端守，等于把这条约束交给「签发代码没被改过」。
+        if (expiresAt - _clock.UtcNow > _maxLifetime + _clockSkew) return default;
 
         var issuedAt = DateTimeOffset.FromUnixTimeSeconds(issuedUnix);
         // 声称自己被签在未来：只可能来自时钟被拨过或伪造，一律不认。
-        if (issuedAt - _clock.UtcNow > _clockSkew)
-            return default;
+        if (issuedAt - _clock.UtcNow > _clockSkew) return default;
         // 吊销闸放在验签、验期之后：顺序反了就会让一张签名无效的票先探到「这个 uid 被封了没」。
-        if (_revocations.IsRevoked(uid, issuedAt))
-            return default;
+        if (_revocations.IsRevoked(uid, issuedAt)) return default;
+
+        // 计数在全部检查通过之后：一张伪造票也把旧编号的计数顶上去，会让轮换收尾判断错方向。
+        NexTs.Diagnostics.NexTsTelemetry.TokenKidUsed.Add(1, new KeyValuePair<string, object?>("kid", kid));
 
         return new TokenClaims(uid, sessionId, issuedUnix);
     }
@@ -174,15 +281,6 @@ public sealed class SignedToken
     /// <summary>只要 uid 的那条路：登录票与会话票都算数。
     /// 需要区分两种票的调用方（续会话要校验会话 id）请用 <see cref="VerifyClaims"/>。</summary>
     public long Verify(string? token) => VerifyClaims(token).Uid;
-
-    private string Sign(string payload) => SignWith(_key, payload);
-
-    private bool AnyRetiredKeyMatches(string payload, string mac)
-    {
-        foreach (var retiredKey in _retiredKeys)
-            if (SignatureMatches(retiredKey, payload, mac)) return true;
-        return false;
-    }
 
     private static bool SignatureMatches(byte[] key, string payload, string mac)
     {

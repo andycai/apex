@@ -61,8 +61,9 @@ public static partial class SelfTestSuite
             var oldKey = new byte[32];
             for (int i = 0; i < 32; i++) oldKey[i] = (byte)(i + 7);
             var oldSigner = new SignedToken(oldKey, clock: retiredClock);
-            var rotated = new SignedToken(new byte[32], clock: retiredClock,
-                retiredKeys: new[] { oldKey }, revocations: oldSigner.Revocations);
+            var rotated = new SignedToken(
+                new TokenKeyRing("k2", new TokenKey("k1", oldKey), new TokenKey("k2", new byte[32])),
+                clock: retiredClock, revocations: oldSigner.Revocations);
             var oldToken = oldSigner.Issue(9101, retiredClock.UtcNow.AddHours(1));
             CheckEq("[44] 轮换期旧密钥的票先是通过的", rotated.VerifyClaims(oldToken).Uid, 9101L);
             oldSigner.Revocations.RevokeNow(9101);

@@ -764,6 +764,7 @@ public static partial class SelfTestSuite
         await BattleVerifyAsync();
         await CrossBattleAsync();
         await CrossServerAsync();
+        await DeviceKickAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         return _failures;

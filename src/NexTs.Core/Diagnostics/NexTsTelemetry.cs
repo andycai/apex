@@ -90,6 +90,40 @@ public static class NexTsTelemetry
         Meter.CreateCounter<long>("nexts.battle.mismatch", unit: "{battle}",
             description: "客户端上报的战斗摘要与服务端重算不一致的场次");
 
+    /// <summary>
+    /// 审计写入失败的次数。
+    /// <para>
+    /// 正常恒 0。它非 0 的含义很具体：「有运维动作没有留下记录」。
+    /// 因为审计是只追加的不能让运维动作等它，所以失败只能计数而不能回滚。
+    /// </para>
+    /// </summary>
+    public static readonly Counter<long> AuditFailed =
+        Meter.CreateCounter<long>("nexts.audit.failed", unit: "{entry}",
+            description: "审计落地失败的条数（非 0 表示有运维动作没有被记录下来）");
+
+    /// <summary>
+    /// 每个密钥编号验过的票数（标签 <c>kid</c>）。
+    /// <para>
+    /// 轮换能不能收尾就看它：旧编号归零 = 再没有存量票是它签的，可以删钥匙。
+    /// 没有这个计数，旧钥匙只能“永远先留着”，而那等于从未轮换过。
+    /// 只在全部验签/验期/吐销检查通过后计数——伪造票也把旧编号顶上去，会让收尾判断错方向。
+    /// </para>
+    /// </summary>
+    public static readonly Counter<long> TokenKidUsed =
+        Meter.CreateCounter<long>("nexts.token.kid_used", unit: "{token}",
+            description: "各密钥编号验过的票数；旧编号归零即可下线该密钥");
+
+    /// <summary>
+    /// 票里带的编号不在当前密钥环里的次数。
+    /// <para>
+    /// 这个数上一跳就该报警：它最常见的成因不是伪造，而是「刚轮换完，某台机器没收到新配置」，
+    /// 表现就是那片玩家突然全部登不上。当成伪造来看，排查会往安全方向跑偏。
+    /// </para>
+    /// </summary>
+    public static readonly Counter<long> TokenUnknownKid =
+        Meter.CreateCounter<long>("nexts.token.unknown_kid", unit: "{token}",
+            description: "票里的密钥编号不在当前密钥环里的次数（轮换后配置未下发会表现为大面积掉线）");
+
     /// <summary>开一条 handler 跟踪。没有监听者时返回 null，调用方必须判空。</summary>
     public static Activity? StartHandler(int msgId, long uid)
     {

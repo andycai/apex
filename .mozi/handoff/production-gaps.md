@@ -152,9 +152,11 @@
 2. **吊销表是进程内内存表**（`src/NexTs.Core/Security/TokenRevocations.cs`）：重启即遗忘，
    被封的账号在重启后拿封号前签的票还能进。完成条件：吊销记录落 Mongo（或 Redis）后
    重启仍拒绝，且过期条目有清理与测试。
-3. **没有运营触发路径**：`RevokeIssuedBefore` 目前只被自测调用，框架里没有任何管理消息能吊销
-   一个账号。完成条件：一条带权限闸（`admin`）与审计日志的吊销指令，且自测里断言
-   「非 admin 调它是 403」。
+3. **运营触发路径只做到框架层**：`ServerHost.KickDeviceAsync`（踢设备 + 写审计）与
+   `TokenRevocations.RevokeDevice` / `RevokeNow` 都有了、也有 `[82]` 19 条断言，
+   但**没有一条带权限闸（`admin`）的管理消息**把它们接上去，所以现在只有代码调用、没有运营后台入口。
+   完成条件：一条 `rpc_req` 的 GM 指令（`MessagePermissions` 要求 `admin`）、
+   它调 `KickDeviceAsync` + `RevokeDevice`、自测里断言「非 admin 调它是 403」且审计里留下操作者 uid。
 4. **TLS 默认关闭**（`src/NexTs.Transport.Tcp/TlsServerOptions.cs`）：唯一理由是已发出去的
    客户端还没有 TLS 能力，一旦默认打开会让它们全部连不上。这是迁移问题，不是省事——
    完成条件：客户端支持 TLS 后把默认值改成「必须显式声明明文」，并给迁移期开关一个到期时间。

@@ -165,20 +165,27 @@ public static partial class SelfTestSuite
         var before = new SignedToken(oldKey);
         var tokenFromOldKey = before.IssueSession(7001, DateTimeOffset.UtcNow.AddHours(1), 5);
 
-        var duringRotation = new SignedToken(newKey, retiredKeys: new[] { oldKey });
+        // 轮换的第 1 步：加一把新钥匙，把签发指过去。旧钥匙留在环里，旧票才验得过。
+        var ringDuringRotation = new TokenKeyRing("k2", new TokenKey("k1", oldKey), new TokenKey("k2", newKey));
+        var duringRotation = new SignedToken(ringDuringRotation);
         CheckEq("[39] 轮换期间旧密钥签的票仍然认",
             duringRotation.VerifyClaims(tokenFromOldKey).Uid, 7001L);
+        CheckEq("[39] 签发已经指向新编号", duringRotation.IssuingKid, "k2");
 
         var tokenFromNewKey = duringRotation.IssueSession(7002, DateTimeOffset.UtcNow.AddHours(1), 6);
         CheckEq("[39] 新密钥签发的票同时生效",
             duringRotation.VerifyClaims(tokenFromNewKey).Uid, 7002L);
+        // 编号进令牌：新票必须自己说是 k2 签的，否则「轮换」只是多了一把能验签的钥匙
+        CheckEq("[39] 新票里带着新编号", tokenFromNewKey.Split('.')[4], "k2");
+        CheckEq("[39] 旧票里带着旧编号", tokenFromOldKey.Split('.')[4], "k1");
 
-        // 新票必须用新密钥签：否则「轮换」只是多了一个能验签的钥匙，签发还在用旧的那把
-        Check("[39] 轮换期间签发的票不再被旧密钥接受",
+        // 旧密钥的那台机器没有新钥匙：它认不出 k2，必须明确拒绝而不是"试试别的钥匙"
+        Check("[39] 没有新钥匙的节点认不出新票（不是悄悄放行）",
             new SignedToken(oldKey).VerifyClaims(tokenFromNewKey).Uid == 0);
 
-        var afterRotation = new SignedToken(newKey);
-        CheckEq("[39] 清空旧密钥后旧票立即失效",
+        // 轮换的第 2 步：旧编号的验签数归零后，把它从环里删掉
+        var afterRotation = new SignedToken(new TokenKeyRing("k2", new TokenKey("k2", newKey)));
+        CheckEq("[39] 删掉旧编号后旧票立即失效",
             afterRotation.VerifyClaims(tokenFromOldKey).Uid, 0L);
         CheckEq("[39] 新票在轮换结束后继续有效",
             afterRotation.VerifyClaims(tokenFromNewKey).Uid, 7002L);
@@ -189,34 +196,48 @@ public static partial class SelfTestSuite
             duringRotation.VerifyClaims(tampered).Uid, 0L);
 
         // 验签端必须独立再判一次有效期上限：只靠签端守，等于把「别签一张活过撤销机制的票」
-        // 交给「签发代码没被改过」。轮换窗口里旧密钥还在验签，一张 100 年的票能一直用下去。
-        // 形状必须是合法五段，否则「被拒」来自段数而不是有效期上限——判据就跑偏了
+        // 交给「签发代码没被改过」。轮换窗口里旧钥匙还在验签，一张 100 年的票能一直用下去。
+        // 形状必须是合法六段，否则「被拒」来自段数而不是有效期上限——判据就跑偏了
         var longPayload =
-            $"7003.{DateTimeOffset.UtcNow.AddYears(100).ToUnixTimeSeconds()}.7.{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+            $"7003.{DateTimeOffset.UtcNow.AddYears(100).ToUnixTimeSeconds()}.7.{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.k1";
         var longMac = Convert.ToBase64String(
                 HMACSHA256.HashData(oldKey, Encoding.UTF8.GetBytes(longPayload)))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         CheckEq("[39] 有效期超过上限的票即使签名正确也被拒",
             duringRotation.VerifyClaims(longPayload + "." + longMac).Uid, 0L);
 
-        // 四段 = 没有签发时刻的票：封号时无法判定它是不是封之前签的，所以整类不认
-        var five = tokenFromNewKey.Split('.');
-        CheckEq("[39] 四段老票被拒（去掉签发时刻，签名保持原样）",
-            duringRotation.VerifyClaims($"{five[0]}.{five[1]}.{five[2]}.{five[4]}").Uid, 0L);
+        // 五段 = 老格式，没有编号。没有编号就只能把所有钥匙都试一遍，正是 kid 要消除的东西，
+        // 而且这种票永远说不清是哪把钥匙签的——于是那把钥匙永远删不掉。
+        var six = tokenFromNewKey.Split('.');
+        CheckEq("[39] 五段老票被拒（去掉编号，签名保持原样）",
+            duringRotation.VerifyClaims($"{six[0]}.{six[1]}.{six[2]}.{six[3]}.{six[5]}").Uid, 0L);
         var fourPartMac = Convert.ToBase64String(
                 HMACSHA256.HashData(newKey, Encoding.UTF8.GetBytes("7004.9999999999.8")))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         CheckEq("[39] 签名正确的四段票也按形状拒",
             duringRotation.VerifyClaims($"7004.9999999999.8.{fourPartMac}").Uid, 0L);
 
+        // 未知编号要能被区分出来：它最常见的成因不是伪造，而是轮换后某台机器没收到新配置
+        CheckEq("[39] 编号不在环里明确拒绝", afterRotation.VerifyClaims(tokenFromOldKey).Uid, 0L);
+
         try
         {
-            _ = new SignedToken(newKey, retiredKeys: new[] { newKey });
-            Check("[39] 把当前密钥当旧密钥列会被拒绝", false);
+            _ = new TokenKeyRing("k2", new TokenKey("k1", oldKey), new TokenKey("k1", newKey));
+            Check("[39] 重复编号会被拒绝", false);
         }
         catch (ArgumentException)
         {
-            Check("[39] 把当前密钥当旧密钥列会被拒绝", true);
+            Check("[39] 重复编号会被拒绝", true);
+        }
+
+        try
+        {
+            _ = new TokenKeyRing("k9", new TokenKey("k1", oldKey));
+            Check("[39] 签发编号不在环里会被拒绝", false);
+        }
+        catch (ArgumentException)
+        {
+            Check("[39] 签发编号不在环里会被拒绝", true);
         }
 
         return Task.CompletedTask;
