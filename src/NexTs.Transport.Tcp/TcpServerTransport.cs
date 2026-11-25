@@ -21,12 +21,51 @@ public sealed class TcpServerTransport : ITransport
     private Task? _acceptLoop;
     private long _nextId;
 
+    /// <summary>
+    /// <c>listen</c> 的挂起连接队列长度。
+    ///
+    /// <para>
+    /// 默认的 512 是给「几千连接、逐步上涨」用的；<b>万连接级必须显式抬到
+    /// 目标连接数同量级</b>，而且要同时抬内核上限（Linux <c>net.core.somaxconn</c>，
+    /// macOS <c>kern.ipc.somaxconn</c>）。两边只抬一个没有用：内核取两者较小值。
+    /// </para>
+    /// <para>
+    /// 这个值设小的症状很隐蔽：不是「连不上」，而是**客户端 connect 在 SYN 队列里
+    /// 等到自己超时**，服务端日志一片正常。实测 2000 条并发连接、默认 backlog 与
+    /// macOS <c>somaxconn=128</c> 下，5 秒超时的批次会把 136 秒花在等内核上。
+    /// </para>
+    /// </summary>
+    public const int DefaultBacklog = 512;
+
     /// <param name="tls">null = 明文。生产部署必须给值，理由见 <see cref="TlsServerOptions"/>。</param>
-    public TcpServerTransport(IPAddress address, int port, TlsServerOptions? tls = null)
+    /// <param name="socketBufferBytes">
+    /// 已接受连接的收发缓冲区，0 = 用系统默认。
+    ///
+    /// <para>
+    /// 这不是吞吐旋钮，是<b>每连接的内核内存预算</b>。系统的默认缓冲区（Linux 常见
+    /// 128 KB 以上、按需自动调大）在几千条连接时就吃掉大量内核网络内存，而在
+    /// 手机游戏里一条闲置连接的实际需求只有几 KB。
+    /// </para>
+    /// <para>
+    /// 代价要写清楚：缓冲区就是滑动窗口的上限，压到 8 KB 之后单条连接的理论吞吐
+    /// 上限 ≈ 8 KB / RTT，公网 50 ms 下一秒最多 160 KB。所以它是给「大量弱连接」
+    /// 场景用的，不是万能调优，默认不动。
+    /// </para>
+    /// </param>
+    public TcpServerTransport(IPAddress address, int port, TlsServerOptions? tls = null, int backlog = DefaultBacklog, int socketBufferBytes = 0)
     {
+        if (backlog <= 0)
+            throw new ArgumentOutOfRangeException(nameof(backlog), backlog, "listen backlog 必须为正数");
+        if (socketBufferBytes < 0)
+            throw new ArgumentOutOfRangeException(nameof(socketBufferBytes), socketBufferBytes, "socket 缓冲区不能为负（0 = 用系统默认）");
         _endPoint = new IPEndPoint(address, port);
         _tls = tls;
+        _backlog = backlog;
+        _socketBufferBytes = socketBufferBytes;
     }
+
+    private readonly int _backlog;
+    private readonly int _socketBufferBytes;
 
     /// <summary>单次 accept 失败（EMFILE / ECONNABORTED 等）时抛出，供宿主记录；不影响继续接受连接。</summary>
     public event Action<Exception>? AcceptError;
@@ -46,7 +85,7 @@ public sealed class TcpServerTransport : ITransport
     {
         _stopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _listener = new TcpListener(_endPoint);
-        _listener.Start();
+        _listener.Start(_backlog);
         _acceptLoop = AcceptLoopAsync(_stopCts.Token);
         return Task.CompletedTask;
     }
@@ -89,6 +128,20 @@ public sealed class TcpServerTransport : ITransport
                 try { await Task.Delay(TimeSpan.FromMilliseconds(100), ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
                 continue;
+            }
+
+            // 必须在握手前设：缓冲区大小参与窗口协商，握手之后再改只影响本地缓冲。
+            if (_socketBufferBytes > 0)
+            {
+                try
+                {
+                    client.ReceiveBufferSize = _socketBufferBytes;
+                    client.SendBufferSize = _socketBufferBytes;
+                }
+                catch (SocketException)
+                {
+                    // 系统拒绝缩小缓冲（少数内核会忽略），不是致命问题：退回默认值而已。
+                }
             }
 
             long id = Interlocked.Increment(ref _nextId);

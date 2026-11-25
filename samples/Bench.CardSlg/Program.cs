@@ -47,6 +47,9 @@ internal static class Program
         if (cfg.AllocAttr)
             return await AllocAttr.RunAsync().ConfigureAwait(false) ? 0 : 1;
 
+        if (cfg.ConnBench > 0)
+            return await ConnBench.RunAsync(cfg.ConnBench, cfg.ConnHold).ConfigureAwait(false) ? 0 : 1;
+
         Console.WriteLine("== NexTs 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
         Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
@@ -461,6 +464,12 @@ internal sealed class BenchConfig
     /// <summary>开启 outbox（结算时多记一笔副作用）。用它跑「开 / 不开」两轮对比写放大。</summary>
     public bool Outbox { get; private init; }
 
+    /// <summary>大于 0 时只跑连接数标定（连接数 = 该值）。判据：全部建立、保持期零掉线、每连接 &lt; 64 KB。</summary>
+    public int ConnBench { get; private init; }
+
+    /// <summary>连接数标定里保持连接的秒数。</summary>
+    public int ConnHold { get; private init; } = 10;
+
     public static BenchConfig Parse(string[] args)
     {
         var cfg = new BenchConfig();
@@ -485,6 +494,8 @@ internal sealed class BenchConfig
                 case "--push-rate": cfg = cfg.With(pushRate: int.Parse(Value())); break;
                 case "--alloc-attr": cfg = cfg.With(allocAttr: true); break;
                 case "--outbox": cfg = cfg.With(outbox: true); break;
+                case "--conn-bench": cfg = cfg.With(connBench: int.Parse(Value())); break;
+                case "--conn-hold": cfg = cfg.With(connHold: int.Parse(Value())); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -497,7 +508,7 @@ internal sealed class BenchConfig
         int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
         bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null,
         int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null,
-        bool? outbox = null)
+        bool? outbox = null, int? connBench = null, int? connHold = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -516,6 +527,8 @@ internal sealed class BenchConfig
             PushRate = pushRate ?? PushRate,
             AllocAttr = allocAttr ?? AllocAttr,
             Outbox = outbox ?? Outbox,
+            ConnBench = connBench ?? ConnBench,
+            ConnHold = connHold ?? ConnHold,
         };
 }
 
