@@ -84,10 +84,11 @@ Lane B 第 4–6 周排的是 02#6 定时器 → 02#7 推送。**若卡牌部分
 | 02 | #5 遗留：落库失败汇总 | ✅ | 容器层聚合 `PersistError`/`PersistFailures`/`LastPersistError`，`[73]` 5 条 |
 | 03 | #9 位置透明预留 | ✅ | 4 接口 + 2 张所有权表在 `src/NexTs.Core/Distribution/`；架构规则第 7 条，`[74]` 13 条 |
 | 03 | #10 `IdemToken` | ✅ | 可选 8 字节帧头；跨连接重放 + RequestId 重写，`[75]` 28 条 |
-| 03 | #10 Redis 状态表 / #15 outbox / #17 混沌压测 | ⬜ | 未开工 |
+| 03 | #15 outbox | ✅ | 一笔一条文档 + `ExpectedVersion` 判生死；启动恢复绕回 Actor；`[76]` 23 条 |
+| 03 | #10 Redis 状态表 / #17 混沌压测 | ⬜ | 未开工 |
 | 04 | 确定性战斗内核 | ⬜ | 未开工 |
 
-提交：`d3cbfcf`（Plan 01）· `a713b4e`（#5）· `12cfce4`（#6）· `aafbc23`（#7）· `15d34e8`（脚本日志行修复）· `e30c4ac`（#11 + 基准测量修复）· `11d63ae`（#12–#14）· `bedc1d7`（#16）· `6bb6d02`（落库失败汇总）· `3bc5588`（Plan 03 #9）· 本次（#10 `IdemToken`）。
+提交：`d3cbfcf`（Plan 01）· `a713b4e`（#5）· `12cfce4`（#6）· `aafbc23`（#7）· `15d34e8`（脚本日志行修复）· `e30c4ac`（#11 + 基准测量修复）· `11d63ae`（#12–#14）· `bedc1d7`（#16）· `6bb6d02`（落库失败汇总）· `3bc5588`（Plan 03 #9）· `ea41f25`（#10 `IdemToken`）· 本次（#15 outbox）。
 
 > **测量史警告**：`alloc.sh` / `--load` 在本次修好之前，量的一直是**未认证拒绝路径**（`--serve` 打的是 `账号:密码`，`--load` 却当 ticket 用，登录回 `Error=TokenExpired` 而客户端只看 `RequestId` 就当作成功）。历史上所有 `760 B/帧`、`34 万 msg/s` 作废。现在 `alloc.sh` 会把「被限速」「被认证闸门拒掉」都当硬失败退出。
 

@@ -99,11 +99,26 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private Exception? _commitError;
     private StateConflictException? _flushConflict;
 
+    /// <summary>
+    /// 待投递的外部副作用。落库前写 outbox、落库后投递、投递成功后删记录。
+    /// 列表本身不入库（持久化在 outbox 集合里），所以它只是「本轮还没投完的」。
+    /// </summary>
+    private readonly List<OutboxOp> _pendingOps = new();
+
+    private readonly IOutboxStore? _outbox;
+    private readonly IOutboxSink? _outboxSink;
+
+    /// <summary>outbox 序号分配器。见 <see cref="NextOpSequence"/>。</summary>
+    private long _opSequence;
+
     public ActorId Id { get; }
     public DateTime LastActiveUtc { get; private set; }
 
     /// <summary>只给子类读；写入必须在 HandleAsync 内完成，避免外部并发改状态。</summary>
     protected TState State { get; private set; } = new();
+
+    /// <summary>宿主是否配置了 outbox。业务据此决定要不要登记副作用，避免在没配的宿主上抛错。</summary>
+    protected bool HasOutbox => _outbox is not null && _outboxSink is not null;
 
     /// <summary>真 = 本次激活用的是 <see cref="OnCreateDefault"/> 的默认值（库里没有这份状态）。</summary>
     protected bool IsNewState => _isNewState;
@@ -120,11 +135,20 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         TimeSpan? persistInterval = null,
         TimeSpan? askTimeout = null,
         int mailboxCapacity = DefaultMailboxCapacity,
-        ITimerScheduler? timers = null)
+        ITimerScheduler? timers = null,
+        IOutboxStore? outbox = null,
+        IOutboxSink? outboxSink = null)
     {
         Id = id;
         _repository = repository;
         _timers = timers;
+        // 只配一半比不配更糟：业务以为副作用会投出去，实际永远躺在内存列表里。
+        if ((outbox is null) != (outboxSink is null))
+            throw new ArgumentException(
+                "outbox 的存储与投递端必须同时配置或同时省略", nameof(outbox));
+        _outbox = outbox;
+        _outboxSink = outboxSink;
+        _opSequence = clock.UtcNow.UtcTicks;
         // 构造期就把「仓储支持增量写、但状态类型没实现分区」这种错配挡住。
         // 放运行期的话，症状是「配置了增量写却一直没有效果」，没有任何报错。
         _partitioned = repository as IPartitionedStateRepository<TState>;
@@ -302,6 +326,137 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     }
 
     /// <summary>
+    /// 把待投递的副作用写进 outbox，然后写状态。
+    ///
+    /// <para>
+    /// 顺序不可颠倒：先写 outbox 再写状态，崩溃的两种结果都安全——
+    /// 「outbox 写了、状态没写」时恢复会因版本没到而丢弃这笔（操作从未发生）；
+    /// 「状态写了、记录没删」时恢复会重放一笔（消费端按 OpId 去重）。
+    /// 反过来先写状态，则「状态写了、outbox 没写」会永久丢掉一笔副作用，且无从发现。
+    /// </para>
+    /// </summary>
+    private async ValueTask<long> PersistAsync(CancellationToken ct)
+    {
+        if (_pendingOps.Count > 0 && _outbox is not null)
+            await _outbox.SaveAsync(Id, _pendingOps, ct).ConfigureAwait(false);
+
+        return await WriteStateAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 状态已经落库，把副作用投出去。**失败不上抛**：状态是好的，把 Actor 因为
+    /// 「邮件服务暂时不通」判死，等于用一次下游抖动换一次数据不确定。
+    /// 失败的那笔留在列表里，下一轮落库时重投；进程挂了则由启动恢复接手。
+    /// </summary>
+    private async ValueTask ApplyOutboxAsync(CancellationToken ct)
+    {
+        if (_outbox is null || _outboxSink is null) return;
+
+        // 倒序删除：RemoveAt 会让后面的元素前移，正序会跳过下一个。
+        for (int i = _pendingOps.Count - 1; i >= 0; i--)
+        {
+            var op = _pendingOps[i];
+            if (!await TryApplyAsync(op, ct).ConfigureAwait(false)) continue;
+            _pendingOps.RemoveAt(i);
+        }
+    }
+
+    /// <summary>投一笔并删记录。返回 true 表示可以把它从待投递列表里去掉。</summary>
+    private async ValueTask<bool> TryApplyAsync(OutboxOp op, CancellationToken ct)
+    {
+        try
+        {
+            await _outboxSink!.ApplyAsync(op, ct).ConfigureAwait(false);
+            NexTsTelemetry.OutboxApplied.Add(1);
+        }
+        catch (Exception ex)
+        {
+            op.Attempts++;
+            op.LastError = ex.Message;
+            NexTsTelemetry.OutboxFailed.Add(1);
+            OnOutboxError(op, ex);
+            return false;
+        }
+
+        try
+        {
+            await _outbox!.DeleteAsync(Id, op.Id, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // 删不掉就留着：重启后重放一次，消费端按 OpId 去重。
+            // 这里**不能**把它从列表里去掉——去掉等于「投过但永远标记不了」，而恢复扫描会看到它。
+            op.LastError = ex.Message;
+            OnOutboxError(op, ex);
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 登记一笔外部副作用，返回它的身份。下一次落库会先写 outbox 再写状态，
+    /// 落库成功后立刻投递。
+    /// </summary>
+    /// <exception cref="InvalidOperationException">宿主没配置 outbox。</exception>
+    protected OutboxOp EnqueueOutbox(string kind, byte[] payload)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(kind);
+        if (_outbox is null || _outboxSink is null)
+            throw new InvalidOperationException(
+                $"Actor {Id} 没有配置 outbox：宿主构造 ActorBase 时必须同时传入 IOutboxStore 与 IOutboxSink");
+
+        var op = new OutboxOp
+        {
+            Id = new OpId(Id.ToString(), NextOpSequence()),
+            Kind = kind,
+            Payload = payload ?? Array.Empty<byte>(),
+            // 「这次操作属于哪一版状态」：本次落库之后的版本号。见 OutboxOp.ExpectedVersion。
+            ExpectedVersion = _version + 1,
+            CreatedUtc = _clock.UtcNow.UtcDateTime,
+        };
+        _pendingOps.Add(op);
+        return op;
+    }
+
+    /// <summary>
+    /// 分配 outbox 序号：起点是时钟 tick，且严格单调。
+    ///
+    /// <para>
+    /// 用 tick 而不是「从 1 开始数」：序号不落库，重启后从 1 重新数就会与库里残留的
+    /// pending 记录撞号，消费端把新操作当成重复丢掉——静默少发一封邮件。
+    /// 用 CAS 循环而不是单纯 <c>Interlocked.Increment</c>：<see cref="ManualClock"/> 下
+    /// tick 不动（测试里时间只在 <c>Advance</c> 时前进），同时钟内连开两笔也要拿到不同号。
+    /// </para>
+    /// </summary>
+    private long NextOpSequence()
+    {
+        long ticks = _clock.UtcNow.UtcTicks;
+        while (true)
+        {
+            long current = Volatile.Read(ref _opSequence);
+            long next = Math.Max(ticks, current + 1);
+            if (Interlocked.CompareExchange(ref _opSequence, next, current) == current) return next;
+        }
+    }
+
+    /// <summary>把序号推高，避免与刚恢复的记录撞号。</summary>
+    private void BumpOpSequence(long sequence)
+    {
+        while (true)
+        {
+            long current = Volatile.Read(ref _opSequence);
+            if (sequence <= current) return;
+            if (Interlocked.CompareExchange(ref _opSequence, sequence + 1, current) == current) return;
+        }
+    }
+
+    /// <summary>
+    /// 投递失败（下游不可用）。默认什么也不做：副作用仍会重试，日志噪音留给宿主决定。
+    /// </summary>
+    protected virtual void OnOutboxError(OutboxOp op, Exception ex) { }
+
+    /// <summary>
     /// 立刻落库，不等下一次定时 flush。**经济类操作必须在回包之前调用它。**
     ///
     /// 为什么不能只 MarkDirty：默认定时落库是 5 秒一轮，客户端收到成功响应时数据还在内存里。
@@ -321,10 +476,11 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         var activity = NexTsTelemetry.StartPersist(typeof(TState).Name, Id.ToString());
         try
         {
-            _version = await WriteStateAsync(ct).ConfigureAwait(false);
+            _version = await PersistAsync(ct).ConfigureAwait(false);
             MarkPersisted();
             _lastPersistError = null;
             RecordPersist(startedAt, "ok");
+            await ApplyOutboxAsync(ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -389,6 +545,12 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                     // 定时器走独立钩子而不是塞进 HandleAsync：业务的 switch 分支里
                     // 混进一个框架类型，会让每个 actor 都要写一条自己不该关心的 case，
                     // 而漏写的 symptom 是运行期抛「未知 Actor 消息」。
+                    if (item is TellItem { Message: OutboxReplay replay })
+                    {
+                        await ApplyReplayedAsync(replay, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
                     if (item is TellItem { Message: TimerFired fired })
                     {
                         await OnTimerAsync(fired, ct).ConfigureAwait(false);
@@ -456,10 +618,11 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         var activity = NexTsTelemetry.StartPersist(typeof(TState).Name, Id.ToString());
         try
         {
-            _version = await WriteStateAsync(ct).ConfigureAwait(false);
+            _version = await PersistAsync(ct).ConfigureAwait(false);
             MarkPersisted();
             _lastPersistError = null;
             RecordPersist(startedAt, "ok");
+            await ApplyOutboxAsync(ct).ConfigureAwait(false);
         }
         catch (StateConflictException ex)
         {
@@ -477,6 +640,31 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         finally
         {
             activity?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 启动恢复：库里残留的待投递记录，由属主决定生死。
+    /// 判据是 <see cref="OutboxOp.ExpectedVersion"/> 与当前状态版本——
+    /// 状态没落库说明那笔操作从未发生，直接删掉，绝不可补发。
+    /// </summary>
+    private async ValueTask ApplyReplayedAsync(OutboxReplay replay, CancellationToken ct)
+    {
+        if (_outbox is null || _outboxSink is null) return;
+
+        foreach (var op in replay.Ops)
+        {
+            BumpOpSequence(op.Id.Sequence);
+
+            if (_version < op.ExpectedVersion)
+            {
+                NexTsTelemetry.OutboxDiscarded.Add(1);
+                await _outbox.DeleteAsync(Id, op.Id, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            if (await TryApplyAsync(op, ct).ConfigureAwait(false))
+                _pendingOps.Remove(op);
         }
     }
 

@@ -16,8 +16,11 @@ public sealed class PlayerActor : ActorBase<PlayerState>
         IClock clock,
         TimeSpan? persistInterval = null,
         int mailboxCapacity = DefaultMailboxCapacity,
-        ITimerScheduler? timers = null)
-        : base(id, repository, clock, persistInterval, mailboxCapacity: mailboxCapacity, timers: timers)
+        ITimerScheduler? timers = null,
+        IOutboxStore? outbox = null,
+        IOutboxSink? outboxSink = null)
+        : base(id, repository, clock, persistInterval, mailboxCapacity: mailboxCapacity, timers: timers,
+               outbox: outbox, outboxSink: outboxSink)
     {
         _uid = long.Parse(id.Key);
         _clock = clock;
@@ -58,6 +61,10 @@ public sealed class PlayerActor : ActorBase<PlayerState>
                 State.Coins += add.Delta;
                 if (add.IdemKey.Length != 0) Remember(add.IdemKey, State.Coins);
                 MarkDirty();
+                // 流水是 Actor 状态之外的一笔写：分区化之后它和余额不在同一个文档里，
+                // 中途崩就可能「钱扣了、流水没了」。登记成 outbox 记录，落库后投递、崩溃后重放。
+                // 没配 outbox 的宿主（自测里的最小替身）不登记——EnqueueOutbox 会明确抛错。
+                EnqueueLedgerOp(add.Delta);
                 // 落库失败让异常穿到 handler：客户端拿到 500 而不是一个只存在于内存的余额。
                 await CommitAsync(ct).ConfigureAwait(false);
                 return new CoinsDto(State.Coins);
@@ -71,6 +78,16 @@ public sealed class PlayerActor : ActorBase<PlayerState>
             default:
                 throw new InvalidOperationException($"未知 Actor 消息: {message.GetType().Name}");
         }
+    }
+
+    /// <summary>流水副作用的种类名，消费端据此分派。</summary>
+    public const string LedgerOpKind = "ledger.append";
+
+    /// <summary>登记一笔流水。载荷是给人看的文本，真实项目换 protobuf 即可，框架不解释它。</summary>
+    private void EnqueueLedgerOp(long delta)
+    {
+        if (!HasOutbox) return;
+        EnqueueOutbox(LedgerOpKind, System.Text.Encoding.UTF8.GetBytes($"{State.Uid}|{delta}|{State.Coins}"));
     }
 
     /// <summary>

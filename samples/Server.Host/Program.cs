@@ -186,12 +186,24 @@ internal static class Program
         // 闭包捕获的是变量不是值，而工厂只在第一条消息到达时才读它——那时下面已经赋好值了。
         TimerService? timers = null;
 
+        // outbox 与状态分开存：它记录的是「状态落库之后还要做什么」，应用完就删，
+        // 读写模式与状态文档完全不同（恢复时是一次全局扫描）。没配 Mongo 时退回内存实现——
+        // 那时进程一挂就什么都没了，测试环境可以接受，生产不行。
+        IOutboxStore outboxStore = mongo is null
+            ? new InMemoryOutboxStore()
+            : MongoOutboxStore.Create(new MongoOptions { ConnectionString = mongo });
+        if (outboxStore is MongoOutboxStore mongoOutbox)
+            await mongoOutbox.EnsureIndexesAsync().ConfigureAwait(false);
+        var ledgerSink = new DemoLedgerSink();
+
         var options = new ServerOptions
         {
             MaxUnauthenticatedConnections = maxUnauthenticated,
             MessagesPerSecondPerConnection = messagesPerSecond,
             RpcTimeout = TimeSpan.FromSeconds(2),
-            ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200), timers: timers),
+            ActorFactory = (id, clock) => new PlayerActor(
+                id, repository, clock, TimeSpan.FromMilliseconds(200), timers: timers,
+                outbox: outboxStore, outboxSink: ledgerSink),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
@@ -224,6 +236,10 @@ internal static class Program
             options.Clock);
         timers.Error += ex => Console.WriteLine($"[timer-error] {ex.GetType().Name}: {ex.Message}");
         await timers.RecoverAsync().ConfigureAwait(false);
+        // 恢复必须在开门之前，理由与定时器相同：晚于它，同一个玩家可能先处理了新请求，
+        // 而上一轮没投完的副作用排在新请求后面。
+        int outboxRecovered = await OutboxRecovery.ReplayAsync(outboxStore, server.Actors!).ConfigureAwait(false);
+        Console.WriteLine($"[outbox] 恢复 {outboxRecovered} 个属主，存储 = {(mongo is null ? "InMemory" : "MongoDB")}");
         Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {(mongo is null ? "InMemory" : "MongoDB")}");
         _ = timers.RunAsync();
 

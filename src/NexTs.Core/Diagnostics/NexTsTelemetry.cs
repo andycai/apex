@@ -67,6 +67,16 @@ public static class NexTsTelemetry
         Meter.CreateCounter<long>("nexts.push.dropped", unit: "{frame}",
             description: "出站推送队列满而被丢弃的帧数（连接还在，只是跟不上）");
 
+    public static readonly Counter<long> OutboxApplied = Meter.CreateCounter<long>(
+        "nexts.outbox.applied", unit: "{op}", description: "外部副作用投递成功并删掉记录的笔数");
+
+    public static readonly Counter<long> OutboxFailed = Meter.CreateCounter<long>(
+        "nexts.outbox.failed", unit: "{op}", description: "外部副作用投递失败、留待重试的笔数");
+
+    public static readonly Counter<long> OutboxDiscarded = Meter.CreateCounter<long>(
+        "nexts.outbox.discarded", unit: "{op}",
+        description: "恢复时因状态版本没到而丢弃的笔数（写 outbox 后崩溃，那笔操作从未发生）");
+
     public static readonly Counter<long> PersistFailures =
         Meter.CreateCounter<long>("nexts.actor.persist_failures", unit: "{failure}",
             description: "后台落库失败次数（内存状态可能已领先于库，数据正在丢）");

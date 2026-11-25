@@ -196,6 +196,35 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 
 **风险**：outbox 让写入变成 2–3 倍往返。必须配合 Plan 02 的 `bulkWrite` 合并，否则写放大治理白做。压测要给出"开 outbox 前后"的写入字节与延迟对比。
 
+#### 实施记录（已完成 2026-11-25，提交 `6e0d1a4`；写放大对比未做）
+
+落在 `src/NexTs.Core/Persistence/Outbox.cs`、`src/NexTs.Persistence.Mongo/MongoOutboxStore.cs`、`src/NexTs.Core/Actors/Actor.cs`、`samples/Demo.Server/{PlayerActor,DemoLedgerSink}.cs`。
+
+**方案与计划原文不同的地方，以及为什么**：
+
+| 计划原文 | 实际做法 | 为什么 |
+| --- | --- | --- |
+| outbox 记录写「`ops[]` 数组 + status」 | 一笔一条文档，`_id = {owner}#{序号}`，**没有 status 字段** | 「已应用」的表示方式是「记录被删掉」。多一个 status 就多一个「已应用但没标完」的中间态，而那个状态要靠人判断 |
+| 先写 outbox，再按分区写，最后标 `done` | 先写 outbox（带 `ExpectedVersion = 当前版本 + 1`），再写状态，成功后立即投递并删记录 | 状态版本就是「这笔操作真的发生了」的凭据。崩溃在「写了 outbox、没写状态」时，恢复会因为版本没到而丢弃——这条判据比 status 字段更难写错 |
+| 恢复由启动扫描器直接重放 | 扫描器把 pending 按属主**投回 Actor**（`OutboxReplay` 消息），由 Actor 比对版本 | 状态版本的权威是 Actor 实例（它刚从库里读出来）。让扫描器自己再读一遍状态文档，就多了一处「以为版本是几」的副本，而这正是 outbox 要消除的东西 |
+| 消费端按 `OpId` 去重 | 同左，且框架侧提供 `DemoLedgerSink` 的计数断言 | 「至少投一次」的正确性全押在消费端。自测里必须能看见「同一笔投了两次、只生效一次」 |
+
+**`OutboxOp` 的关键字段**：`Id`（`{owner}#{序号}`，同时是 `_id`）、`Kind`（消费端分派）、`Payload`（`byte[]`，框架不解释）、`ExpectedVersion`（崩溃恢复时的生死判据）、`CreatedUtc`、`Attempts`/`LastError`（诊断）。
+
+**序号分配**：`OpId.Sequence` 起点是当前时钟 tick，CAS 循环保证严格单调。**不能用「从 1 开始数」**——序号不落库，重启后从 1 重新数会与库里残留的 pending 撞号，消费端把新操作当重复丢掉（静默少发一封邮件）。恢复时还会把序号推到已见最大值之上。
+
+**投递失败不上抛**：状态是好的，因为「邮件服务暂时不通」把 Actor 判死，等于用一次下游抖动换一次数据不确定。失败的那笔留在 `_pendingOps` 里，下一轮落库重投。
+
+**三个异步计数器**（`NexTsTelemetry`）：`nexts.outbox.applied` / `nexts.outbox.failed` / `nexts.outbox.discarded`。第三个尤其重要——它的正常值应该恒为 0，一旦上升就说明「写了 outbox 之后、写状态之前」在崩。
+
+**自测 `[76]` 23 条**（`tests/NexTs.SelfTest/SelfTestOutbox.cs`）分四组：
+- 存储：写入读回 / 顺序按序号 / 同 id 覆盖不追加 / 删除 / 重复删除幂等 / 超限拒绝 / **恰好等于上限放行**（边界，否则「上限 1、实际 1 笔」会永远起不来）/ 只配存储不配投递端在构造期被拒。
+- 成功路径：加币落地 / 副作用投一次 / 记录删掉 / 载荷带余额 / 去重后只一份 / **投递失败不影响回包** / 投递失败留记录。
+- 崩溃恢复：下游全程挂 → 记录留存 → 换新 Actor 实例（版本从库里读回 1）→ 重放 → 补投一次 → 记录清空 → 载荷是当初那笔 → **同一笔重复投递只生效一次**。
+- 反向：记录写了但状态没落库（`ExpectedVersion = 5`，实际版本 0）→ **不投递**，但记录必须删掉。
+
+**未完成**：① 跨 actor 合批 `bulkWrite`（当前是「每个 actor 每轮一次 bulkWrite」，跨 actor 未合批）；② **开 outbox 前后的写入字节与延迟对比没有测**——这是本条的验收判据，需要一次带 `--partitioned` 的基准跑两轮（配 outbox / 不配）。
+
 ### 3.4 #17 混沌与万连接压测（M，1.5 周）
 
 - 单节点 2 万连接标定：fd 上限（`ulimit -n`）、`net.core.somaxconn`、`tcp_max_syn_backlog`、每个连接的服务端内存占用（`Session` + `Channel` + `ArrayPool` 租借量）。
@@ -212,7 +241,7 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 | #9 位置透明预留 | M / 1 周 | 预留变提前实现——必须靠"CI 里没有多进程部署"来约束 |
 | #10 `IdemToken` 帧格式 | M / 3 天 | 已完成。可选帧头，老客户端包体不变；帧格式变更仍需客户端同步发版 |
 | #10 跨实例状态表（Redis） | L / 1.5–2 周 | 首次引入 Redis 依赖；未开工 |
-| #15 outbox | M / 1 周 | 2–3 倍写放大，与 Plan 02 bulkWrite 强耦合 |
+| #15 outbox | M / 1 周 | 已完成（写放大对比待补，跨 actor 合批未做） |
 | #17 混沌压测 | M / 1.5 周 | 2 万连接受 OS 参数限制，不能只在代码里"支持" |
 
 **出口判断**：判据 1–7 全绿。判据 3（跨服战双进程）是这份计划的核心交付；判据 4（跨服服挂掉不影响本地）是"结果回源"取舍是否成立的唯一证明。
