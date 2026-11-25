@@ -42,11 +42,29 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
 
     public string Table => _table;
 
+    /// <summary>
+    /// Native AOT 下的分区体序列化元数据来源，语义与
+    /// <see cref="InMemoryStateRepository{TState}.DefaultTypeInfo"/> 一致：宿主在创建仓储之前赋值一次。
+    ///
+    /// <para>
+    /// 为什么要 <see cref="JsonSerializerOptions"/> 而不是单个 <c>JsonTypeInfo</c>：分区体类型是
+    /// <c>TState.BodyTypeOf(partition)</c> 在运行时给出的（固定分区几个、部队分区每队一个），
+    /// 编译期拿不到完整类型集。source-gen 上下文的 <c>Options</c> 自带 resolver，
+    /// 交给 <c>JsonSerializer.SerializeToUtf8Bytes(value, type, options)</c> 就不会走反射。
+    /// </para>
+    /// </summary>
+    public static JsonSerializerOptions? DefaultJsonOptions { get; set; }
+
+    private readonly JsonSerializerOptions? _jsonOptions;
+
+    private JsonSerializerOptions? JsonOptions => _jsonOptions ?? DefaultJsonOptions;
+
     public MySqlPartitionedStateRepository(MySqlOptions options, TState? shapeSample = null,
-        string? tableName = null)
+        string? tableName = null, JsonSerializerOptions? jsonOptions = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        MySqlAotGuard.Ensure();
+        _jsonOptions = jsonOptions;
+        MySqlAotGuard.RequireJsonOptions(typeof(TState).Name, JsonOptions);
         _connectionString = MySqlSession.ConnectionString(options);
         _table = tableName is null ? MySqlSchema.PartitionTable(options) : MySqlSchema.Identifier(tableName);
         _operationTimeout = options.OperationTimeout;
@@ -54,6 +72,26 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
         if (_shapeSample.Partitions.Count == 0)
             throw new ArgumentException($"{typeof(TState).Name} 的 Partitions 为空：分区状态至少要有一个分区");
         VerifyShapeAtStartup();
+    }
+
+    /// <summary>
+    /// 分区体 → JSON 字节。有 resolver 就绝不走反射：AOT 下反射重载会直接抛
+    /// <c>Reflection-based serialization has been disabled</c>，而且是在 Actor 提交路径上抛。
+    /// </summary>
+    private byte[] SerializeBody(object body, Type type)
+    {
+        var json = JsonOptions;
+        return json is null
+            ? JsonSerializer.SerializeToUtf8Bytes(body, type)
+            : JsonSerializer.SerializeToUtf8Bytes(body, type, json);
+    }
+
+    private object? DeserializeBody(byte[] bytes, Type type)
+    {
+        var json = JsonOptions;
+        return json is null
+            ? JsonSerializer.Deserialize(bytes, type)
+            : JsonSerializer.Deserialize(bytes, type, json);
     }
 
     /// <summary>建表，必须在第一次读写之前调。分区表是所有 kind 共用的。</summary>
@@ -77,7 +115,7 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
             object? body = _shapeSample.BodyOf(partition);
             try
             {
-                _ = JsonSerializer.SerializeToUtf8Bytes(body, _shapeSample.BodyTypeOf(partition));
+                _ = SerializeBody(body, _shapeSample.BodyTypeOf(partition));
             }
             catch (Exception ex)
             {
@@ -119,7 +157,7 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
             if (rowVersion > version) version = rowVersion;
 
             var partition = StatePartition.Named(name);
-            var body = JsonSerializer.Deserialize(bytes, state.BodyTypeOf(partition))
+            var body = DeserializeBody(bytes, state.BodyTypeOf(partition))
                 ?? throw new InvalidOperationException(
                     $"状态 {key} 的分区「{name}」快照是 JSON null，无法反序列化");
             state.MergeBody(partition, body);
@@ -148,7 +186,7 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
 
         foreach (var partition in dirty)
         {
-            var body = JsonSerializer.SerializeToUtf8Bytes(
+            var body = SerializeBody(
                 state.BodyOf(partition) ?? throw new InvalidOperationException(
                     $"{typeof(TState).Name} 的分区「{partition.Name}」BodyOf 返回 null")
                 , state.BodyTypeOf(partition));
@@ -212,7 +250,7 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
 
                 foreach (var partition in write.Dirty)
                 {
-                    var body = JsonSerializer.SerializeToUtf8Bytes(
+                    var body = SerializeBody(
                         write.State.BodyOf(partition) ?? throw new InvalidOperationException(
                             $"{typeof(TState).Name} 的分区「{partition.Name}」BodyOf 返回 null"),
                         write.State.BodyTypeOf(partition));

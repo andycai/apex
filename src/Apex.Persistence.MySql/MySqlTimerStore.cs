@@ -29,7 +29,6 @@ public sealed class MySqlTimerStore : ITimerStore
     public MySqlTimerStore(MySqlOptions options, string? tableName = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        MySqlAotGuard.Ensure();
         _connectionString = MySqlSession.ConnectionString(options);
         _table = tableName is null ? MySqlSchema.TimerTable(options) : MySqlSchema.Identifier(tableName);
         _operationTimeout = options.OperationTimeout;

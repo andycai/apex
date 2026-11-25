@@ -26,7 +26,6 @@ public sealed class MySqlAuditSink : IAuditSink
     public MySqlAuditSink(MySqlOptions options, string? tableName = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        MySqlAotGuard.Ensure();
         _connectionString = MySqlSession.ConnectionString(options);
         _table = tableName is null ? MySqlSchema.AuditTable(options) : MySqlSchema.Identifier(tableName);
         _operationTimeout = options.OperationTimeout;

@@ -52,7 +52,7 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
         JsonTypeInfo<TState>? typeInfo = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        if (typeInfo is null) MySqlAotGuard.Ensure();
+        MySqlAotGuard.RequireTypeInfo(typeof(TState).Name, typeInfo ?? DefaultTypeInfo);
         _connectionString = MySqlSession.ConnectionString(options);
         _table = tableName is null
             ? MySqlSchema.StateTable(options, typeof(TState).Name)
@@ -61,14 +61,33 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
         _typeInfo = typeInfo;
     }
 
+    /// <summary>
+    /// Native AOT 下必须由宿主（或探针）在创建仓储之前交进来一次，语义与
+    /// <see cref="InMemoryStateRepository{TState}.DefaultTypeInfo"/> 完全一致。
+    ///
+    /// <para>
+    /// 没有它时走的是反射式 <c>JsonSerializer.SerializeToUtf8Bytes(state)</c>，AOT 下每次落库都抛
+    /// <c>Reflection-based serialization has been disabled</c>——而且是在 Actor 提交路径上抛。
+    /// 这条不是驱动的要求，是我们自己的序列化要求：<c>MySqlConnector</c> 本身在 AOT 下能用，
+    /// 实验证据见 <c>scripts/aot.sh</c> 的 MySQL 段。
+    /// </para>
+    /// </summary>
+    public static JsonTypeInfo<TState>? DefaultTypeInfo { get; set; }
+
+    // 延到用时才解析：静态属性通常在宿主 Main 的第一行赋值，而仓储可能在更早的静态初始化里就被造出来
+    private JsonTypeInfo<TState>? TypeInfo => _typeInfo ?? DefaultTypeInfo;
+
     /// <summary>建表。<b>必须在第一次 <see cref="LoadAsync"/> 之前调</b>：MySQL 不会像 Mongo 那样凭空造表。</summary>
     public Task CreateSchemaAsync(CancellationToken ct = default)
         => MySqlSchema.ExecuteAsync(_connectionString, MySqlSchema.StateDdl(_table), ct);
 
     private byte[] Serialize(TState state)
-        => _typeInfo is null
+    {
+        var typeInfo = TypeInfo;
+        return typeInfo is null
             ? JsonSerializer.SerializeToUtf8Bytes(state)
-            : JsonSerializer.SerializeToUtf8Bytes(state, _typeInfo);
+            : JsonSerializer.SerializeToUtf8Bytes(state, typeInfo);
+    }
 
     public async Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
@@ -85,9 +104,10 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
 
         var bytes = (byte[])reader.GetValue(0);
         var version = reader.GetInt64(1);
-        var state = _typeInfo is null
+        var typeInfo = TypeInfo;
+        var state = typeInfo is null
             ? JsonSerializer.Deserialize<TState>(bytes)
-            : JsonSerializer.Deserialize(bytes, _typeInfo);
+            : JsonSerializer.Deserialize(bytes, typeInfo);
 
         // 空快照（列 NOT NULL 但内容可以是 "null"）与「没有这行」是两件事：前者是坏数据，宁可炸
         if (state is null)

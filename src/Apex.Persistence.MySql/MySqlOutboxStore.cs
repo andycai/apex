@@ -30,7 +30,6 @@ public sealed class MySqlOutboxStore : IOutboxStore
     public MySqlOutboxStore(MySqlOptions options, string? tableName = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        MySqlAotGuard.Ensure();
         _connectionString = MySqlSession.ConnectionString(options);
         _table = tableName is null ? MySqlSchema.OutboxTable(options) : MySqlSchema.Identifier(tableName);
         _operationTimeout = options.OperationTimeout;
