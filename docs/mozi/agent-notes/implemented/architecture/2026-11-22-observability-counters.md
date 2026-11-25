@@ -26,13 +26,13 @@
 2. 计数在 `ServerMetrics` 里做：`TryOpen(maxConnections)` 把「+1 并判断是否超限」
    放进同一次原子操作 —— 分开写会让多条连接同时看到同一个空位（原实现用
    `Interlocked.Increment` + 比较，是同一类问题的变体）。
-3. `/healthz` 只放 `samples/Server.Host`，不进 `NexTs.Core`：端口、路径、JSON 形状是宿主
+3. `/healthz` 只放 `samples/Server.Host`，不进 `Apex.Core`：端口、路径、JSON 形状是宿主
    的决定，库不该替宿主选 HTTP 服务器。探针起不来只打一行日志，不让游戏服跟着起不来。
 4. 客户端每 10 秒一行 `[Net] stats`，`Closed` 不打；`StatsIntervalSeconds = 0` 关掉。
 
 ## 曾考虑的替代方案
 
-**把 `/healthz` 做成 `NexTs.Core` 的 `ServerOptions.HealthPort`。**
+**把 `/healthz` 做成 `Apex.Core` 的 `ServerOptions.HealthPort`。**
 放弃了：库一旦自带 HTTP 监听，就要面对端口、TLS、认证、限流的一整套决定，
 而样例宿主三行代码就够。等真的出现第二个宿主需要它，再抬进库。
 

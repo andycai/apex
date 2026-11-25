@@ -1,7 +1,7 @@
 # 重发去重的键选 RequestId，而不是幂等键或消息体哈希
 
 - 日期：2026-11-21
-- 状态：已落地（`src/NexTs.Core/Sessions/RequestDeduplicator.cs`、`ServerHost.ProcessAsync`）
+- 状态：已落地（`src/Apex.Core/Sessions/RequestDeduplicator.cs`、`ServerHost.ProcessAsync`）
 - 触发：体检清单 C4「无幂等」，与 B2 的重连语义一起处理
 
 ## 问题

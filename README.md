@@ -1,4 +1,4 @@
-# NexTs v3
+# Apex v3
 
 C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反射全部搬到编译期。**
 
@@ -36,21 +36,21 @@ tools/
   check_arch.py                   架构边界：依赖方向 / 队列 / 时间源 / 零反射 / 所有权（7 条，src + samples）
   gen_msgid.py                    给 TS / Go 出常量，`--csharp DIR` 给 Unity 客户端出 MsgIds.cs / MsgMeta.cs
   gen_proto.sh                    多端 descriptor / csharp 生成
-src/NexTs.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator
-  NexTsGenerator.cs              符号采集 + 诊断编排
+src/Apex.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator
+  ApexGenerator.cs              符号采集 + 诊断编排
   ContractSpec.cs                proto 注释 / json 交叉校验
-  TopologySpec.cs                topology.json 解析（归属歧义 -> NXT013）
+  TopologySpec.cs                topology.json 解析（归属歧义 -> APX013）
   CodeEmitter.cs                 7 个 g.cs 的文本产出
-  Diagnostics.cs                 NXT000~NXT013
-src/NexTs.Core/                  零 NuGet 依赖
+  Diagnostics.cs                 APX000~APX013
+src/Apex.Core/                  零 NuGet 依赖
   Protocol/  Transport/  Routing/  Rpc/  Sessions/
   Server/  HotReload/  Actors/  Persistence/
-src/NexTs.Protobuf/              唯一引用 Google.Protobuf
-src/NexTs.Persistence.Mongo/     唯一引用 MongoDB.Driver
-src/NexTs.Transport.Tcp/         最小 TCP 传输（裸字节流）
-src/NexTs.Transport.WebSocket/   最小 WebSocket 传输（HttpListener 握手，不引 ASP.NET）
-src/NexTs.Transport.Kcp/         KCP over UDP（kcp2k，浏览器与小游戏之外的弱网链路）
-src/NexTs.Transport.Composite/   把多条传输挂到同一个 host（一套会话表，跨传输推送）
+src/Apex.Protobuf/              唯一引用 Google.Protobuf
+src/Apex.Persistence.Mongo/     唯一引用 MongoDB.Driver
+src/Apex.Transport.Tcp/         最小 TCP 传输（裸字节流）
+src/Apex.Transport.WebSocket/   最小 WebSocket 传输（HttpListener 握手，不引 ASP.NET）
+src/Apex.Transport.Kcp/         KCP over UDP（kcp2k，浏览器与小游戏之外的弱网链路）
+src/Apex.Transport.Composite/   把多条传输挂到同一个 host（一套会话表，跨传输推送）
 samples/Server.Host/             完整装配 + 端到端自测
   Program.cs                     装配、断言出口与需要主服务器的用例（[0]–[17] [26]）
   SelfTestRateLimit.cs           过载与限速：[19] [22] [24]
@@ -73,7 +73,7 @@ message ChatPush { string text = 1; }
 ```json
 {
   "contract_version": 1,
-  "constants_namespace": "NexTs.Demo",
+  "constants_namespace": "Apex.Demo",
   "ranges": { "System": [10000, 10999], "Login": [11000, 11999], "Demo": [18000, 18999] },
   "ids": { "C2G_LoginRequest": 11001, "G2C_LoginResponse": 11002, "ChatPush": 18001 },
   "kinds": {
@@ -107,27 +107,27 @@ json 管编号与语义（`ids` + `kinds` + `ranges`），`.proto` 只管形状�
 
 ### 登录契约的所有权在游戏端
 
-`C2G_LoginRequest` / `G2C_LoginResponse` / `ErrorCode` 是游戏（`next` 仓库）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 会逐项比对：消息字段形状、枚举值，以及号表里的号值、角色（`kind`）与应答号（`resp`）；单独检出 `nexts` 时它明确打印 skip 并给原因。这是「配错不会让任何东西变红，只会让请求超时」的对策。
+`C2G_LoginRequest` / `G2C_LoginResponse` / `ErrorCode` 是游戏（`next` 仓库）的产品契约，本仓库是对端副本。两仓并列检出时 `check_contract.py` 会逐项比对：消息字段形状、枚举值，以及号表里的号值、角色（`kind`）与应答号（`resp`）；单独检出 `apex` 时它明确打印 skip 并给原因。这是「配错不会让任何东西变红，只会让请求超时」的对策。
 
 | 诊断 | 含义 |
 |---|---|
-| NXT000 | csproj 没配 `<AdditionalFiles>`，契约文件没喂给生成器 |
-| NXT001 | 号表的 `ids` 里有这条消息，但 `kinds` 没声明（或 kind 取值不在 `rpc_req/rpc_resp/notify/push/internal` 内） |
-| NXT002 | proto 里有 message，但 `msg_id.json` 没分配编号 |
-| NXT003 | `msg_id.json` 里的名字在 proto 中不存在（热更消息要写进 `extra`） |
-| NXT004 | MsgId 重复 |
-| NXT005 | `rpc_req` 的 `resp` 缺填写、指向号表里不存在的消息，或指向的消息 kind 不是 `rpc_resp` |
-| NXT006 | handler 的 MsgId 未登记在契约里 |
-| NXT007 | handler 没继承 `MessageHandlerBase<...>` |
-| **NXT008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
-| NXT010 | 同一 MsgId 被两个 handler 标注 |
-| NXT011 | handler 未 `sealed`（warning） |
-| NXT012 | 热更模块缺无参构造 |
-| NXT013 | `topology.json` 缺失或结构非法（无归属条目 / kind 重复归属 / `local.zone` 不存在） |
-| NXT014 | MsgId 不属于任何声明的号段（新号段要先去 `ranges` 里加） |
-| NXT015 | 号段之间重叠（同一编号会有两个归属） |
-| NXT016 | message 名在多个 `.proto` 里重复定义 |
-| NXT017 | `csharp_namespace` 不一致（号表与 proto option、或两个 proto 之间） |
+| APX000 | csproj 没配 `<AdditionalFiles>`，契约文件没喂给生成器 |
+| APX001 | 号表的 `ids` 里有这条消息，但 `kinds` 没声明（或 kind 取值不在 `rpc_req/rpc_resp/notify/push/internal` 内） |
+| APX002 | proto 里有 message，但 `msg_id.json` 没分配编号 |
+| APX003 | `msg_id.json` 里的名字在 proto 中不存在（热更消息要写进 `extra`） |
+| APX004 | MsgId 重复 |
+| APX005 | `rpc_req` 的 `resp` 缺填写、指向号表里不存在的消息，或指向的消息 kind 不是 `rpc_resp` |
+| APX006 | handler 的 MsgId 未登记在契约里 |
+| APX007 | handler 没继承 `MessageHandlerBase<...>` |
+| **APX008** | **handler 的 `TReq`/`TResp` 与契约不符** ← ② 的核心 |
+| APX010 | 同一 MsgId 被两个 handler 标注 |
+| APX011 | handler 未 `sealed`（warning） |
+| APX012 | 热更模块缺无参构造 |
+| APX013 | `topology.json` 缺失或结构非法（无归属条目 / kind 重复归属 / `local.zone` 不存在） |
+| APX014 | MsgId 不属于任何声明的号段（新号段要先去 `ranges` 里加） |
+| APX015 | 号段之间重叠（同一编号会有两个归属） |
+| APX016 | message 名在多个 `.proto` 里重复定义 |
+| APX017 | `csharp_namespace` 不一致（号表与 proto option、或两个 proto 之间） |
 
 只有 Python 的环境先跑契约校验（构建需要 .NET 8+ SDK）：
 
@@ -229,7 +229,7 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 ## 上生产前要补的清单
 
 - TLS（WS/KCP 通道仍明文，见下）；账号体系对接（当前 `SignedToken` 只验证签名与有效期，由外部认证服务签发令牌）
-- 令牌吊销：**已实现**按账号 + 按 `(uid, 设备)` 的签发时刻截止线（`src/NexTs.Core/Security/TokenRevocations.cs`），
+- 令牌吊销：**已实现**按账号 + 按 `(uid, 设备)` 的签发时刻截止线（`src/Apex.Core/Security/TokenRevocations.cs`），
   以及 `kid` 密钥环轮换（`TokenKeyRing`，六段票 `uid.expires.sid.iat.kid.mac`）。缺的是：
   吊销表仍是**进程内内存表**（重启即遗忘），且没有「带权限闸的管理消息」触发它——
   目前只有框架 API（`ServerHost.KickDeviceAsync` + `RevokeDevice`）和审计记录
@@ -241,13 +241,13 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 - Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），分片状态已按 `Kind` 分集合 + 按变更频率分区
   （写放大 270 KB → 0.74 KB / actor / 5s）；仍需补的是写关注级别、跨 actor 合批 `bulkWrite`、归档
 - Actor 迁移仍未做（`ActorSystem` 是进程内容器）；**跨服调用与跨服战仲裁已有**
-  （`src/NexTs.CrossServer`：HMAC 握手 + 幂等键 + 结果回源），但没有自动迁移与所有权转移
+  （`src/Apex.CrossServer`：HMAC 握手 + 幂等键 + 结果回源），但没有自动迁移与所有权转移
 - 服务间内部 RPC：超时/失败语义已有（失败返回 `Error` 不抛、断链立即失败在飞请求），
   熔断与重试退避仍未做；OpenTelemetry 打点已有出口（`Meter` / `ActivitySource` / `/metrics`），接 exporter 需宿主自行装配
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
 - 去重：单实例内是内存表（键 `(Uid, ConnectionId, MsgId, RequestId)`，带幂等键时是 `(Uid, MsgId, IdemToken)`）；
   多实例部署时重发落到另一台机器仍会执行两次（详见[多实例部署（当前不支持）](#多实例部署当前不支持)）
-- 观测面已有：`Meter "NexTs"` 十余个仪器、`ActivitySource "NexTs"`、`/metrics`、`ILogSink`，
+- 观测面已有：`Meter "Apex"` 十余个仪器、`ActivitySource "Apex"`、`/metrics`、`ILogSink`，
   以及 `Error`（程序缺陷）/ `Notice`（预期拒绝）双通道；缺的是把指标接进监控与告警规则
 
 ## 多实例部署（当前不支持）
@@ -277,8 +277,8 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 
 ## 验证
 
-一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build NexTs.sln` → 端到端自测 → 仓储实测）。
-第 5 步需要一个真 mongod（`NEXTS_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
+一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build Apex.sln` → 端到端自测 → 仓储实测）。
+第 5 步需要一个真 mongod（`APEX_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
 已实测覆盖（`samples/Server.Host` 自测 `[0]`–`[84]`，约 700 条）：契约元数据与 proto 对齐、粘包/半包拆帧、

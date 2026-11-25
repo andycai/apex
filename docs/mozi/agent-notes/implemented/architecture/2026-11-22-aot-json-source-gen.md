@@ -23,7 +23,7 @@ Native AOT 会把反射式 `System.Text.Json` 关掉（`JsonSerializerIsReflecti
 [actor player:22473] InvalidOperationException: Reflection-based serialization has been disabled for this application.
 [error] InvalidOperationException: Actor player:22473 提交失败，内存与库可能已不一致，已停止服务（等待从库重载）
 Unhandled Exception: System.OperationCanceledException: The operation was canceled.
-   at NexTs.Demo.Program.<Main>(String[] args)
+   at Apex.Demo.Program.<Main>(String[] args)
 ```
 
 失败方式值得记下来：它不是「启动时说一句不支持」，而是在**每一次 Actor 提交**上抛，

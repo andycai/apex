@@ -1,4 +1,4 @@
-# NexTs 生产化缺口清单（本轮未取证项）
+# Apex 生产化缺口清单（本轮未取证项）
 
 本轮交付的三片（经济幂等、入站字节预算、权限/密钥轮换）只覆盖了「逻辑正确」。下面两项是
 把它们放到真实流量与真实故障下仍然会漏的地方，**本轮没有取得证据**，因此不能当作已具备
@@ -14,19 +14,19 @@
 
 现状（读代码得出，未跑压测）：
 
-- 连接一建立就占一个名额：`src/NexTs.Core/Server/ServerHost.cs:230` 在 `OnConnected` 里
+- 连接一建立就占一个名额：`src/Apex.Core/Server/ServerHost.cs:230` 在 `OnConnected` 里
   `Interlocked.Increment(ref _connectionCount) > MaxConnections` 就拒连，而认证发生在之后
   （`ServerHost.cs:308` 的认证闸门）。也就是说 1024 个「连上就沉默」的 socket 就能把在线
   玩家挡在门外，且不违反任何一条现有断言。
 - 没有「未认证连接存活上限」：`Session` 只在收到帧时判断是否已认证，从未按时间判断。
   握手完成后一直不发登录的连接可以永久占位（KCP 层同理，见下条）。
-- KCP 层连上限都没有：`src/NexTs.Transport.Kcp/KcpServerTransport.cs:43` 的
+- KCP 层连上限都没有：`src/Apex.Transport.Kcp/KcpServerTransport.cs:43` 的
   `ConcurrentDictionary<int, KcpConnection> _connections` 只增不减，`MaxConnections` 在
   `ServerHost` 那层才拦，而 KCP 的对端状态、发送窗口、`PumpLoop`（每 2ms 遍历全部连接，
   见 `KcpServerTransport.cs:119-125`）是按连接计的。握手前（CONNECT 到达、还没发任何业务帧）
   的资源开销没有闸门。
-- 半包：`src/NexTs.Core/Protocol/Frame.cs` 的 `FrameAssembler` 有 `MaxBufferBytes` 上限
-  （超限即抛，由传输层断连，见 `src/NexTs.Transport.Tcp/TcpServerTransport.cs:130`），所以
+- 半包：`src/Apex.Core/Protocol/Frame.cs` 的 `FrameAssembler` 有 `MaxBufferBytes` 上限
+  （超限即抛，由传输层断连，见 `src/Apex.Transport.Tcp/TcpServerTransport.cs:130`），所以
   单连接半包不会无限吃内存；但没有「半包停留时长」概念——一个每 30 秒发 1 字节的连接可以
   永远停在半个帧上而不触发任何上限。
 - 慢发送：出站侧有字节预算（`KcpServerTransport.cs:48` `MaxQueuedBytes = 8MB`、
@@ -57,7 +57,7 @@
 现状：
 
 - 真 Mongo 只证明了单进程、单库、无故障的读写与幂等（`samples/Server.Host/MongoProbe.cs`，
-  库名 `nexts_probe`，跑法 `scripts/verify_mongo.sh`）。**没有**验证：主从切换、写关注等级
+  库名 `apex_probe`，跑法 `scripts/verify_mongo.sh`）。**没有**验证：主从切换、写关注等级
   （WriteConcern/ReadConcern 与 `CommitAsync` 的语义是否匹配）、网络分区下的
   `StateConflictException` 重试、`SaveAsync` 部分成功（写入成功但客户端超时）时的行为。
   经济幂等账本 `PlayerState.AppliedOps`（上限 1024 条 + 120s 时间窗，`samples/Server.Host/Domain.cs`）在
@@ -97,7 +97,7 @@
   所以「一次请求在服务端造多少垃圾」约 0.85KB，其余是同进程测量自带的（监视线程采样、
   堆测量、两侧抢同一批核）。仍未验：Mongo 存储路径下的每帧分配、以及入站大包（>几 KB）
   时的分配——现在的负载只有加币与读数两种小帧。
-- 没有监控与告警出口：`NexTs.Core` 只暴露 `Notice`、`PersistError` 两个事件和
+- 没有监控与告警出口：`Apex.Core` 只暴露 `Notice`、`PersistError` 两个事件和
   `ConnectionCount`/`OrphanResponseCount` 之类的属性（`ServerHost`、`Session`、`NetSession`），
   没有指标快照结构、没有 /healthz、没有告警规则。经济提交失败（`IActor.CommitError`）、
   入站溢出（`SessionOverflowReason`）、权限拒绝（[38] 的 Notice）现在都只是日志文本。
@@ -149,7 +149,7 @@
    完成条件：WS 走 `https://` 前缀 + 系统证书绑定后 `[45]` 同款端到端用例跑通；KCP 是 UDP、
    套不上 TLS，要么经内网 TLS 中继（部署侧），要么在 `ITransport` 之上加 AEAD 帧
    （会话密钥 + 递增序号抗重放），并各有一条「篡改/重放被拒」的自测。
-2. **吊销表是进程内内存表**（`src/NexTs.Core/Security/TokenRevocations.cs`）：重启即遗忘，
+2. **吊销表是进程内内存表**（`src/Apex.Core/Security/TokenRevocations.cs`）：重启即遗忘，
    被封的账号在重启后拿封号前签的票还能进。完成条件：吊销记录落 Mongo（或 Redis）后
    重启仍拒绝，且过期条目有清理与测试。
 3. **运营触发路径只做到框架层**：`ServerHost.KickDeviceAsync`（踢设备 + 写审计）与
@@ -157,10 +157,10 @@
    但**没有一条带权限闸（`admin`）的管理消息**把它们接上去，所以现在只有代码调用、没有运营后台入口。
    完成条件：一条 `rpc_req` 的 GM 指令（`MessagePermissions` 要求 `admin`）、
    它调 `KickDeviceAsync` + `RevokeDevice`、自测里断言「非 admin 调它是 403」且审计里留下操作者 uid。
-4. **TLS 默认关闭**（`src/NexTs.Transport.Tcp/TlsServerOptions.cs`）：唯一理由是已发出去的
+4. **TLS 默认关闭**（`src/Apex.Transport.Tcp/TlsServerOptions.cs`）：唯一理由是已发出去的
    客户端还没有 TLS 能力，一旦默认打开会让它们全部连不上。这是迁移问题，不是省事——
    完成条件：客户端支持 TLS 后把默认值改成「必须显式声明明文」，并给迁移期开关一个到期时间。
-5. **证书是单个静态证书**（`--tls` 只读 `NEXTS_TLS_PFX`）：到期即全站连不上，也没有轮换窗口。
+5. **证书是单个静态证书**（`--tls` 只读 `APEX_TLS_PFX`）：到期即全站连不上，也没有轮换窗口。
    完成条件：双证书热切换 + 到期前告警。
 
 ## 结论

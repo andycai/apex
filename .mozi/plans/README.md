@@ -5,7 +5,7 @@
 
 | 计划 | 覆盖项 | 规模 | 前置 |
 |---|---|---|---|
-| [01 可信地基与真实基准](./01-foundation.md) | #1 提交门与截止语义 · #2 真实基准 · #3 抽 `NexTs.Hosting` · #4 观测面 | 3–4 周 | 无 |
+| [01 可信地基与真实基准](./01-foundation.md) | #1 提交门与截止语义 · #2 真实基准 · #3 抽 `Apex.Hosting` · #4 观测面 | 3–4 周 | 无 |
 | [02 状态、时间与推送](./02-state-time-push.md) | #5 状态分片 · #6 持久定时器 · #7 推送分组 · #11–#14 Session 热路径（合并） · #16 契约配额 | 4–6 周 | Plan 01 |
 | [03 跨服一致性](./03-cross-server.md) | #9 位置透明（预留，不拆进程） · #10 跨实例状态表 · #15 outbox · #17 混沌压测 | 5–8 周 | Plan 01+02 |
 | [04 战斗内核与交付边界](./04-battle-and-delivery.md) | #12 确定性战斗内核 · #8 跨仓版本边界 · #19 安全补强 · #18 IL2CPP | 4–6 周 | 无（可立即并行） |
@@ -29,11 +29,11 @@ Plan 01 ──> Plan 02 ──> Plan 03
 
 | 热点文件 | 行数 | 谁要改 |
 | --- | --- | --- |
-| `src/NexTs.Core/Actors/Actor.cs` | 352 | 02 #5 分区 · 02 #6 定时器 · 03 #15 outbox |
-| `src/NexTs.Core/Sessions/Session.cs` | 410 | 01 #1 `InFlightSince` · 02 #11–14 · 03 `IdemToken` 解析 |
-| `src/NexTs.Core/Protocol/Frame.cs` | 182 | 02 #14 `Compressed` · 03 `HasIdemToken` |
-| `src/NexTs.Core/Server/ServerHost.cs` | 770 | 01 #1 截止语义 · 01 #3 抽宿主 · 02 新 options |
-| `src/NexTs.Persistence.Mongo/MongoStateRepository.cs` | 184 | 02 #5 分区 · 03 outbox 存储 |
+| `src/Apex.Core/Actors/Actor.cs` | 352 | 02 #5 分区 · 02 #6 定时器 · 03 #15 outbox |
+| `src/Apex.Core/Sessions/Session.cs` | 410 | 01 #1 `InFlightSince` · 02 #11–14 · 03 `IdemToken` 解析 |
+| `src/Apex.Core/Protocol/Frame.cs` | 182 | 02 #14 `Compressed` · 03 `HasIdemToken` |
+| `src/Apex.Core/Server/ServerHost.cs` | 770 | 01 #1 截止语义 · 01 #3 抽宿主 · 02 新 options |
+| `src/Apex.Persistence.Mongo/MongoStateRepository.cs` | 184 | 02 #5 分区 · 03 outbox 存储 |
 
 Plan 04 与其余三份**零文件重叠**（新工程 `src/NextBattle.Core` + `TokenRevocations.cs` + 打包），只有一条单向耦合：它的单场重算耗时是 Plan 03 容量估算的输入。
 
@@ -70,7 +70,7 @@ Lane B 第 4–6 周排的是 02#6 定时器 → 02#7 推送。**若卡牌部分
 | 计划 | 项 | 状态 | 实测 |
 |---|---|---|---|
 | 01 | #1 提交门 | ✅ | `verify.sh` 10 连跑全绿；自测 425 PASS |
-| 01 | #3 抽 `NexTs.Hosting` | ✅ | `samples/Server.Host` 7507 → 291 行 |
+| 01 | #3 抽 `Apex.Hosting` | ✅ | `samples/Server.Host` 7507 → 291 行 |
 | 01 | #4 观测面 | ✅ | `[68]` 8 条；零 NuGet |
 | 01 | #2 真实基准 | ✅ | 4444 msg/s，p99 11.85ms，落库 270.69 KB/actor/5s（**改造前**） |
 | 02 | #5 状态分片 | ✅ | **0.74 KB/actor/5s（降 366×）、0.30 MB/s**、p99 25.65ms |
@@ -83,8 +83,8 @@ Lane B 第 4–6 周排的是 02#6 定时器 → 02#7 推送。**若卡牌部分
 | 02 | #16 契约配额 | ✅ | 契约声明 `quota` → `MsgMeta.Quotas`，429 语义 `[72]` 9 条 |
 | 02 | #5 遗留：落库失败汇总 | ✅ | 容器层聚合 `PersistError`/`PersistFailures`/`LastPersistError`，`[73]` 5 条 |
 | 02 | #5 遗留：跨 Actor 合批写 | ✅ | `IPartitionedStateBatchWriter` + `StateWriteBatcher`（Actor 层让出批票）；**落库往返 114/s → 42/s（降 63%）**、写放大不变、p99 **594 → 101 ms**；`[85]` 21 条钉住四个实测缺陷 |
-| 03 | #9 位置透明预留 | ✅ | 4 接口 + 2 张所有权表在 `src/NexTs.Core/Distribution/`；架构规则第 7 条，`[74]` 13 条 |
-| 03 | #9 跨服通道（真连通） | ✅ | 新工程 `src/NexTs.CrossServer` + `TcpLink`；HMAC 握手、链路复用、断链即刻失败；`[80]` 20 条，含「跨服服死掉本地照常回包」（判据 4） |
+| 03 | #9 位置透明预留 | ✅ | 4 接口 + 2 张所有权表在 `src/Apex.Core/Distribution/`；架构规则第 7 条，`[74]` 13 条 |
+| 03 | #9 跨服通道（真连通） | ✅ | 新工程 `src/Apex.CrossServer` + `TcpLink`；HMAC 握手、链路复用、断链即刻失败；`[80]` 20 条，含「跨服服死掉本地照常回包」（判据 4） |
 | 03 | #10 `IdemToken` | ✅ | 可选 8 字节帧头；跨连接重放 + RequestId 重写，`[75]` 28 条 |
 | 03 | #15 outbox | ✅ | 一笔一条文档 + `ExpectedVersion` 判生死；启动恢复绕回 Actor；`[76]` 23 条；开/不开对比均摊 **9 B/请求**、状态写放大不变 |
 | 03 | #17 连接标定 | ✅ | 每连接 **20.2 KB**；macOS 5000 为平台上限（内核 mbuf，不是应用层），Linux 2 万待标定 |
@@ -92,7 +92,7 @@ Lane B 第 4–6 周排的是 02#6 定时器 → 02#7 推送。**若卡牌部分
 | 03 | #9 跨服战（判据 3） | ✅ | 录像编解码 + 两个真 `ServerHost` + 一个仲裁节点：仲裁摘要与两端逐位相同、结果回源各自落库、重发不双倍；`[81]` 24 条。顺手修掉跨服节点把「已完成的空应答」永久报成「正在处理中」的真缺陷 |
 | 03 | #10 Redis 状态表 / 杀进程压测 | ⬜ | 未开工 |
 | 04 | 确定性战斗内核 | ✅ 核心 | `src/NextBattle.Core` Q16.16 定点 + 自研 PRNG，零依赖、`netstandard2.1`；**12 单位一场 p99 0.036ms**（单核 ≈2.8 万场/s）；`[78]` 29 条，其中「同输入 100 次摘要逐字节相同」 |
-| 04 | 战斗上报协议（种子 + 输入流 + 摘要） | ✅ | 帧契约 18015–18018 + `BattleTicketStore`（服务端发种子、票兑换一次即作废）+ `nexts.battle.mismatch` 仪器；`[79]` 30 条，含重放 409 / 篡改 422 / 畸形 400 |
+| 04 | 战斗上报协议（种子 + 输入流 + 摘要） | ✅ | 帧契约 18015–18018 + `BattleTicketStore`（服务端发种子、票兑换一次即作废）+ `apex.battle.mismatch` 仪器；`[79]` 30 条，含重放 409 / 篡改 422 / 畸形 400 |
 | 04 | 安全补强：`kid` 密钥环 + 设备级踢人 + 只追加审计 | ✅ 框架层 | 令牌六段 `uid.expires.sid.iat.kid.mac` + `TokenKeyRing`；`TokenRevocations.RevokeDevice` + `ServerHost.KickDeviceAsync` + `AuditLog`/`MongoAuditSink`；`[82]` 19 条。**缺**：带 `admin` 权限闸的管理消息、吊销表落库 |
 | 04 | 战斗黄金向量（跨平台钉住点） | ✅ 框架侧 | `src/NextBattle.Core/BattleVectors.cs` 6 条固定向量 + `battle-vectors.gold.txt`；`verify.sh` **7/7 步**逐字节 `diff`（规则改动必须升 `BattleSetup.Version` 并同步 gold） |
 | 04 | 跨仓版本边界 #8 | 🟡 框架侧 | 根 `Directory.Build.props` 单一版本源 + 分析器进 `analyzers/dotnet/cs`；`scripts/pack.sh` 出 **13 个包**并只用 nupkg 编临时工程跑通（`AddCoinsReq=18004`、拓扑、战斗摘要全对）。**业务仓未换** |

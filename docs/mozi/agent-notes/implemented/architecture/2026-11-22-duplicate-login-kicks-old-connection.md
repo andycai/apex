@@ -21,7 +21,7 @@
 
 1. `ServerOptions.KickDuplicateLogins`（默认关）：打开后同账号再次登录会踢掉旧连接。
 2. `ServerOptions.DuplicateLoginNotice`（`Func<long, Frame>`）：顶号时先推给旧连接的那一帧。
-   由宿主提供，因为 `G2C_LoginPush` 属于契约层（proto），`NexTs.Core` 不认识业务消息。
+   由宿主提供，因为 `G2C_LoginPush` 属于契约层（proto），`Apex.Core` 不认识业务消息。
    样例宿主接成 `G2C_LoginPush { Error = ERROR_CODE_KICKED }`；留空则只断不推。
 3. 次序在 `KickDuplicateLoginAsync` 里被固定：推送（失败只记 `Error`）→ `Detach`（摘出会话表、
    解绑 uid、归还名额）→ `Connection.Close()`。
@@ -39,7 +39,7 @@
 所以踢不踢必须是显式的宿主决定，默认保持「多连接共存」的既有语义。
 
 **让 core 自己编码 G2C_LoginPush。**
-`NexTs.Core` 不引用 proto（消息类由样例工程的 Grpc.Tools 生成），
+`Apex.Core` 不引用 proto（消息类由样例工程的 Grpc.Tools 生成），
 在 core 里手写 `0x08 0xEB 0x07` 这类字节等于把契约塞进框架层。
 注入一帧（而不是注入一个回调去调 `SendFrameAsync`）还有个附带好处：
 推送失败的处理留在 core 一处，宿主不需要关心「推不出去还要不要踢」。
@@ -58,7 +58,7 @@
   最坏情况下旧连接还能活到 `SendTimeout`（默认 10 秒）。这段时间里它仍能发请求。
   要彻底杜绝得在 `CompleteLogin` 里同步摘出会话表——但那样推送就发不出去，
   与「先推后断」冲突，取舍选了推送。
-- 客户端那一半（收到 `Kicked` 不自动重连）不在本仓库：`nexts` 里没有登录消息，
+- 客户端那一半（收到 `Kicked` 不自动重连）不在本仓库：`apex` 里没有登录消息，
   Unity 客户端只认字节。这项契约只能靠文档与游戏端验收，属**推断**未实测。
 
 **证据**（实测）：自测 `[54]`（`samples/Server.Host/SelfTestDuplicateLogin.cs`）——

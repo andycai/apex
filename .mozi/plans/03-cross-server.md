@@ -49,7 +49,7 @@
 
 ### 3.1 #9 位置透明预留（M，1 周）——先做这个，别做服务发现
 
-**新增 4 个接口**（`src/NexTs.Core/Distribution/`）
+**新增 4 个接口**（`src/Apex.Core/Distribution/`）
 ```text
 IEndpointResolver        // ActorId.Kind → 节点地址；单服实现永远返回本机
 IActorOwnership          // 所有权表：kind → {zone, node}，由 topology.json 生成
@@ -64,9 +64,9 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
            {"kind":"room","zone":"z1","node":"node-1"}]}
 ```
 
-生成器（`src/NexTs.SourceGenerator/TopologySpec.cs`）已经能读它并产出 `Topology.g.cs`（`next/Server/Host/obj/generated/Topology.g.cs` 已存在）。本计划把 `IActorOwnership` 接到这份生成物上，并加一条 NXT 诊断：**同一个 kind 出现在两个 owner 里就是编译错误**。
+生成器（`src/Apex.SourceGenerator/TopologySpec.cs`）已经能读它并产出 `Topology.g.cs`（`next/Server/Host/obj/generated/Topology.g.cs` 已存在）。本计划把 `IActorOwnership` 接到这份生成物上，并加一条 NXT 诊断：**同一个 kind 出现在两个 owner 里就是编译错误**。
 
-> **计划修正（实测）**：原稿写「现在 NXT013 只报歧义警告」，读 `src/NexTs.SourceGenerator/TopologySpec.cs:84-92` 后发现它已经是 `DiagnosticSeverity.Error`，即「同 kind 归两个 node」早已是编译错误。这一条**无需再改**，计划里的对应工作量删掉。
+> **计划修正（实测）**：原稿写「现在 APX013 只报歧义警告」，读 `src/Apex.SourceGenerator/TopologySpec.cs:84-92` 后发现它已经是 `DiagnosticSeverity.Error`，即「同 kind 归两个 node」早已是编译错误。这一条**无需再改**，计划里的对应工作量删掉。
 
 **关键原则（写进文档与架构测试）**：
 - **单一写入者**：一份玩家数据同一时刻只能有一个写入者。跨服线上事故九成根因是这条被破坏（道具复制、等级回退、结算丢包）。
@@ -75,7 +75,7 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 
 #### 实施记录（已完成 2026-11-25）
 
-**落在 `src/NexTs.Core/Distribution/CrossServer.cs`**（单文件，零依赖，`using` 只有 BCL）：
+**落在 `src/Apex.Core/Distribution/CrossServer.cs`**（单文件，零依赖，`using` 只有 BCL）：
 
 | 类型 | 作用 |
 | --- | --- |
@@ -94,9 +94,9 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 3. `UnavailableCrossServerCall` / `RejectingRemoteSettlement` **抛异常**而非返回空应答。静默空应答会让业务把「跨服没配」当成「对端返回了空数据」，那是一次无声的数据丢失。
 4. `EndpointAddress` 端口越界当场判无效，不等连接超时。
 
-**架构规则第 7 条**（`tools/check_arch.py`）：`new\s+(?:TcpClient|UdpClient|Socket)\s*\(`，豁免 `src/NexTs.Transport.`、`src/NexTs.Core/Distribution/`、`tests/`、`samples/Bench.CardSlg/`（后两者有意豁免：测传输行为、或造压测流量时，调用方必须自己造裸连接，用 `ICrossServerCall` 就变成测自己）。理由：自己 new 连接等于绕过超时、幂等与归属判定，而这三样正是跨服事故的全部来源。**注入式验证**：往 `samples/Demo.Server/` 塞一行 `new TcpClient()` → 规则红；删除后 10 项通过。
+**架构规则第 7 条**（`tools/check_arch.py`）：`new\s+(?:TcpClient|UdpClient|Socket)\s*\(`，豁免 `src/Apex.Transport.`、`src/Apex.Core/Distribution/`、`tests/`、`samples/Bench.CardSlg/`（后两者有意豁免：测传输行为、或造压测流量时，调用方必须自己造裸连接，用 `ICrossServerCall` 就变成测自己）。理由：自己 new 连接等于绕过超时、幂等与归属判定，而这三样正是跨服事故的全部来源。**注入式验证**：往 `samples/Demo.Server/` 塞一行 `new TcpClient()` → 规则红；删除后 10 项通过。
 
-**自测 `[74]` 13 条**（`tests/NexTs.SelfTest/SelfTestDistribution.cs`，已进 `SelfTestSuite` 序列）：
+**自测 `[74]` 13 条**（`tests/Apex.SelfTest/SelfTestDistribution.cs`，已进 `SelfTestSuite` 序列）：
 单服任何种类归本机 / 单服查询返回 `null` 而不是编节点名 / 本 zone 算本地 / 别 zone 不算 / **未登记不算本地** / 未登记 zone 为 `null` / `topology.json` 里的 kind 归属与 `Topology.IsLocalKind` 一致（2 条）/ 解不出远端地址 / 没通道时调用抛 `NotSupportedException` / 没结算入口时抛 / 端口 0 判无效 / 正常地址 `10.0.0.1:9000` 可打印。
 
 **判据进度**：✅ 7（架构规则）；⬜ 1–6（1 需 #10 的 `IdemToken`，3–4 需真正的双进程，6 需 #17 压测）。
@@ -105,7 +105,7 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 
 §3.1 只给了接口，接口不会让两台机器真的说上话。补上通道后，判据 3–4 才有可运行的对象。
 
-**新工程 `src/NexTs.CrossServer`**（3 文件，只引 `NexTs.Core` + `NexTs.Transport.Tcp`；**刻意不引 `NexTs.Hosting`**——一个只做仲裁的小进程不该被迫带上整套游戏宿主配置）。
+**新工程 `src/Apex.CrossServer`**（3 文件，只引 `Apex.Core` + `Apex.Transport.Tcp`；**刻意不引 `Apex.Hosting`**——一个只做仲裁的小进程不该被迫带上整套游戏宿主配置）。
 
 | 文件 | 内容 |
 | --- | --- |
@@ -113,7 +113,7 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 | `CrossServerNode.cs` | 跨服服：监听内部端口、握手、按消息号分发、`Map(msgId, handler)` |
 | `CrossServerClient.cs` | `ICrossServerCall` 实现：按节点名解地址、懒建链路、请求/应答、断链即刻失败 |
 
-**新增 `src/NexTs.Transport.Tcp/TcpLink.cs`**：主动发起连接的出口。此前各处只能自己 `new TcpClient()`，于是连接超时、半包拼装、缓冲复用、关闭顺序要各写一遍，而写错的症状分别是「偶发卡死」「大数据帧永远收不全」「句柄泄漏」。
+**新增 `src/Apex.Transport.Tcp/TcpLink.cs`**：主动发起连接的出口。此前各处只能自己 `new TcpClient()`，于是连接超时、半包拼装、缓冲复用、关闭顺序要各写一遍，而写错的症状分别是「偶发卡死」「大数据帧永远收不全」「句柄泄漏」。
 
 **四处「比功能本身更值得钉住」的决定**：
 
@@ -130,7 +130,7 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 
 **断链语义**：读循环结束即把所有在飞调用立刻失败，并把链路从缓存里摘掉。留在表里等超时，表现就是「对端已经重启、本端还要等满 2s」，而那 2s 里调用方什么都做不了。
 
-**自测 `[80]` 20 条**（`tests/NexTs.SelfTest/SelfTestCrossServer.cs`）：握手往返 / 换密钥失败 / 摘要改一字节失败 / 节点名被改也失败（节点名在 HMAC 输入里）/ 内外部号段不重叠 / 调用载荷往返 / 未配 Secret 拒绝构造 / **未握手就发业务帧的连接被断开且处理器一次也没执行** / 三次调用复用同一条链路 / 未注册消息号回错误不断链 / 处理器抛错回错误且链路还活着 / 解不出地址明确失败不退回本机 / 跨服服在线时调用成功 / **关掉跨服服后调用失败而不挂住**（实测 <2s 返回）/ 断链后链路缓存清零 / **跨服服死掉之后本地逻辑服照常回包**。
+**自测 `[80]` 20 条**（`tests/Apex.SelfTest/SelfTestCrossServer.cs`）：握手往返 / 换密钥失败 / 摘要改一字节失败 / 节点名被改也失败（节点名在 HMAC 输入里）/ 内外部号段不重叠 / 调用载荷往返 / 未配 Secret 拒绝构造 / **未握手就发业务帧的连接被断开且处理器一次也没执行** / 三次调用复用同一条链路 / 未注册消息号回错误不断链 / 处理器抛错回错误且链路还活着 / 解不出地址明确失败不退回本机 / 跨服服在线时调用成功 / **关掉跨服服后调用失败而不挂住**（实测 <2s 返回）/ 断链后链路缓存清零 / **跨服服死掉之后本地逻辑服照常回包**。
 
 最后一条就是判据 4 的正题，也是这套设计里唯一真正重要的性质：**跨服服是可死的**。它一死，本地玩家的登录、加币、拉资料全都不受影响，只有需要仲裁的那条业务路径变慢并如实报错。
 
@@ -146,7 +146,7 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 
 **新增 `src/NextBattle.Core/BattleSetupCodec.cs`**（三合一：战斗录像 / 跨服载荷 / 客户端上报）：`UnitSize = 28`、`CommandSize = 12`、`MaxUnits = 1024`、`MaxTicks = 10_000`、`MaxCommands = 8192`；`EncodedSetupSize(unitCount, commandCount) => 20 + units * 28 + 4 + commands * 12`；`Encode` / `TryDecode` / `EncodeOutcome` / `TryDecodeOutcomeSummary`。**任何长度不自洽都返回 false，不猜「大概想表达什么」**——猜错的代价是把一场被截断的战斗当成完整战斗结算，而它看起来完全正常。
 
-**`tests/NexTs.SelfTest/SelfTestCrossBattle.cs` `[81]` 24 条**：录像往返（每个单位的定点字段逐位相同）+ **同一份录像重放 100 次摘要逐位相同** + 截断/谎报长度被拒；然后两个 `GameNode`（各自一套 `ServerHost` + `CrossServerNode` + `CrossServerClient`）加一个仲裁节点，走完「A 发起仲裁 → 比摘要与胜方 → 结果回源到 B → 结果回源到 A → 各按属主发奖 → 同一笔结算重发不双倍 → 杀掉仲裁服后两服照常服务」。
+**`tests/Apex.SelfTest/SelfTestCrossBattle.cs` `[81]` 24 条**：录像往返（每个单位的定点字段逐位相同）+ **同一份录像重放 100 次摘要逐位相同** + 截断/谎报长度被拒；然后两个 `GameNode`（各自一套 `ServerHost` + `CrossServerNode` + `CrossServerClient`）加一个仲裁节点，走完「A 发起仲裁 → 比摘要与胜方 → 结果回源到 B → 结果回源到 A → 各按属主发奖 → 同一笔结算重发不双倍 → 杀掉仲裁服后两服照常服务」。
 
 **一个真缺陷被这条测试抓出来（已修）**：`CrossServerNode` 判断「重放」时用的是 `cached is { Length: > 0 }`，而结算类调用只回一个「收到」（空载荷），于是**已完成的空应答被永久报成「同一笔跨服请求正在处理中」**，调用方每次重试都得到同一个错误，直到 2 分钟去重窗口过期。修法：按 `cached is not null` 分流——`RequestDeduplicator.TryBegin` 的语义本来就是「`null` = 还在执行、非 null = 已完成（哪怕长度 0）」。
 
@@ -165,8 +165,8 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 **前提**：只有在真正需要"多 gate 前置 + 玩家在 gate 间漂移"时才做。单服单进程部署时这块**一行都不用开**——默认实现仍是进程内，零外部依赖不变。
 
 **方案**：把三张表抽接口，给 Redis 实现
-- `RequestDeduplicator`（`src/NexTs.Core/Sessions/RequestDeduplicator.cs`）
-- `PlayerSessionRegistry`（`src/NexTs.Core/Sessions/PlayerSessionRegistry.cs`）
+- `RequestDeduplicator`（`src/Apex.Core/Sessions/RequestDeduplicator.cs`）
+- `PlayerSessionRegistry`（`src/Apex.Core/Sessions/PlayerSessionRegistry.cs`）
 - 限速配额（Plan 02 #16 的产物）
 
 **必须修正的一个真实缺陷**（本计划发现）
@@ -179,7 +179,7 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 
 不做"客户端重连后保持 RequestId 单调"那条路——它依赖每个客户端实现正确，一处漏改就是双倍发币，而且没有任何机制能拦住。改成依赖**一个字段传对**。
 
-**帧格式变更**（`src/NexTs.Core/Protocol/Frame.cs`）
+**帧格式变更**（`src/Apex.Core/Protocol/Frame.cs`）
 
 `FrameFlags` 新增 `HasIdemToken = 64`。带该标志时，帧头在 `RequestId` 之后追加 **8 字节 `IdemToken`**（`long`，客户端生成的单调序号或 guid 折叠值）：
 
@@ -210,11 +210,11 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 
 **为什么不用 `MsgId` 兜底**：`AddCoinsReq` 现在还有业务层的 `IdemKey` 字段。本方案落地后它变为**冗余**——但不要马上删（客户端灰度期），在 `msg_id.json` 里标记 `deprecated`，下个大版本移除。业务层幂等键的价值只剩"跨账号/跨服幂等"，那属于 Plan 03 §3.1 的 `ICrossServerCall`。
 
-**Redis 依赖**：这是本项目第一次引入外部依赖。`NexTs.Core` 必须保持零依赖 → Redis 实现放在新工程 `src/NexTs.Persistence.Redis`，`check_arch.py` 的依赖方向规则覆盖它。
+**Redis 依赖**：这是本项目第一次引入外部依赖。`Apex.Core` 必须保持零依赖 → Redis 实现放在新工程 `src/Apex.Persistence.Redis`，`check_arch.py` 的依赖方向规则覆盖它。
 
 #### 实施记录（帧格式部分已完成 2026-11-25；Redis 部分未开工）
 
-落在 `src/NexTs.Core/Protocol/Frame.cs`、`src/NexTs.Core/Sessions/{RequestDeduplicator,IdemTokenCounter}.cs`、`src/NexTs.Core/Server/ServerHost.cs`。
+落在 `src/Apex.Core/Protocol/Frame.cs`、`src/Apex.Core/Sessions/{RequestDeduplicator,IdemTokenCounter}.cs`、`src/Apex.Core/Server/ServerHost.cs`。
 
 **四处偏离计划，都是实现时撞到的真问题**：
 
@@ -233,7 +233,7 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 - `IdemToken != 0` 且 flags 既非 `RpcRequest` 也非 `Notify` → `Notice` + 丢弃。
 - 客户端发 `RpcResponse|HasIdemToken` → 既有「RPC 响应标记非法」检查（`ServerHost.cs:673`）先拦住，走 `Error` 通道。
 
-**自测 `[75]` 28 条**（`tests/NexTs.SelfTest/SelfTestIdemToken.cs`），四组：
+**自测 `[75]` 28 条**（`tests/Apex.SelfTest/SelfTestIdemToken.cs`），四组：
 - 编解码：自动置位 / 帧头 21 字节 / 原样往返 / 载荷没被挤掉 8 字节 / 不带 token 仍 13 字节 / 置位但 token=0 被规范成不带 / 负值构造期拒。
 - 变长帧头的半包处理：只收到长度前缀不动 / 收到 Flags 仍不动 / 差最后一字节不动 / 补齐后一次解出 / 缓冲清空。**这一组是变长头最容易出错的地方**——按固定 9 字节头硬解会把 token 前 8 字节当载荷，症状是业务反序列化时莫名其妙的少 8 字节。
 - 畸形帧：`Length=12` 却置了 token 位 → `InvalidDataException`。
@@ -255,7 +255,7 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 
 #### 实施记录（已完成 2026-11-25，提交 `6e0d1a4`；写放大对比未做）
 
-落在 `src/NexTs.Core/Persistence/Outbox.cs`、`src/NexTs.Persistence.Mongo/MongoOutboxStore.cs`、`src/NexTs.Core/Actors/Actor.cs`、`samples/Demo.Server/{PlayerActor,DemoLedgerSink}.cs`。
+落在 `src/Apex.Core/Persistence/Outbox.cs`、`src/Apex.Persistence.Mongo/MongoOutboxStore.cs`、`src/Apex.Core/Actors/Actor.cs`、`samples/Demo.Server/{PlayerActor,DemoLedgerSink}.cs`。
 
 **方案与计划原文不同的地方，以及为什么**：
 
@@ -272,9 +272,9 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 
 **投递失败不上抛**：状态是好的，因为「邮件服务暂时不通」把 Actor 判死，等于用一次下游抖动换一次数据不确定。失败的那笔留在 `_pendingOps` 里，下一轮落库重投。
 
-**三个异步计数器**（`NexTsTelemetry`）：`nexts.outbox.applied` / `nexts.outbox.failed` / `nexts.outbox.discarded`。第三个尤其重要——它的正常值应该恒为 0，一旦上升就说明「写了 outbox 之后、写状态之前」在崩。
+**三个异步计数器**（`ApexTelemetry`）：`apex.outbox.applied` / `apex.outbox.failed` / `apex.outbox.discarded`。第三个尤其重要——它的正常值应该恒为 0，一旦上升就说明「写了 outbox 之后、写状态之前」在崩。
 
-**自测 `[76]` 23 条**（`tests/NexTs.SelfTest/SelfTestOutbox.cs`）分四组：
+**自测 `[76]` 23 条**（`tests/Apex.SelfTest/SelfTestOutbox.cs`）分四组：
 - 存储：写入读回 / 顺序按序号 / 同 id 覆盖不追加 / 删除 / 重复删除幂等 / 超限拒绝 / **恰好等于上限放行**（边界，否则「上限 1、实际 1 笔」会永远起不来）/ 只配存储不配投递端在构造期被拒。
 - 成功路径：加币落地 / 副作用投一次 / 记录删掉 / 载荷带余额 / 去重后只一份 / **投递失败不影响回包** / 投递失败留记录。
 - 崩溃恢复：下游全程挂 → 记录留存 → 换新 Actor 实例（版本从库里读回 1）→ 重放 → 补投一次 → 记录清空 → 载荷是当初那笔 → **同一笔重复投递只生效一次**。
@@ -345,13 +345,13 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 | 5000 | 5000 | 1.3s | 20.2 KB | 0 |
 | 6000 及以上 | 0 | — | — | 平台拒绝 |
 
-**判据改写（偏离计划一处）**：计划写「单节点 2 万连接标定」，但 **macOS 的实测天花板是 5000**，且不是 NexTs 的限制：`ulimit -n` = 1048575、`kern.maxfiles` = 122880、`kern.maxfilesperproc` = 61440 全都没到，失败点是 `netstat -m` 报 `12137/13364 mbufs in use` + `590 requests for memory denied`，`kern.ipc.nmbclusters = 131072` 已打满且需要 root 才能改。6000 条的报错是 `SocketException (23): Too many open files in system` —— 内核文件表/mbuf 账本，不是应用层。→ **判据改为「Linux 目标 2 万，macOS 实测 5000 为平台上限」**，2 万只能在 Linux 上标定。
+**判据改写（偏离计划一处）**：计划写「单节点 2 万连接标定」，但 **macOS 的实测天花板是 5000**，且不是 Apex 的限制：`ulimit -n` = 1048575、`kern.maxfiles` = 122880、`kern.maxfilesperproc` = 61440 全都没到，失败点是 `netstat -m` 报 `12137/13364 mbufs in use` + `590 requests for memory denied`，`kern.ipc.nmbclusters = 131072` 已打满且需要 root 才能改。6000 条的报错是 `SocketException (23): Too many open files in system` —— 内核文件表/mbuf 账本，不是应用层。→ **判据改为「Linux 目标 2 万，macOS 实测 5000 为平台上限」**，2 万只能在 Linux 上标定。
 
-**`TcpServerTransport` 新增两个参数**（`src/NexTs.Transport.Tcp/TcpServerTransport.cs`）：`backlog`（`DefaultBacklog = 512`，`<= 0` 抛）——万连接级必须显式抬到目标同量级并同时抬内核 `somaxconn`（内核取两者较小值，默认 128 时症状极隐蔽：不是连不上，而是 connect 在 SYN 队列里等到自己超时，服务端日志一片正常）；`socketBufferBytes`（默认 0 = 不动系统值）——这不是吞吐旋钮，是每连接的内核内存预算。
+**`TcpServerTransport` 新增两个参数**（`src/Apex.Transport.Tcp/TcpServerTransport.cs`）：`backlog`（`DefaultBacklog = 512`，`<= 0` 抛）——万连接级必须显式抬到目标同量级并同时抬内核 `somaxconn`（内核取两者较小值，默认 128 时症状极隐蔽：不是连不上，而是 connect 在 SYN 队列里等到自己超时，服务端日志一片正常）；`socketBufferBytes`（默认 0 = 不动系统值）——这不是吞吐旋钮，是每连接的内核内存预算。
 
 **修掉四个把「平台到顶」伪装成「框架有问题」的测量错误**：① 阻塞 `ConnectAsync().Wait(5s)` + `catch (Exception) {}` → 改 `await` + 保留 `$"{ex.GetType().Name}: {ex.Message}"`（阻塞 `Wait` 会把线程池线程一个个占住，量到的是线程池扩容速度，且把 EMFILE / refused / TimedOut 混成同一句）；② `WaveSize = 512` 撞 `somaxconn = 128`，2000 条要 136 秒才开 1390 条；③ 默认 128 KB 窗口的 mbuf 是干扰项；④ `new TcpClient()` 写在 try **外面**——拿 fd 发生在构造函数而不是 `ConnectAsync`，ENFILE 直接穿出把整个进程崩掉，而不是记成「第 N 条之后平台到顶」；且 `(23)`/`(24)` 不重试（文件表/内核内存耗尽等 20ms 不会好转）。
 
-**慢盘（`[77]`，`tests/NexTs.SelfTest/SelfTestChaos.cs`）**：`ActorBase.FlushAsync`/`CommitAsync` 跑在 `Actor.RunLoopAsync` 的 `await foreach` 内部（`src/NexTs.Core/Actors/Actor.cs:530-560`），所以落库慢时**整个 Actor 邮箱停摆**。这不是 bug 而是「回包前必须先落库」的代价，但从无断言覆盖——一旦有人把它挪到后台线程，落库与业务就不再串行。
+**慢盘（`[77]`，`tests/Apex.SelfTest/SelfTestChaos.cs`）**：`ActorBase.FlushAsync`/`CommitAsync` 跑在 `Actor.RunLoopAsync` 的 `await foreach` 内部（`src/Apex.Core/Actors/Actor.cs:530-560`），所以落库慢时**整个 Actor 邮箱停摆**。这不是 bug 而是「回包前必须先落库」的代价，但从无断言覆盖——一旦有人把它挪到后台线程，落库与业务就不再串行。
 
 | 判据 | 实测 |
 | --- | --- |

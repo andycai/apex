@@ -41,7 +41,7 @@
 
 ### 3.1 #5 状态分片与写放大（L，1.5–2 周）
 
-**现状**：`src/NexTs.Persistence.Mongo/MongoStateRepository.cs` 整份 `TState` `ReplaceOne`；集合名 `actor_state_{typeof(TState).Name.ToLowerInvariant()}`。`PlayerState` 一旦到 100KB，每轮 flush 就是 100KB 走网络。
+**现状**：`src/Apex.Persistence.Mongo/MongoStateRepository.cs` 整份 `TState` `ReplaceOne`；集合名 `actor_state_{typeof(TState).Name.ToLowerInvariant()}`。`PlayerState` 一旦到 100KB，每轮 flush 就是 100KB 走网络。
 
 **实测代价（Plan 01 #2 基准，5 轮中位数）**：单玩家状态 BSON 143 KB、落库周期 5s → **每 actor 每 5s 写 270 KB、2000 actor 共 109 MB/s**；本计划的目标是 `<10 MB/s` 与 `<5 KB/actor/5s`，即**超 27 倍 / 54 倍**。同条件换内存仓储只降到 89 MB/s——瓶颈是文档形状，不是 Mongo。按 5000 在线外推 = 273 MB/s。
 
@@ -59,7 +59,7 @@
 
 #### 已落地（实测）
 
-契约与实现：`src/NexTs.Core/Persistence/StatePartition.cs`（`StatePartition.Named` / `IPartitionedState` / `IPartitionedStateRepository`）、`src/NexTs.Persistence.Mongo/MongoPartitionedStateRepository.cs`、`src/NexTs.Core/Actors/Actor.cs` 的 `MarkDirty(StatePartition)` 增量脏标记。
+契约与实现：`src/Apex.Core/Persistence/StatePartition.cs`（`StatePartition.Named` / `IPartitionedState` / `IPartitionedStateRepository`）、`src/Apex.Persistence.Mongo/MongoPartitionedStateRepository.cs`、`src/Apex.Core/Actors/Actor.cs` 的 `MarkDirty(StatePartition)` 增量脏标记。
 
 **结果（真 Mongo、2000 actor、500 msg/s、稳态 60s）**
 
@@ -82,7 +82,7 @@
 
 1. `ActorBase.OnActivateAsync` 是 `virtual` 且里面就做状态加载 → 派生类 override 忘调 `base`，State 永远停在新对象，落库照写、读回全空。改成 `private ActivateStateAsync` 包住加载、末尾调 `OnActivatedAsync` 钩子。
 2. **新状态从不标脏**：`OnCreateDefault()` 造好状态后若业务代码没有 `MarkDirty()`，且激活钩子用 `State.Uid == 0` 判别（默认值里已填好 Uid → 判别恒假）→ 只读操作也不标脏 → **actor 全部激活、零个落库、进程毫不知情**。实测 20 个 actor 只落库 2 个。改为「加载返回 null 时框架自己 `MarkDirty()`」+ 暴露 `protected bool IsNewState`。
-3. **`ActorBase.PersistError` 在 `ActorSystem` 层没有汇总出口**（**已修**：容器创建每个 Actor 时用 `Track()` 订阅，聚合成 `ActorSystem.PersistError` + `PersistFailures` 计数 + `LastPersistError`，并记 `nexts.actor.persist_failures` 计数器；宿主首次立刻打日志、之后每 100 次打一条，`[73]` 5 条断言钉住），落库失败只发 per-actor 事件、没人订阅就完全静默。基准里手工挂上才看见 12748 条 `MongoWaitQueueFullException`。框架需要一层汇总（`PersistError` 聚合到 `Error` 或 `Notice`）。
+3. **`ActorBase.PersistError` 在 `ActorSystem` 层没有汇总出口**（**已修**：容器创建每个 Actor 时用 `Track()` 订阅，聚合成 `ActorSystem.PersistError` + `PersistFailures` 计数 + `LastPersistError`，并记 `apex.actor.persist_failures` 计数器；宿主首次立刻打日志、之后每 100 次打一条，`[73]` 5 条断言钉住），落库失败只发 per-actor 事件、没人订阅就完全静默。基准里手工挂上才看见 12748 条 `MongoWaitQueueFullException`。框架需要一层汇总（`PersistError` 聚合到 `Error` 或 `Notice`）。
 
 **后补的第四个缺陷（2026-11-25，最重要的一次）：分区状态能写出去，但读不回来**
 
@@ -118,7 +118,7 @@
    追加会让花名册顺序跟着库漂，同一份数据两次加载得到两种顺序 ——
    状态的 BSON 字节跟着变，比哈希、比快照、看 diff 全部失效。
 
-**修法（契约侧）**：`tests/NexTs.SelfTest/SelfTestPartitionContract.cs` 的 `[84]` 10 条断言，
+**修法（契约侧）**：`tests/Apex.SelfTest/SelfTestPartitionContract.cs` 的 `[84]` 10 条断言，
 用**和基准同形状**的状态把规则钉住：没加载过的状态也能报出动态分区类型；
 空花名册 + 倒序装回仍能被分区文档重建；花名册按 id 升序与加载顺序无关；
 只剩一份残留下的动态分区文档也能装回。这就是本项遗留的「分区写路径自测断言」。
@@ -127,8 +127,8 @@
 
 `MongoOptions` 那时只加了 `MaxConnectionPoolSize` / `MaxConnecting`，属于缓解：2000 个 actor 各自 `bulkWrite` 时连接池会被瞬时挤满。真正的解法是「同一批 flush 的多个 actor 合成一次 `bulkWrite`」，现在按 **B 方案（Actor 层让出批票）** 落地：
 
-- `src/NexTs.Core/Persistence/StateWriteBatch.cs`：`StateWrite<TState>`（**只读快照**：排队期间 Actor 还在处理消息，持活引用会得到「版本号 A、内容 B」）、`StateWriteOutcome`（用结果值而非异常——「一批里第 3 条冲突、其余成功」异常表达不了）、`IPartitionedStateBatchWriter<TState>`。
-- `src/NexTs.Core/Persistence/StateWriteBatcher.cs`：`MaxBatchSize = 64`、`Window = 2ms`；**等待不接受取消**；空脏分区在提交侧拦掉；取批必须切块。
+- `src/Apex.Core/Persistence/StateWriteBatch.cs`：`StateWrite<TState>`（**只读快照**：排队期间 Actor 还在处理消息，持活引用会得到「版本号 A、内容 B」）、`StateWriteOutcome`（用结果值而非异常——「一批里第 3 条冲突、其余成功」异常表达不了）、`IPartitionedStateBatchWriter<TState>`。
+- `src/Apex.Core/Persistence/StateWriteBatcher.cs`：`MaxBatchSize = 64`、`Window = 2ms`；**等待不接受取消**；空脏分区在提交侧拦掉；取批必须切块。
 - `MongoPartitionedStateRepository` 实现 `SaveBatchAsync`：按 `Key.Kind` 分组（不同 kind 落在不同集合，bulkWrite 只能作用于一个集合），`IsOrdered = false`，逐条按 `error.Index → owners[...]` 回填冲突。
 - `Actor` 构造期校验「传了合批器但仓储不支持批量写」→ `ArgumentException`（静默退回单条写会让问题长期隐形）。
 
@@ -160,7 +160,7 @@
 
 **现状**：`src` 内没有任何定时器抽象，只有两处 `PeriodicTimer`（`ServerHost.cs:327` 扫描、`Actor.cs` 落库刷）。
 
-**方案**（新 `src/NexTs.Timers`）
+**方案**（新 `src/Apex.Timers`）
 - 分层时间轮：ms / s / min 三层。A 类定时器精度 ±100ms 落 s 层即可，避免 ms 层的空转成本。
 - **定时器住在 Actor 状态里**（`state.timers[]`），随状态一起落库 → 崩溃即恢复。
 - 启动重建：Mongo 多键索引 `state.timers.nextDueAt`，节点启动只扫自己归属的 Actor。
@@ -197,7 +197,7 @@ CancelAsync(string timerId)
 2. 秒层用 `ms / 1000` 落槽，而收集只在 `ms % 1000 == 0` 触发 → 延迟 128–999ms 的条目全进 0 号槽，**永不收集**（实测首轮 96675/100000 被判作废）。
 3. `(long)delay.TotalMilliseconds` 截断：20.1ms 的定时器落进第 20ms 槽，到点复核判"还没到期"→ 计作废并丢弃（实测 4497/100000 丢失）。改为向上取整 + 复核时未到期**重新入轮**而非丢弃。
 
-**文件**：`src/NexTs.Core/Timers/`（契约与内存实现）· `src/NexTs.Timers/`（`TimingWheel` 269 行、`TimerService` 240 行）· `src/NexTs.Persistence.Mongo/MongoTimerStore.cs`（`due_1` + `owner_1` 索引，`EnsureIndexesAsync` 必须在恢复之前）· `tests/NexTs.SelfTest/SelfTestTimers.cs`（16 条）· `samples/Bench.CardSlg/TimerBench.cs`。
+**文件**：`src/Apex.Core/Timers/`（契约与内存实现）· `src/Apex.Timers/`（`TimingWheel` 269 行、`TimerService` 240 行）· `src/Apex.Persistence.Mongo/MongoTimerStore.cs`（`due_1` + `owner_1` 索引，`EnsureIndexesAsync` 必须在恢复之前）· `tests/Apex.SelfTest/SelfTestTimers.cs`（16 条）· `samples/Bench.CardSlg/TimerBench.cs`。
 
 ### 3.3 #7 推送分组与批量写（M，1 周）
 
@@ -227,11 +227,11 @@ CancelAsync(string timerId)
 
 **语义边界**：广播 = 尽力而为（`Accepted` 是「进了队列」不是「对端收到了」）。要确认送达的业务走 RPC，别在推送路径上加一次 ack（那是把弱网问题搬进热路径）。
 
-**文件**：`src/NexTs.Core/Push/`（`PushChannel.cs` 76 行、`PushGroups.cs`、`PushBroadcaster.cs`）· `src/NexTs.Core/Sessions/OutboundQueue.cs` · `Session.cs`（`SendRawAsync` + `PushError` 事件）· `ServerHost.cs`（`Push`/`Broadcaster` 属性 + `Detach` 里 `Push.RemoveAll`）· `NexTsTelemetry.PushDropped` 计数仪 · `tests/NexTs.SelfTest/SelfTestPush.cs`（14 条 `[70]`）· `samples/Bench.CardSlg/PushBench.cs`。
+**文件**：`src/Apex.Core/Push/`（`PushChannel.cs` 76 行、`PushGroups.cs`、`PushBroadcaster.cs`）· `src/Apex.Core/Sessions/OutboundQueue.cs` · `Session.cs`（`SendRawAsync` + `PushError` 事件）· `ServerHost.cs`（`Push`/`Broadcaster` 属性 + `Detach` 里 `Push.RemoveAll`）· `ApexTelemetry.PushDropped` 计数仪 · `tests/Apex.SelfTest/SelfTestPush.cs`（14 条 `[70]`）· `samples/Bench.CardSlg/PushBench.cs`。
 
 ### 3.4 #11–#14 Session 热路径（M，1 周，四项必须同批）
 
-> **合并理由**：四项全落在 `src/NexTs.Core/Sessions/Session.cs`（410 行）与 `src/NexTs.Core/Protocol/Frame.cs` 两个文件。按"一个文件同时只能有一个写者"，拆开必冲突。
+> **合并理由**：四项全落在 `src/Apex.Core/Sessions/Session.cs`（410 行）与 `src/Apex.Core/Protocol/Frame.cs` 两个文件。按"一个文件同时只能有一个写者"，拆开必冲突。
 
 - **#11 `ArrayPool` 消分配**：`Session.cs:193` 的 `frame.Payload.ToArray()` 是主分配点（`InboundFrame` 携带 `byte[]`）。改成从 `ArrayPool<byte>.Shared` 租，`InboundFrame` 处理完归还。目标 829 B/帧 → < 200 B/帧。**小心**：`ITransportSink.OnData` 的 `ReadOnlyMemory<byte>` 由传输层复用，租来的 buffer 必须在 handler 完成前有效——生命周期要写清楚，否则是 use-after-return。
 - **#12 写队列优先级**：响应/心跳优先于大推送。战报推包不能堵回包。
@@ -242,7 +242,7 @@ CancelAsync(string timerId)
 
 **先说一个把前面所有数字作废的发现（实测，`[probe]` 计数已删）**：`alloc.sh` 与 `--load` 一直在量**未认证拒绝路径**。链条是——`--serve` 打印的是 `interop-cred=账号:密码`，而 `--load` 把第二段塞进 `C2G_LoginRequest.Ticket`；服务端按票验签必然失败，回 `G2C_LoginResponse{Error=TokenExpired}`；客户端只比对 `MsgId + RequestId`、不看 `Error`，于是当作登录成功、`uid=0` 跑到底。131 万帧里 131 万帧在认证闸门被拒（`auth=1310721 ctx=2`），而「发出 == 收到」照样成立（401 也是应答）。历史上记的 `760B/帧`、`34 万 msg/s` 全是拒绝路径的成绩。
 
-三处修好：① `tests/NexTs.SelfTest/Soak.cs` 的 `WorkerAsync` 把第二段当**密码**走 `SelfTestSuite.Cred(account, password)`；② 登录应答必须校验 `Error != Unspecified && PlayerId != 0`，否则计入新增的 `LoginRejected`；③ `scripts/alloc.sh` 把 `/healthz` 的 `rejectedUnauthenticated` 差值也当硬判据（和 `rateLimited` 一样，超 1% 直接 `exit 1`）。
+三处修好：① `tests/Apex.SelfTest/Soak.cs` 的 `WorkerAsync` 把第二段当**密码**走 `SelfTestSuite.Cred(account, password)`；② 登录应答必须校验 `Error != Unspecified && PlayerId != 0`，否则计入新增的 `LoginRejected`；③ `scripts/alloc.sh` 把 `/healthz` 的 `rejectedUnauthenticated` 差值也当硬判据（和 `rateLimited` 一样，超 1% 直接 `exit 1`）。
 
 **真实基线（实测，`ALLOC_SECONDS=10 alloc.sh`，8 连接/关限速/内存仓储）**：
 
@@ -268,7 +268,7 @@ CancelAsync(string timerId)
 | `AddCoinsReq` 反序列化 / `AddCoinsRes` 序列化 | 40 / 136 B | 业务 |
 
 **#11 已落地的改动**：
-1. `src/NexTs.Core/Protocol/Frame.cs` 加 `EnsureFrameSize(in Frame, int)` / `WriteTo(Span<byte>, in Frame)` / `Rent(in Frame, int, out int)`；`ToArray` 改为复用它们。
+1. `src/Apex.Core/Protocol/Frame.cs` 加 `EnsureFrameSize(in Frame, int)` / `WriteTo(Span<byte>, in Frame)` / `Rent(in Frame, int, out int)`；`ToArray` 改为复用它们。
 2. `InboundFrame` 的 `Payload` 由 `byte[]` 改 `ReadOnlyMemory<byte>`，带私有的池化数组句柄；入站走 `ArrayPool` 拷贝，`RunAsync`/闸门拒绝/响应快通路三个出口都 `Release()`。
 3. `Session.SendRawAsync` 复用一条连接一只的 `CancellationTokenSource`（`TryReset` 失败才换新的），`ct.CanBeCanceled` 时才链外部令牌——正常 handler 回包传 `default`，走零分配分支。
 4. `MessageContext.Items` 改为惰性（`_items ??=`）：全仓一次都没读过它，却每帧付一只字典（160 B → 80 B，剩下 80 B 是上下文对象本身）。
@@ -331,7 +331,7 @@ CancelAsync(string timerId)
 | 桶按谁记 | 未提 | 按 `(Session, MsgId)` 记，懒创建 `Dictionary<int, QuotaBucket>`。按 `(uid, MsgId)` 要多一层 uid→桶的间接与清理，而「一个号刷接口」在单连接上就已经成立。 |
 | 回填 | 未提 | 按注入的 `IClock.TimestampMs` 回填（`_quotaGate` 内），满桶起步——否则开服第一秒的合法突发会被判成刷接口。用 `IClock` 而非墙钟，`[72]` 才能用 `ManualClock` 推进时间断言语义。 |
 
-落点：`src/NexTs.Core/Protocol/MessageQuota.cs`、`src/NexTs.SourceGenerator/{ContractSpec,CodeEmitter}.cs`、`proto/msg_id.json`（`CitySnapshotReq` 1/3、`MailPullReq` 2/5、`MarchOrderReq` 1/2）、`src/NexTs.Core/Sessions/Session.cs`（`TryConsumeQuota` + `QuotaRejected`）、`src/NexTs.Core/Server/ServerHost.cs`（`ServerOptions.MessageQuotas` + 闸门）、`tests/NexTs.SelfTest/SelfTestQuotas.cs`（`[72]` 9 条）。
+落点：`src/Apex.Core/Protocol/MessageQuota.cs`、`src/Apex.SourceGenerator/{ContractSpec,CodeEmitter}.cs`、`proto/msg_id.json`（`CitySnapshotReq` 1/3、`MailPullReq` 2/5、`MarchOrderReq` 1/2）、`src/Apex.Core/Sessions/Session.cs`（`TryConsumeQuota` + `QuotaRejected`）、`src/Apex.Core/Server/ServerHost.cs`（`ServerOptions.MessageQuotas` + 闸门）、`tests/Apex.SelfTest/SelfTestQuotas.cs`（`[72]` 9 条）。
 
 `[72]` 踩到两个坑，都记在这里免得下次重犯：① 错误帧的 `MsgId` 是 **0**（`Session.BuildError` 用 `RpcResponse|Error`、msgId 0），按「响应 MsgId」去匹配 429 永远匹配不上，只能按 `RequestId + IsError` 认；② 本组必须 `MessagesPerSecondPerConnection = 0`，否则量到的是连接级限速与按用途配额里更严的那一层，「第一笔就被拒」会伪装成配额生效。
 

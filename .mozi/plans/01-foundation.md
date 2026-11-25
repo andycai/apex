@@ -1,6 +1,6 @@
 # Plan 01 — 可信地基与真实基准
 
-> 覆盖：#1 提交门与截止语义 · #2 真实业务基准 · #3 抽 `NexTs.Hosting` · #4 观测面
+> 覆盖：#1 提交门与截止语义 · #2 真实业务基准 · #3 抽 `Apex.Hosting` · #4 观测面
 > 波次 Wave 0–1｜规模 3–4 周｜前置：无｜下游：Plan 02/03/04 全部依赖本计划的出口判据
 
 ---
@@ -87,10 +87,10 @@ run3 exit=134  PASS 61
 
 ① 测试侧（`samples/Server.Host/SelfTestConnectionDeadlines.cs:30-33,76,80-86`）
 - `UnauthenticatedTimeout = 400ms` + `Task.Delay(1500)` 是"用真等待测时序"。
-- 仓库已有 `IClock` 注入与 `internal SweepDeadlines(DateTimeOffset now)`（`src/NexTs.Core/Server/ServerHost.cs:342-344`），**这个用例漏用了现成工具**。改成直接推进时钟，删掉全部 `Task.Delay`。
+- 仓库已有 `IClock` 注入与 `internal SweepDeadlines(DateTimeOffset now)`（`src/Apex.Core/Server/ServerHost.cs:342-344`），**这个用例漏用了现成工具**。改成直接推进时钟，删掉全部 `Task.Delay`。
 - `Cred("slot-back")` 走真实 PBKDF2（`samples/Server.Host/DemoAccounts.cs:22` `Iterations = 210_000`，`Derive` 每次新盐约 33ms，一次登录约 2 次 ≈ 66ms）。测试复用预建账号，别在计时窗口里算哈希。
 
-② 服务端侧（`src/NexTs.Core/Server/ServerHost.cs:352-356`）——**这条比修测试值钱**
+② 服务端侧（`src/Apex.Core/Server/ServerHost.cs:352-356`）——**这条比修测试值钱**
 - 现判据：`now.UtcDateTime - session.CreatedUtc >= UnauthenticatedTimeout`，只看**连接年龄**。
 - 改判据：**无进展时长**。`Session` 增 `InFlightSince`，handler 进入置位、出口清除（含异常路径），扫描器看到"有在飞请求"就不杀。
 - 理由：生产上把 `UnauthenticatedTimeout` 调到 3–5s 只是把概率降低。真实语义是"这条连接在等认证"——如果它的首包**正在处理**（PBKDF2 抖动、DB 慢查询），杀它就是玩家看到登录无响应，这是最难查的一类线上问题。
@@ -143,11 +143,11 @@ run3 exit=134  PASS 61
 
 基准侧还修了两个测量错误：`ServerCounters.BytesPerFrame` 是「进程启动至今 ÷ 帧数」，直接读会把启动期开销摊进来，必须取稳态窗口差分；压测客户端与被测服务同进程，GC 统计要把两边分开（服务端每帧分配改取计数器差分）。
 
-### 3.3 #3 抽 `NexTs.Hosting`（P1，5–8 天）
+### 3.3 #3 抽 `Apex.Hosting`（P1，5–8 天）
 
 现状：`samples/Server.Host` **39 文件 / 7323 行**，其中 `Program.cs` 1172 行，启动、三段停机、摘流、`/healthz`、TLS、自测全在里面。业务仓 `next/Server/Host` 只能重写一遍。
 
-新 `src/NexTs.Hosting`（只做装配 + 生命周期 + 端点，**零业务**）：
+新 `src/Apex.Hosting`（只做装配 + 生命周期 + 端点，**零业务**）：
 - 启动/停机编排：把 `ServerHost` 的三段停机（`BeginDraining()` → 观察窗 → `StopAsync()`）与 `PosixSignalRegistration`/`Console.CancelKeyPress` 收进来。
 - `/healthz`（就绪/存活）与 `/metrics`：现在 `samples/Server.Host/HealthProbe.cs` 里，框架读不到。
 - TLS 装配：`TlsServerOptions` 已在框架里，注入逻辑在 `Program.cs:189-203`，搬上来。
@@ -155,16 +155,16 @@ run3 exit=134  PASS 61
 
 `samples/Server.Host` 瘦身到 < 1500 行，自测按切片移到 `tests/`（仍用 console + 退出码，**仍不引入 xUnit**——理由见 `next/Server/Tests/Next.Server.Tests.csproj` 的注释，根因不是框架）。
 
-`tools/check_arch.py` 加一条：`NexTs.Core` 不得引用 `NexTs.Hosting`（现在 6 条规则，加第 7 条）。
+`tools/check_arch.py` 加一条：`Apex.Core` 不得引用 `Apex.Hosting`（现在 6 条规则，加第 7 条）。
 
 ### 3.4 #4 观测面（P1，4–6 天，依赖 3.3）
 
-新 `src/NexTs.Diagnostics`，**只用 BCL**（`System.Diagnostics.DiagnosticSource` 在 BCL 内）：
-- `ActivitySource "NexTs"`：frame 收包 → 路由 → handler → actor 投递 → 落库，一条链。
-- `Meter "NexTs"`：handler 耗时直方图（按 MsgId 维度）、Actor 邮箱深度、落库延迟、在飞 RPC 数、限速/踢人/慢消费者计数。
+新 `src/Apex.Diagnostics`，**只用 BCL**（`System.Diagnostics.DiagnosticSource` 在 BCL 内）：
+- `ActivitySource "Apex"`：frame 收包 → 路由 → handler → actor 投递 → 落库，一条链。
+- `Meter "Apex"`：handler 耗时直方图（按 MsgId 维度）、Actor 邮箱深度、落库延迟、在飞 RPC 数、限速/踢人/慢消费者计数。
 - 日志：`ILogSink` 接口，宿主决定接 Console/OTLP。**不推翻** `ServerHost` 已有的 `Error`/`Notice` 双通道语义（`Error`=程序缺陷、`Notice`=预期内拒绝），只加"谁消费"。
 
-对标：MagicOnion 有 Meter 4 个 instrument 但**无 ActivitySource**；GeekServer 只有 NLog。这块做完 NexTs 在这条轴上是领先的。
+对标：MagicOnion 有 Meter 4 个 instrument 但**无 ActivitySource**；GeekServer 只有 NLog。这块做完 Apex 在这条轴上是领先的。
 
 ---
 

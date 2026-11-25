@@ -40,7 +40,7 @@ Status: implemented
 
 ## 落点
 
-- `src/NexTs.Core/Sessions/Session.cs`：有界 `_inbound`、`Overflow` 事件、`InboundCapacity`。
-- `src/NexTs.Core/Actors/Actor.cs`：`DefaultMailboxCapacity`、`WriteAsync` 的 `TellAsync`/`AskAsync`、定时落库也走 `WriteAsync`（原来 `TryWrite` 失败会静默停掉周期落库）。
-- `src/NexTs.Core/Server/ServerHost.cs`：`InboundQueueCapacity` / `MaxConnections` / `ShutdownDrainTimeout`、排空循环、`OnConnected` 的拒连分支。
+- `src/Apex.Core/Sessions/Session.cs`：有界 `_inbound`、`Overflow` 事件、`InboundCapacity`。
+- `src/Apex.Core/Actors/Actor.cs`：`DefaultMailboxCapacity`、`WriteAsync` 的 `TellAsync`/`AskAsync`、定时落库也走 `WriteAsync`（原来 `TryWrite` 失败会静默停掉周期落库）。
+- `src/Apex.Core/Server/ServerHost.cs`：`InboundQueueCapacity` / `MaxConnections` / `ShutdownDrainTimeout`、排空循环、`OnConnected` 的拒连分支。
 - 自测：`samples/Server.Host/Program.cs` 的 `[12]`（停服排空）、`[13]`（邮箱容量 2 + 8 并发，负向对照 `TryWrite` 会丢到 3）、`[14]`（连接上限拒连、已有连接不受影响）。
