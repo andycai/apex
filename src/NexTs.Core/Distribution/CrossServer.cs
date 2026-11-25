@@ -137,12 +137,31 @@ public sealed class NoRemoteEndpoints : IEndpointResolver
     }
 }
 
+/// <summary>
+/// 内部号段。客户端帧里出现这个区间一律丢弃。
+///
+/// <para>
+/// 它必须住在 Core 而不是跨服工程里：闸门在 <c>ServerHost</c> 上，而 <c>NexTs.CrossServer</c>
+/// 是引用 Core 的一方。把常量放到上面去会让 Core 反过来依赖跨服工程，
+/// 那时「客户端能不能发内部号」就取决于哪一个工程先被引用。
+/// </para>
+/// </summary>
+public static class InternalMsgId
+{
+    public const int Base = 0x2000_0000;
+    public const int End = 0x2FFF_FFFF;
+
+    public static bool IsReserved(int msgId) => msgId >= Base && msgId <= End;
+}
+
 /// <summary>跨服请求。载荷已是编码后的字节，传输层不需要认识具体消息类型。</summary>
+/// <param name="Uid">发起这个请求的玩家。对端要按它做归属校验与幂等记账；0 表示系统级调用。</param>
 public readonly record struct CrossServerRequest(
     string TargetNode,
     int MsgId,
     long IdemToken,
-    ReadOnlyMemory<byte> Payload);
+    ReadOnlyMemory<byte> Payload,
+    long Uid = 0);
 
 /// <summary>跨服应答。<see cref="Error"/> 非 null 表示对端明确拒绝，调用方不该把它当成「没发生」。</summary>
 public readonly record struct CrossServerReply(int MsgId, ReadOnlyMemory<byte> Payload, string? Error)

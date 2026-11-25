@@ -19,6 +19,7 @@
     <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
     <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
     <ProjectReference Include="../../src/NexTs.Timers/NexTs.Timers.csproj" />
+    <ProjectReference Include="../../src/NexTs.CrossServer/NexTs.CrossServer.csproj" />
     <ProjectReference Include="../../src/NextBattle.Core/NextBattle.Core.csproj" />
     <ProjectReference Include="../../samples/Demo.Server/Demo.Server.csproj" />
   </ItemGroup>

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <!--
+    跨服通道：逻辑服之间、逻辑服与跨服服之间的内部 RPC。
+
+    刻意**不**依赖 NexTs.Hosting：这一层要能被宿主装配，也要能被一个只做仲裁的
+    小进程直接 new 起来，多引一层宿主等于让"跨服服"必须带上整套游戏宿主配置。
+
+    协议与客户端帧分离：同一个 Frame 编解码，但消息号落在内部号段 0x2000_xxxx，
+    且必须先完成 HMAC 握手。客户端帧一旦能打进这个号段，就等于任何人都能冒充
+    某个逻辑服的身份去写另一个服的玩家状态。
+  -->
+  <ItemGroup>
+    <ProjectReference Include="../NexTs.Core/NexTs.Core.csproj" />
+    <ProjectReference Include="../NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
+  </ItemGroup>
+</Project>

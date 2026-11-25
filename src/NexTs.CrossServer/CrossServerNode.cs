@@ -1,0 +1,382 @@
+using System;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+using NexTs.Distribution;
+using NexTs.Protocol;
+using NexTs.Time;
+using NexTs.Transport;
+using NexTs.Transport.Tcp;
+
+namespace NexTs.CrossServer;
+
+/// <summary>跨服通道的配置。两端（逻辑服与跨服服）共用一个形状，各自只用自己那几项。</summary>
+public sealed class CrossServerOptions
+{
+    /// <summary>本节点名。握手时交给对端，对端的归属表按它做路由。</summary>
+    public string NodeId { get; init; } = "node-1";
+
+    /// <summary>
+    /// 共享密钥。<b>空字符串会让 <see cref="CrossServerNode"/> 拒绝启动</b>——
+    /// 一个没有鉴权的内部端口等于给所有人开了写别人玩家状态的后门，
+    /// 而"上线前再配"这种计划从来没兑现过。
+    /// </summary>
+    public string Secret { get; init; } = string.Empty;
+
+    /// <summary>监听端口，0 = 任意可用端口（测试用）。</summary>
+    public int Port { get; init; }
+
+    /// <summary>监听地址。<c>null</c> = <see cref="IPAddress.Loopback"/>：跨服端口默认不出本机。</summary>
+    public IPAddress? ListenAddress { get; init; }
+
+    public int MaxFrameSize { get; init; } = FrameCodec.DefaultMaxFrameSize;
+
+    /// <summary>握手超时。未认证的连接最多活这么久。</summary>
+    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>单次跨服调用超时。超时后调用方拿到 Error，而不是一直等。</summary>
+    public TimeSpan CallTimeout { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>发起连接的超时。默认 TCP 连接超时是分钟级，跨服最怕「不知道对端死了」。</summary>
+    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>时间源。必须注入：连接年龄与握手超时都要可被测试推进，否则超时逻辑只能靠 sleep 验。</summary>
+    public IClock Clock { get; init; } = SystemClock.Instance;
+
+    /// <summary>单条连接允许积压的入站帧数。满了就断链，而不是让内存跟着对端的发送速度涨。</summary>
+    public int InboxCapacity { get; init; } = 1024;
+
+    public int Backlog { get; init; } = 128;
+    public int SocketBufferBytes { get; init; }
+    public int MaxConnections { get; init; } = 256;
+
+    internal void EnsureNodeSide()
+    {
+        if (string.IsNullOrEmpty(Secret))
+            throw new ArgumentException(
+                "跨服节点必须配置 Secret：没有鉴权的内部端口可以被用来写任意玩家的状态", nameof(Secret));
+        if (string.IsNullOrEmpty(NodeId)) throw new ArgumentException("NodeId 不能为空", nameof(NodeId));
+        if (HandshakeTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(HandshakeTimeout));
+        if (MaxConnections <= 0) throw new ArgumentOutOfRangeException(nameof(MaxConnections));
+    }
+
+    internal void EnsureClientSide()
+    {
+        if (string.IsNullOrEmpty(Secret))
+            throw new ArgumentException("跨服客户端必须配置 Secret", nameof(Secret));
+        if (string.IsNullOrEmpty(NodeId)) throw new ArgumentException("NodeId 不能为空", nameof(NodeId));
+        if (CallTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(CallTimeout));
+    }
+}
+
+/// <summary>一次跨服调用的上下文。对端 handler 看到的就是它。</summary>
+public readonly record struct CrossServerCall(
+    string RemoteNode,
+    long Uid,
+    int MsgId,
+    long IdemToken,
+    ReadOnlyMemory<byte> Payload);
+
+/// <summary>
+/// 跨服调用处理器。返回应答载荷；抛异常会被回成 <c>Error</c> 帧，
+/// 而不是让连接静默断掉——「对端处理失败」和「对端不见了」是完全不同的处置。
+/// </summary>
+public delegate ValueTask<byte[]?> CrossServerHandler(CrossServerCall call, CancellationToken ct);
+
+/// <summary>
+/// 跨服服：监听内部端口，按消息号分发跨服调用。
+///
+/// <para>
+/// 它<b>不是</b>另一个 <c>ServerHost</c>：没有会话、没有登录、没有玩家 Actor。
+/// 它只做「收到请求 → 算 → 回结果」，因为跨服服唯一被允许扮演的角色是
+/// <b>仲裁者</b>（战斗重算、竞技场配对），而不是第二份玩家状态的写者。
+/// 一旦它开始写玩家状态，「谁是唯一写者」这条线就断了，后面所有的幂等与版本号都失去意义。
+/// </para>
+/// </summary>
+public sealed class CrossServerNode : IAsyncDisposable
+{
+    private readonly CrossServerOptions _options;
+    private readonly TcpServerTransport _transport;
+    private readonly ConcurrentDictionary<long, ConnectionState> _connections = new();
+    private readonly ConcurrentDictionary<int, CrossServerHandler> _handlers = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private Task? _sweeper;
+    private int _disposed;
+
+    public CrossServerNode(CrossServerOptions options)
+    {
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        options.EnsureNodeSide();
+        _transport = new TcpServerTransport(
+            options.ListenAddress ?? IPAddress.Loopback,
+            options.Port,
+            tls: null,
+            backlog: options.Backlog,
+            socketBufferBytes: options.SocketBufferBytes);
+        _transport.Attach(new Sink(this));
+    }
+
+    /// <summary>实际监听端口（配置为 0 时由系统分配）。</summary>
+    public int Port => _transport.BoundPort;
+
+    /// <summary>当前已通过握手的连接数（用于「杀掉对端后本端连接确实清掉了」这类断言）。</summary>
+    public int LiveConnections
+    {
+        get
+        {
+            var n = 0;
+            foreach (var pair in _connections) if (pair.Value.Authenticated) n++;
+            return n;
+        }
+    }
+
+    /// <summary>注册一个消息号的处理器。重复注册直接抛：静默覆盖会让后注册的那个永远收不到消息，而两端都不会报错。</summary>
+    public void Map(int msgId, CrossServerHandler handler)
+    {
+        if (msgId < CrossServerWire.BusinessMsgIdBase)
+            throw new ArgumentOutOfRangeException(nameof(msgId),
+                $"跨服业务消息号必须 ≥ 0x{CrossServerWire.BusinessMsgIdBase:X8}（内部号段被控制帧占用）");
+        if (!_handlers.TryAdd(msgId, handler))
+            throw new InvalidOperationException($"消息号 0x{msgId:X8} 已注册过处理器");
+    }
+
+    public Task StartAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        var started = _transport.StartAsync(ct);
+        _sweeper = SweepHandshakesAsync();
+        return started;
+    }
+
+    public async Task StopAsync()
+    {
+        await _transport.StopAsync().ConfigureAwait(false);
+        _lifetime.Cancel();
+        if (_sweeper is not null)
+            try { await _sweeper.ConfigureAwait(false); } catch { }
+    }
+
+    /// <summary>
+    /// 未认证的连接不能靠客户端自己守规矩：连上来不说话就是白占一个句柄。
+    /// 每 250ms 扫一遍，比给每条连接挂一个定时器省得多（跨服连接数是个位数到几十）。
+    /// </summary>
+    private async Task SweepHandshakesAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_lifetime.Token).ConfigureAwait(false))
+            {
+                var now = _options.Clock.TimestampMs;
+                foreach (var pair in _connections)
+                {
+                    var state = pair.Value;
+                    if (!state.Authenticated && now - state.CreatedAtMs >= (long)_options.HandshakeTimeout.TotalMilliseconds)
+                    {
+                        state.Close("握手超时");
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private sealed class ConnectionState
+    {
+        public required IConnection Connection { get; init; }
+        public required long CreatedAtMs { get; init; }
+        public required FrameAssembler Assembler { get; init; }
+        public required Channel<Frame> Inbox { get; init; }
+        public string RemoteNode { get; set; } = string.Empty;
+        public bool Authenticated { get; set; }
+        public Task? Pump { get; set; }
+        private int _closed;
+
+        public bool IsClosed => Volatile.Read(ref _closed) != 0;
+
+        public void Close(string reason)
+        {
+            if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+            Inbox.Writer.TryComplete();
+            Connection.Close();
+            _ = reason; // 留参数是为了日志/断言的调用点可读，不在这一层打日志（没有 ILogSink）
+        }
+    }
+
+    private sealed class Sink : ITransportSink
+    {
+        private readonly CrossServerNode _node;
+
+        public Sink(CrossServerNode node) => _node = node;
+
+        public void OnConnected(IConnection connection)
+        {
+            if (_node._connections.Count >= _node._options.MaxConnections)
+            {
+                connection.Close();
+                return;
+            }
+
+            var state = new ConnectionState
+            {
+                Connection = connection,
+                CreatedAtMs = _node._options.Clock.TimestampMs,
+                Assembler = new FrameAssembler(_node._options.MaxFrameSize),
+                // 有界是硬要求：入站队列唯一的写者是传输层的读循环，
+                // 无界的话「对端发了 100 万个调用、本端处理不过来」会让内存跟着对端的速度涨。
+                // 满了就断掉这条连接——对端是可以重连的逻辑服，不是必须无损的终端玩家。
+                Inbox = Channel.CreateBounded<Frame>(new BoundedChannelOptions(_node._options.InboxCapacity)
+                {
+                    SingleReader = true,
+                    SingleWriter = true,
+                    FullMode = BoundedChannelFullMode.Wait,
+                    AllowSynchronousContinuations = false,
+                }),
+            };
+            _node._connections[connection.Id] = state;
+            state.Pump = _node.PumpAsync(state);
+        }
+
+        public void OnDisconnected(IConnection connection)
+        {
+            // TryRemove 而不是 TryGetValue：断开可能先于 OnConnected 的登记被观察到，
+            // 那种情况下这里什么也不该做。
+            if (_node._connections.TryRemove(connection.Id, out var state))
+                state.Close("对端断开");
+        }
+
+        public void OnData(IConnection connection, ReadOnlyMemory<byte> data)
+        {
+            if (!_node._connections.TryGetValue(connection.Id, out var state)) return;
+
+            state.Assembler.Append(data.Span);
+            while (state.Assembler.TryRead(out var frame))
+            {
+                if (!state.Inbox.Writer.TryWrite(frame))
+                {
+                    // TryWrite 失败有两种原因：已关闭，或满了。两种都必须断链——
+                    // 静默丢一帧会让「这个 RequestId 永远等不到应答」，而调用方只能等到超时。
+                    state.Close(state.IsClosed ? "入站队列已关闭" : "入站队列积压超限");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// <summary>单条连接的处理循环：串行处理，保住「同一个 uid 的调用不交错」这条顺序保证。</summary>
+    private async Task PumpAsync(ConnectionState state)
+    {
+        try
+        {
+            await foreach (var frame in state.Inbox.Reader.ReadAllAsync(_lifetime.Token).ConfigureAwait(false))
+            {
+                if (!state.Authenticated)
+                {
+                    if (!HandleHello(state, frame)) return;
+                    continue;
+                }
+
+                await HandleCallAsync(state, frame).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch
+        {
+            // 读循环里的异常意味着这条连接已经不可用；清掉它，让调用方在下一次调用时重连。
+        }
+        finally
+        {
+            state.Close("处理循环结束");
+        }
+    }
+
+    private bool HandleHello(ConnectionState state, in Frame frame)
+    {
+        if (frame.MsgId != CrossServerWire.HelloMsgId)
+        {
+            state.Close("未握手就发了业务帧");
+            return false;
+        }
+
+        if (!CrossServerWire.TryDecodeHello(frame.Payload.Span, System.Text.Encoding.UTF8.GetBytes(_options.Secret), out var nodeId))
+        {
+            // 不区分「密钥错」与「格式错」：说清楚哪一步失败，等于把爆破的提示交给对方。
+            state.Close("握手校验失败");
+            return false;
+        }
+
+        state.RemoteNode = nodeId;
+        state.Authenticated = true;
+        _ = state.Connection.SendAsync(
+            FrameCodec.ToArray(new Frame(FrameFlags.Notify, CrossServerWire.HelloAckMsgId, 0, ReadOnlyMemory<byte>.Empty)),
+            CancellationToken.None);
+        return true;
+    }
+
+    private async Task HandleCallAsync(ConnectionState state, Frame frame)
+    {
+        if (frame.MsgId != CrossServerWire.CallMsgId)
+        {
+            // 已认证的对端发来未知帧：可能是版本不一致。断掉比静默丢弃好，
+            // 因为静默丢弃的表现是「调用方等超时」，排查会从网络开始而不是从版本开始。
+            state.Close($"未知的跨服帧 0x{frame.MsgId:X8}");
+            return;
+        }
+
+        if (!CrossServerWire.TryDecodeCall(frame.Payload.Span, out var request))
+        {
+            await ReplyErrorAsync(state, frame.RequestId, "跨服请求载荷无法解析").ConfigureAwait(false);
+            return;
+        }
+
+        if (request.MsgId == 0 || CrossServerWire.IsControlMsgId(request.MsgId))
+        {
+            await ReplyErrorAsync(state, frame.RequestId, $"目标消息号 0x{request.MsgId:X8} 非法").ConfigureAwait(false);
+            return;
+        }
+
+        if (!_handlers.TryGetValue(request.MsgId, out var handler))
+        {
+            await ReplyErrorAsync(state, frame.RequestId, $"没有为消息号 0x{request.MsgId:X8} 注册跨服处理器").ConfigureAwait(false);
+            return;
+        }
+
+        var call = new CrossServerCall(state.RemoteNode, request.Uid, request.MsgId, request.IdemToken, request.Payload);
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            cts.CancelAfter(_options.CallTimeout);
+            var payload = await handler(call, cts.Token).ConfigureAwait(false);
+            var reply = new Frame(FrameFlags.RpcResponse, CrossServerWire.CallReplyMsgId, frame.RequestId,
+                payload ?? Array.Empty<byte>());
+            await state.Connection.SendAsync(FrameCodec.ToArray(reply, _options.MaxFrameSize), CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await ReplyErrorAsync(state, frame.RequestId, ex.Message).ConfigureAwait(false);
+        }
+    }
+
+    private Task ReplyErrorAsync(ConnectionState state, int requestId, string message)
+    {
+        var reply = new Frame(
+            FrameFlags.RpcResponse | FrameFlags.Error,
+            CrossServerWire.CallReplyMsgId,
+            requestId,
+            new ErrorPayload(ErrorCodes.Internal, message).Encode());
+        return state.Connection
+            .SendAsync(FrameCodec.ToArray(reply, _options.MaxFrameSize), CancellationToken.None)
+            .AsTask();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await StopAsync().ConfigureAwait(false);
+        _lifetime.Dispose();
+        await _transport.DisposeAsync().ConfigureAwait(false);
+    }
+}
