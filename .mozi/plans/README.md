@@ -84,7 +84,7 @@ Lane B 第 4–6 周排的是 02#6 定时器 → 02#7 推送。**若卡牌部分
 | 02 | #5 遗留：落库失败汇总 | ✅ | 容器层聚合 `PersistError`/`PersistFailures`/`LastPersistError`，`[73]` 5 条 |
 | 03 | #9 位置透明预留 | ✅ | 4 接口 + 2 张所有权表在 `src/NexTs.Core/Distribution/`；架构规则第 7 条，`[74]` 13 条 |
 | 03 | #10 `IdemToken` | ✅ | 可选 8 字节帧头；跨连接重放 + RequestId 重写，`[75]` 28 条 |
-| 03 | #15 outbox | ✅ | 一笔一条文档 + `ExpectedVersion` 判生死；启动恢复绕回 Actor；`[76]` 23 条 |
+| 03 | #15 outbox | ✅ | 一笔一条文档 + `ExpectedVersion` 判生死；启动恢复绕回 Actor；`[76]` 23 条；开/不开对比均摊 **9 B/请求**、状态写放大不变 |
 | 03 | #10 Redis 状态表 / #17 混沌压测 | ⬜ | 未开工 |
 | 04 | 确定性战斗内核 | ⬜ | 未开工 |
 

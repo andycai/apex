@@ -95,6 +95,30 @@ internal static class Program
             Console.WriteLine("[bench] 存储：内存（**写放大数字不代表 Mongo 真实成本**）");
         }
 
+        // outbox：存副作用记录。--outbox 关着时两个都不传，
+        // 这样「开 / 不开」两轮的差别只有这一个变量。
+        CountingOutboxStore? outboxCounter = null;
+        IOutboxStore? outboxStore = null;
+        IOutboxSink? outboxSink = null;
+        if (cfg.Outbox)
+        {
+            var inner = cfg.Mongo is { Length: > 0 }
+                ? (IOutboxStore)MongoOutboxStore.Create(new MongoOptions
+                {
+                    ConnectionString = cfg.Mongo,
+                    Database = cfg.Database,
+                })
+                : new InMemoryOutboxStore();
+            if (inner is MongoOutboxStore mongoOutbox)
+                await mongoOutbox.EnsureIndexesAsync().ConfigureAwait(false);
+            outboxCounter = new CountingOutboxStore(inner);
+            outboxStore = outboxCounter;
+            // 基准的消费端什么都不做：要量的是 outbox 的写入成本，
+            // 真发邮件会把「下游延迟」混进数字里。
+            outboxSink = new NoopBenchSink();
+            Console.WriteLine($"[bench] outbox：开（{(cfg.Mongo is { Length: > 0 } ? "MongoDB" : "内存")}）");
+        }
+
         // 登录复用演示仓的 LoginHandler，所以三个静态注入点必须给它
         LoginHandler.VerifyPassword = DemoAccounts.Verify;
         LoginHandler.VerifyTicket = DemoAuth.Tokens.VerifyClaims;
@@ -113,7 +137,8 @@ internal static class Program
             // 这里必须自己挂上去：首次实测就是因此发现「100 个 actor 一个都没落库」而进程毫不知情。
             ActorFactory = (id, clock) =>
             {
-                var actor = new BenchPlayerActor(id, storage, clock, TimeSpan.FromSeconds(5));
+                var actor = new BenchPlayerActor(id, storage, clock, TimeSpan.FromSeconds(5),
+                    outbox: outboxStore, outboxSink: outboxSink);
                 actor.PersistError += (failed, ex) =>
                     Console.WriteLine($"[persist-error] {failed}: {ex.GetType().Name}: {ex.Message}");
                 return actor;
@@ -210,7 +235,8 @@ internal static class Program
 
             var after = server.Snapshot();
             Report(cfg, stats, sw.Elapsed, gc0End - gc0, gc1End - gc1, gc2End - gc2,
-                allocEnd - allocStart, saves, bytes, partitionWrites, counting, actors.Count, before, after);
+                allocEnd - allocStart, saves, bytes, partitionWrites, counting, actors.Count, before, after,
+                outboxCounter);
         }
         finally
         {
@@ -347,7 +373,8 @@ internal static class Program
     private static void Report(
         BenchConfig cfg, BenchStats stats, TimeSpan elapsed,
         int gc0, int gc1, int gc2, long allocated, long saves, long bytes, long partitionWrites,
-        CountingRepository counting, int actorCount, ServerCounters before, ServerCounters after)
+        CountingRepository counting, int actorCount, ServerCounters before, ServerCounters after,
+        CountingOutboxStore? outbox)
     {
         var lat = stats.LatencySnapshot();
         double throughput = stats.Count / elapsed.TotalSeconds;
@@ -385,6 +412,20 @@ internal static class Program
             Console.WriteLine($"  分区 {partition,-10} {average,10:F0} B");
         Console.WriteLine($"连接数        {after.Connections}（接受 {after.Accepted}，拒连 {after.RejectedUnauthenticated + after.RejectedOverflow}，限速 {after.RateLimited}）");
         Console.WriteLine($"慢消费者丢弃  {after.SlowConsumerDropped}");
+        if (outbox is not null)
+        {
+            // outbox 的写入不进状态仓储的计数里：不单独列出来，就会得出
+            // 「开 outbox 没有代价」这个结论，而它每次结算要多一次文档往返。
+            double outboxMb = outbox.Bytes / elapsed.TotalSeconds / (1024 * 1024);
+            Console.WriteLine($"outbox 写入   {outbox.Ops} 笔 / {outbox.Bytes / 1024.0:F0} KB（{outboxMb:F2} MB/s）");
+            Console.WriteLine($"outbox 删除   {outbox.Deletes}（应 ≈ 写入笔数：投递成功即删）");
+            Console.WriteLine($"outbox 合计   {(bytes + outbox.Bytes) / elapsed.TotalSeconds / (1024 * 1024):F2} MB/s（含状态与 outbox）");
+            Console.WriteLine($"outbox 均摊   {outbox.Bytes / (double)Math.Max(1, stats.Count):F0} B 每请求");
+        }
+        else
+        {
+            Console.WriteLine("outbox        未开启（对照轮）");
+        }
         Console.WriteLine($"常驻内存      {Environment.WorkingSet / (1024.0 * 1024.0):F0} MB");
         Console.WriteLine($"托管堆        {GC.GetTotalMemory(false) / (1024.0 * 1024.0):F1} MB");
     }
@@ -417,6 +458,9 @@ internal sealed class BenchConfig
     /// <summary>只跑分配归因（每帧 876B 拆到构造级），不建服务端。</summary>
     public bool AllocAttr { get; private init; }
 
+    /// <summary>开启 outbox（结算时多记一笔副作用）。用它跑「开 / 不开」两轮对比写放大。</summary>
+    public bool Outbox { get; private init; }
+
     public static BenchConfig Parse(string[] args)
     {
         var cfg = new BenchConfig();
@@ -440,6 +484,7 @@ internal sealed class BenchConfig
                 case "--push-members": cfg = cfg.With(pushMembers: int.Parse(Value())); break;
                 case "--push-rate": cfg = cfg.With(pushRate: int.Parse(Value())); break;
                 case "--alloc-attr": cfg = cfg.With(allocAttr: true); break;
+                case "--outbox": cfg = cfg.With(outbox: true); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -451,7 +496,8 @@ internal sealed class BenchConfig
     private BenchConfig With(int? actors = null, int? connections = null, int? rate = null,
         int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
         bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null,
-        int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null)
+        int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null,
+        bool? outbox = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -469,6 +515,7 @@ internal sealed class BenchConfig
             PushMembers = pushMembers ?? PushMembers,
             PushRate = pushRate ?? PushRate,
             AllocAttr = allocAttr ?? AllocAttr,
+            Outbox = outbox ?? Outbox,
         };
 }
 

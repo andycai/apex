@@ -21,6 +21,9 @@ namespace NexTs.Bench;
 /// </summary>
 public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
 {
+    /// <summary>结算副作用的种类名。消费端按它分派，框架不解释。</summary>
+    public const string SettleOpKind = "bench.settle";
+
     private readonly long _uid;
     private readonly IClock _clock;
 
@@ -28,8 +31,10 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
         ActorId id,
         IStateRepository<BenchPlayerState> repository,
         IClock clock,
-        TimeSpan? persistInterval = null)
-        : base(id, repository, clock, persistInterval)
+        TimeSpan? persistInterval = null,
+        IOutboxStore? outbox = null,
+        IOutboxSink? outboxSink = null)
+        : base(id, repository, clock, persistInterval, outbox: outbox, outboxSink: outboxSink)
     {
         _uid = long.Parse(id.Key);
         _clock = clock;
@@ -115,6 +120,12 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
                 MarkDirty(BenchPartitions.Base);
                 MarkDirty(BenchPartitions.Troop(troop.TroopId));
                 if (timerIndex >= 0) MarkDirty(BenchPartitions.Timers);
+                // 结算要发一封战报邮件：这是「状态 + 另一个文档」的典型组合，
+                // 也就是 outbox 存在的理由。开着 --outbox 时才进这一支，
+                // 好让「开 / 不开」两轮除这一个变量外完全一致。
+                if (HasOutbox)
+                    EnqueueOutbox(SettleOpKind,
+                        System.Text.Encoding.UTF8.GetBytes($"{State.Uid}|{loot}"));
                 await CommitAsync(ct).ConfigureAwait(false);   // 经济入账：回包前必须落库
                 return new BenchSettleDto(loot, State.Coins, _clock.TimestampMs);
             }
