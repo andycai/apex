@@ -36,10 +36,12 @@ RULES = [
         "无界队列把内存交给对端控制；三条过载边界都是有界队列。",
     ),
     (
-        "时间源收敛（只允许 Time/ 与 Persistence.Mongo 读墙钟）",
+        "时间源收敛（只允许 Time/ 与 Persistence.* 读墙钟）",
         r"DateTime(?:Offset)?\.(?:Utc)?Now|DateTime\.Today|Environment\.TickCount|Stopwatch\.GetTimestamp|\bTimeProvider\b",
-        lambda p: p.startswith("src/") and not p.startswith((CORE + "Time/", "src/Apex.Persistence.Mongo/")),
+        lambda p: p.startswith("src/") and not p.startswith(
+            (CORE + "Time/", "src/Apex.Persistence.Mongo/", "src/Apex.Persistence.MySql/")),
         "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。本地时间比 UTC 更禁；"
+        "（持久化适配器是例外：它们要写 updated_at / due_at 这些库侧时间戳，且那是数据不是判断。）"
         "Stopwatch/TimeProvider 一并禁——同时存在两套时间抽象，就是下一次不一致的种子。"
         "（不管 samples：宿主里的超时判定与演示令牌过期用的是真墙钟，那是测试自己的时钟，不是框架的判断。）",
     ),
@@ -154,6 +156,8 @@ PACKAGE_WHITELIST = {
         "protobuf 运行时本身就是外部库，没有替代品",
     "src/Apex.Persistence.Mongo/Apex.Persistence.Mongo.csproj":
         "仓储实现必然依赖驱动；它已在 src/ 最外层，Core 不引用它",
+    "src/Apex.Persistence.MySql/Apex.Persistence.MySql.csproj":
+        "同上：MySQL 仓储必然依赖 MySqlConnector，Core 不引用它",
 }
 
 
