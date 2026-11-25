@@ -63,7 +63,11 @@
     "MarchSettleReq": 18011,
     "MarchSettleRes": 18012,
     "MailPullReq": 18013,
-    "MailPullRes": 18014
+    "MailPullRes": 18014,
+    "BattleStartReq": 18015,
+    "BattleStartRes": 18016,
+    "BattleReportReq": 18017,
+    "BattleReportRes": 18018
   },
   "kinds": {
     "C2G_LoginRequest": {
@@ -106,7 +110,10 @@
     "CitySnapshotReq": {
       "kind": "rpc_req",
       "resp": "CitySnapshotRes",
-      "quota": { "perSecond": 1, "burst": 3 }
+      "quota": {
+        "perSecond": 1,
+        "burst": 3
+      }
     },
     "CitySnapshotRes": {
       "kind": "rpc_resp"
@@ -114,7 +121,10 @@
     "MarchOrderReq": {
       "kind": "rpc_req",
       "resp": "MarchOrderRes",
-      "quota": { "perSecond": 1, "burst": 2 }
+      "quota": {
+        "perSecond": 1,
+        "burst": 2
+      }
     },
     "MarchOrderRes": {
       "kind": "rpc_resp"
@@ -129,9 +139,30 @@
     "MailPullReq": {
       "kind": "rpc_req",
       "resp": "MailPullRes",
-      "quota": { "perSecond": 2, "burst": 5 }
+      "quota": {
+        "perSecond": 2,
+        "burst": 5
+      }
     },
     "MailPullRes": {
+      "kind": "rpc_resp"
+    },
+    "BattleStartReq": {
+      "kind": "rpc_req",
+      "resp": "BattleStartRes",
+      "quota": {
+        "perSecond": 1,
+        "burst": 2
+      }
+    },
+    "BattleStartRes": {
+      "kind": "rpc_resp"
+    },
+    "BattleReportReq": {
+      "kind": "rpc_req",
+      "resp": "BattleReportRes"
+    },
+    "BattleReportRes": {
       "kind": "rpc_resp"
     }
   },

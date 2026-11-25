@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using NexTs.Actors;
+using NexTs.Battle;
 using NexTs.Diagnostics;
 using NexTs.HotReload;
 using NexTs.Protocol;
@@ -61,6 +62,9 @@ public sealed class ServerOptions
     /// </para>
     /// </summary>
     public int PushQueueCapacity { get; init; } = 256;
+
+    /// <summary>战斗票表的容量。5000 在线、每人每秒 1 场、5 分钟有效期 → 峰值约 25 万，按需调。</summary>
+    public int BattleTicketCapacity { get; init; } = BattleTicketStore.DefaultCapacity;
 
     /// <summary>
     /// 一次合并写的字节上限。放队列里攒的帧拼进同一段 buffer 再一次 <c>SendAsync</c>。
@@ -284,6 +288,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// <summary>进程内推送分组的订阅表（guild / alliance / zone / channel）。</summary>
     public PushGroups Push { get; }
 
+    /// <summary>
+    /// 战斗票：服务端签发种子 + 一次性兑换。战斗规则本身属于业务，框架只负责
+    /// 「种子不能由客户端挑」与「一个种子只能交一份结果」这两件与公平相关的事。
+    /// </summary>
+    public BattleTicketStore BattleTickets { get; }
+
     /// <summary>向推送组广播。编码一次、多连接共享。</summary>
     public PushBroadcaster Broadcaster { get; }
 
@@ -333,6 +343,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _options = options ?? new ServerOptions();
         Players = new PlayerSessionRegistry(_options.Clock);
         Push = new PushGroups();
+        BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
         if (_options.PushQueueCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "PushQueueCapacity 必须为正数");
         if (_options.PushBatchBytes <= 0)
@@ -389,6 +400,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             .Add(Router)
             .Add(Serializers)
             .Add(HotReload)
+            .Add(BattleTickets)
             .Add<ISessionAuthenticator>(this);
         if (Actors is not null) Services.Add(Actors);
         if (Ownership is not null) Services.Add(Ownership);

@@ -180,3 +180,42 @@ message MailPullRes {
   int32 mail_count = 2;
   int64 last_mail_id = 3;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 战斗校验（Plan 04 判据 4）。
+//
+// 种子由**服务端**发，不能让客户端带：客户端自带种子就能刷到有利开局，
+// 「前端算完后端校验」会退化成「前端挑结果」。
+// 上报的是**输入流 + 种子 + 摘要**，不是只报摘要——只报摘要等于让客户端
+// 自己宣布战果，服务端没有可重算的对象。
+// ─────────────────────────────────────────────────────────────────────────────
+
+message BattleStartReq {
+  int32 stage_id = 1;
+}
+
+message BattleStartRes {
+  int32  code         = 1;
+  int64  battle_id    = 2;
+  uint64 seed         = 3;   // 服务端签发，一次性
+  int32  rule_version = 4;   // 与配置表版本绑定，老录像要用老版本回放
+}
+
+message BattleReportReq {
+  int64  battle_id      = 1;
+  // 指令流：每条 12 字节（tick / unit_id / target_id 各 int32 小端）。
+  // 用定长而不是 protobuf repeated：同一份字节要能被 Unity 侧与 nexts 侧
+  // 逐位相同地解析，多一层编码就多一处可能漂移的地方。
+  bytes  command_stream = 2;
+  uint64 result_hash    = 3;   // 客户端算出的摘要
+  int32  ticks          = 4;
+  int32  actions        = 5;
+  int32  winner_side    = 6;   // -1 平局
+}
+
+message BattleReportRes {
+  int32  code        = 1;
+  bool   accepted    = 2;   // 服务端重算后与客户端结论一致
+  uint64 server_hash = 3;   // 不一致时把服务端的答案原样给出，便于定位是数值还是规则漂移
+  int64  coins       = 4;   // 权威奖励，只有 accepted 才有
+}

@@ -81,6 +81,15 @@ public static class NexTsTelemetry
         Meter.CreateCounter<long>("nexts.actor.persist_failures", unit: "{failure}",
             description: "后台落库失败次数（内存状态可能已领先于库，数据正在丢）");
 
+    /// <summary>
+    /// 客户端上报的战斗摘要与服务端重算不一致的次数。正常恒为 0；
+    /// 一旦上升，要么是客户端改了数值，要么是两端规则/定点实现已经开始漂移——
+    /// 后者的表现与前者完全一样，所以这个计数器必须能单独看到，不能只看日志。
+    /// </summary>
+    public static readonly Counter<long> BattleMismatch =
+        Meter.CreateCounter<long>("nexts.battle.mismatch", unit: "{battle}",
+            description: "客户端上报的战斗摘要与服务端重算不一致的场次");
+
     /// <summary>开一条 handler 跟踪。没有监听者时返回 null，调用方必须判空。</summary>
     public static Activity? StartHandler(int msgId, long uid)
     {

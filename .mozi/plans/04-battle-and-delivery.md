@@ -22,7 +22,7 @@
 | 1 | **同一战斗输入跑 100 次，结果哈希逐字节相同** | ✅ `[78]` 29 条 + `--battle-bench` 每轮比对 |
 | 2 | **arm64(macOS) / x86_64(Linux) / IL2CPP(iOS 模拟器) 三平台结果哈希一致** | ⬜ |
 | 3 | 单场战斗重算耗时测出（p50/p99），写进容量表 | ✅ 12 单位 p99 0.036ms / 60 单位 0.183ms |
-| 4 | 客户端上报的是**输入流 + 种子 + 摘要**（不是只报摘要），服务端重算后比对，不一致率可观测 | ⬜ 协议未定义 |
+| 4 | 客户端上报的是**输入流 + 种子 + 摘要**（不是只报摘要），服务端重算后比对，不一致率可观测 | ✅ 契约 + 票表 + 端到端 `[79]` 30 条 |
 | 5 | 业务仓升级框架**只改版本号**，不改一行代码即可编译通过 | ⬜ |
 | 6 | 密钥支持 `kid` 轮换；同一账号可踢指定设备（jti 级）；GM 操作有审计记录 | ⬜ |
 | 7 | Unity IL2CPP 构建下客户端自测全绿（现在 README 自认未验） | ⬜ |
@@ -66,9 +66,9 @@ G2C_BattleResult → { ok | mismatch, 权威奖励 }
 - 确定性是最容易被"顺手优化"破坏的性质。必须有一条 CI：每次提交跑 100 次同输入比对哈希。没有这条，三周后一定漂移。
 - 数值策划改表 = 改战斗行为 → **战斗版本号必须跟配置表版本绑定**，老录像要用老版本回放。
 
-#### 实施记录（核心已落地 2026-11-25；协议与录像未做）
+#### 实施记录（核心 + 上报协议已落地 2026-11-25；录像与三平台未做）
 
-新工程 `src/NextBattle.Core`（5 文件 / 约 900 行，已 `dotnet sln add`）：`Fix.cs`、`FixMath.cs`、`BattleRandom.cs`、`BattleModel.cs`、`BattleEngine.cs`。
+新工程 `src/NextBattle.Core`（6 文件 / 约 1050 行，已 `dotnet sln add`）：`Fix.cs`、`FixMath.cs`、`BattleRandom.cs`、`BattleModel.cs`、`BattleEngine.cs`、`BattleCommandCodec.cs`。
 
 **四处偏离计划原文，都是实施中被 netstandard2.1 逼出来的**：
 
@@ -99,7 +99,33 @@ G2C_BattleResult → { ok | mismatch, 权威奖励 }
 | 30v30（60 单位） | 24 / 460 | 0.163ms | 0.183ms | 0.394ms | ≈5,500 场/s |
 
   → **比计划假设的 200ms/场 快三个数量级**。Plan 03 里「每服每秒 10 场、每场 200ms 需 2 核专职」的估算可以作废：12 单位一场占 0.036ms，**单核就能仲裁近 3 万场/s**，跨服服不需要为战斗单独开机器。判据从「p99 < 20ms 就全量重算」收紧为 **p99 < 5ms 且结果摘要 100% 一致**，两条都过，故策略定为**全量重算**（不抽样）。
-- 判据 2 / 4 / 5 / 6 / 7 未开始：三平台哈希（需 Unity/IL2CPP）、上报协议 `C2G_BattleStart`/`C2G_BattleReport`/`G2C_BattleResult`、跨仓打包、`kid` 轮换、IL2CPP 验证。
+- 判据 2 / 5 / 6 / 7 未开始：三平台哈希（需 Unity/IL2CPP）、跨仓打包、`kid` 轮换、IL2CPP 验证。
+
+#### 实施记录（判据 4 上报协议，已完成 2026-11-25）
+
+**契约**（`proto/messages.proto` 尾部 4 条 + `proto/msg_id.json` 号段 18015–18018）：`BattleStartReq{stage_id}` / `BattleStartRes{code, battle_id, seed, rule_version}` / `BattleReportReq{battle_id, command_stream, result_hash, ticks, actions, winner_side}` / `BattleReportRes{code, accepted, server_hash, coins}`。`BattleStartReq` 配了 `quota {perSecond: 1, burst: 2}`——开战是低频动作，被刷说明客户端在循环重开以抽种子。
+
+**三条不写在计划里但比计划更要紧的约束**（写进 proto 注释）：
+
+| 约束 | 做错会怎样 | 落点 |
+| --- | --- | --- |
+| 种子必须**服务端**签发，且密码学随机 | 客户端自带种子 = 自带开局；用时间戳/`Random` 则可由 battle_id 反推 | `BattleStartHandler`（`RandomNumberGenerator.Fill`），种子由 `session.UserId` 持有 |
+| 票**兑换一次即作废** | 同一场战斗能交两份结果，挑有利的那份领奖 | `src/NexTs.Core/Battle/BattleTicketStore.cs` 的 `TryRedeem`（`TryRemove` 语义） |
+| 比的必须是**摘要**而不是胜负 | 「改了伤害公式但恰好还赢」会被放行，而那正是最需要发现的一类改动 | `DemoBattleVerifier.Verify` 比 `outcome.Hash64 != req.ResultHash` |
+
+**新增文件**：`src/NexTs.Core/Battle/BattleTicketStore.cs`（`BattleTicket` record + `Issue`/`TryRedeem`/`Issued`/`Redeemed`/`Rejected`；容量满时抛而不是静默丢票——「丢票 = 玩家白打一场」）；`src/NextBattle.Core/BattleCommandCodec.cs`（每条 12 字节定长，手写移位而非 `BitConverter`，长度不是 12 的整数倍直接抛）；`samples/Demo.Server/BattleVerifier.cs`（`DemoBattleRules` + `DemoBattleVerifier`）；`samples/Demo.Server/BattleHandlers.cs`（`BattleStartHandler`/`BattleReportHandler`）。
+
+**接线**：`ServerHost` 的构造把 `BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity)` 直接登记进 `Services`（`ServerOptions.BattleTicketCapacity` 默认 `BattleTicketStore.DefaultCapacity = 8192`）——放框架而不是逐个宿主 `Services.Add`，因为 `RegisterGenerated()` 的调用点有十多处，漏一处就是 `Require` 在启动时抛「未注册服务」。`NexTsTelemetry` 新增第 10 个仪器 `nexts.battle.mismatch`。
+
+**四个「看起来在防、其实没防」的坑，都被 `[79]` 钉住**：
+- 票能兑换两次；
+- 冒领失败后票还留在表里（应该一并删掉：那串 id 无论如何都不该再被兑换）；
+- 只比胜负；
+- 「奖励写死 100」——这套演示数值下 1 号阵营更强，奖励实际是 20；断言改成「按客户端自己算出的胜方对账」，否则改数值就要改测试。
+
+**判据 4 实测**：`tests/NexTs.SelfTest/SelfTestBattleVerify.cs` 的 `[79]` **30 条全 PASS**，含端到端「开战 → 客户端用服务端种子重算 → 上报 → 领奖」「同一战斗号重报 409」「篡改摘要 422 且服务端哈希原样返回」「畸形指令流 400」「凭空造战斗号 409」。`./scripts/verify.sh` → `== 全部通过 ==`、exit=0，其中第 6 步 `20000 轮同输入、摘要逐轮相同`、p99 0.031ms、单核 3.2 万场/s。
+
+**尚未做（判据 4 的剩余部分）**：`battle_id → 录像` 的落库与回放（复盘、客服申诉、跨服仲裁都要它）；跨服战里「A 服玩家 vs B 服玩家」由哪个节点仲裁（依赖 Plan 03 判据 3 的双进程验证）。
 
 **判据 1 的 CI 缺口（必须补）**：现在第 1 条只在 `[78]` 里跑 100 次，是自测的一部分而非独立 CI 门。计划原文要求的是「每次提交跑」——`tools/check_arch.py` 第 9 条已经能拦住新增 NuGet，但拦不住「把 `Round()` 换成 `(int)`」这类改动。补法：`BattleBench` 已经每轮比对摘要（`--battle-bench` 里 `mismatches != 0` 直接 FAIL），把它挂进 `verify.sh` 即可，比另起一个测试工程省一层脚手架。
 
