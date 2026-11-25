@@ -11,7 +11,19 @@
     多一个依赖，Unity 侧就多一个必须能进 IL2CPP 的程序集。
   -->
   <PropertyGroup>
-    <TargetFramework>netstandard2.1</TargetFramework>
+    <!--
+      两个 TFM 各服务一侧，不是「顺手多编一份」：
+      - netstandard2.1：Unity 2021.3+ 能直接吃的最低公共面，客户端只吃这份。
+      - net8.0：服务端与 Native AOT。ILC 编不了 netstandard2.1 的程序集
+        （NETSDK1207: Ahead-of-time compilation is not supported for the target framework），
+        而 Server.Host 经 Demo.Server / SelfTest 间接引用了本工程——整条 AOT 发布链
+        从本工程落地那天起就断在这里，`scripts/aot.sh` 一直红在 NETSDK1207，
+        README 里「AOT 345 条全绿」与「MongoDB 在 AOT 下被拒绝」两条判据因此都没再被执行过。
+
+      「别写 net6+ 才有的 API」这条约束**仍然只由 netstandard2.1 那份守住**：
+      客户端编不过就够，服务端那份编得过不代表客户端编得过。
+    -->
+    <TargetFrameworks>netstandard2.1;net8.0</TargetFrameworks>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>

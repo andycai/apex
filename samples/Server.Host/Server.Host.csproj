@@ -5,6 +5,16 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+
+    <!--
+      为什么不直接在命令行 `-p:PublishAot=true`：那是**全局属性**，会流进 restore 阶段的多 TFM 枚举。
+      `src/NextBattle.Core` 为 Unity 侧保留着 netstandard2.1 那一份，于是连它也会被要求做 AOT，
+      报 NETSDK1207（Ahead-of-time compilation is not supported for the target framework）。
+      全局属性在 csproj 里覆盖不掉（`<PublishAot>false</PublishAot>` 会被命令行压回 true），
+      所以只能用另一个开关从工程内部打开——它不是全局属性，就不会传染给 ProjectReference。
+      调用方：`scripts/aot.sh` 传 `-p:ApexPublishAot=true`。
+    -->
+    <PublishAot Condition="'$(ApexPublishAot)' == 'true'">true</PublishAot>
   </PropertyGroup>
 
   <!-- 宿主只剩装配与生命周期。演示业务在 ../Demo.Server，断言在 ../../tests/Apex.SelfTest。

@@ -135,7 +135,10 @@ namespace NextBattle
         {
             lock (_gate)
             {
-                BattleRecording found;
+                // 声明成 `BattleRecording?`：net8.0 的 BCL 给 TryGetValue 的 out 参数标了
+                // [MaybeNullWhen(false)]，netstandard2.1 没有那个标注所以看不见这个隐患。
+                // 两处都要能编过，所以按更严的那份写。
+                BattleRecording? found;
                 return _byId.TryGetValue(battleId, out found) ? found : null;
             }
         }
