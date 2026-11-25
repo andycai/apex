@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using NexTs.Distribution;
 using NexTs.Protocol;
+using NexTs.Sessions;
 using NexTs.Time;
 using NexTs.Transport;
 using NexTs.Transport.Tcp;
@@ -47,6 +48,12 @@ public sealed class CrossServerOptions
 
     /// <summary>单条连接允许积压的入站帧数。满了就断链，而不是让内存跟着对端的发送速度涨。</summary>
     public int InboxCapacity { get; init; } = 1024;
+
+    /// <summary>幂等窗口。跨服调用重发不会重复执行，靠的就是它。</summary>
+    public TimeSpan DedupeWindow { get; init; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>幂等表容量。</summary>
+    public int DedupeCapacity { get; init; } = 8192;
 
     public int Backlog { get; init; } = 128;
     public int SocketBufferBytes { get; init; }
@@ -101,6 +108,7 @@ public sealed class CrossServerNode : IAsyncDisposable
     private readonly TcpServerTransport _transport;
     private readonly ConcurrentDictionary<long, ConnectionState> _connections = new();
     private readonly ConcurrentDictionary<int, CrossServerHandler> _handlers = new();
+    private readonly RequestDeduplicator _dedupe;
     private readonly CancellationTokenSource _lifetime = new();
     private Task? _sweeper;
     private int _disposed;
@@ -109,6 +117,7 @@ public sealed class CrossServerNode : IAsyncDisposable
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         options.EnsureNodeSide();
+        _dedupe = new RequestDeduplicator(options.DedupeCapacity, options.DedupeWindow, options.Clock);
         _transport = new TcpServerTransport(
             options.ListenAddress ?? IPAddress.Loopback,
             options.Port,
@@ -343,21 +352,49 @@ public sealed class CrossServerNode : IAsyncDisposable
             return;
         }
 
+        // 幂等：跨服调用没有客户端连接可以承载重试语义，重发完全可能发生在
+        // 「对端算完、结果在回程上丢了」之后。没有这一层，一次网络抖动就是一次双倍发奖。
+        var key = RequestDeduplicator.Key.OfIdemToken(request.Uid, request.MsgId, request.IdemToken);
+        var dedupe = request.IdemToken != 0;
+        if (dedupe && !_dedupe.TryBegin(key, out var cached))
+        {
+            // 按「是否为 null」而不是「长度是否大于 0」分流：空载荷也是合法应答
+            // （结算类调用只回个「收到」）。按长度分流会把已完成的空应答
+            // 永久报成「正在执行中」，调用方每次重试都得到同一个错误。
+            if (cached is not null)
+            {
+                await SendReplyAsync(state, frame.RequestId, cached).ConfigureAwait(false);
+            }
+            else
+            {
+                // 同一笔请求正在执行：明确告诉调用方，而不是让它等到超时。
+                await ReplyErrorAsync(state, frame.RequestId, "同一笔跨服请求正在处理中，请稍后重试").ConfigureAwait(false);
+            }
+            return;
+        }
+
         var call = new CrossServerCall(state.RemoteNode, request.Uid, request.MsgId, request.IdemToken, request.Payload);
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             cts.CancelAfter(_options.CallTimeout);
-            var payload = await handler(call, cts.Token).ConfigureAwait(false);
-            var reply = new Frame(FrameFlags.RpcResponse, CrossServerWire.CallReplyMsgId, frame.RequestId,
-                payload ?? Array.Empty<byte>());
-            await state.Connection.SendAsync(FrameCodec.ToArray(reply, _options.MaxFrameSize), CancellationToken.None)
-                .ConfigureAwait(false);
+            var payload = await handler(call, cts.Token).ConfigureAwait(false) ?? Array.Empty<byte>();
+            if (dedupe) _dedupe.Complete(key, payload);
+            await SendReplyAsync(state, frame.RequestId, payload).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            if (dedupe) _dedupe.Forget(key);
             await ReplyErrorAsync(state, frame.RequestId, ex.Message).ConfigureAwait(false);
         }
+    }
+
+    private Task SendReplyAsync(ConnectionState state, int requestId, byte[] payload)
+    {
+        var reply = new Frame(FrameFlags.RpcResponse, CrossServerWire.CallReplyMsgId, requestId, payload);
+        return state.Connection
+            .SendAsync(FrameCodec.ToArray(reply, _options.MaxFrameSize), CancellationToken.None)
+            .AsTask();
     }
 
     private Task ReplyErrorAsync(ConnectionState state, int requestId, string message)
