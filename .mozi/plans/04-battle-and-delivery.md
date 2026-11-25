@@ -23,8 +23,8 @@
 | 2 | **arm64(macOS) / x86_64(Linux) / IL2CPP(iOS 模拟器) 三平台结果哈希一致** | ⬜ |
 | 3 | 单场战斗重算耗时测出（p50/p99），写进容量表 | ✅ 12 单位 p99 0.036ms / 60 单位 0.183ms |
 | 4 | 客户端上报的是**输入流 + 种子 + 摘要**（不是只报摘要），服务端重算后比对，不一致率可观测 | ✅ 契约 + 票表 + 端到端 `[79]` 30 条 |
-| 5 | 业务仓升级框架**只改版本号**，不改一行代码即可编译通过 | ⬜ |
-| 6 | 密钥支持 `kid` 轮换；同一账号可踢指定设备（jti 级）；GM 操作有审计记录 | ⬜ |
+| 5 | 业务仓升级框架**只改版本号**，不改一行代码即可编译通过 | 🟡 框架侧 ✅（`scripts/pack.sh` 打包+消费冒烟 13 包）；业务仓未换 |
+| 6 | 密钥支持 `kid` 轮换；同一账号可踢指定设备（jti 级）；GM 操作有审计记录 | ✅ 框架层 `[82]` 19 条（带 `admin` 权限闸的管理消息未做） |
 | 7 | Unity IL2CPP 构建下客户端自测全绿（现在 README 自认未验） | ⬜ |
 
 ---
@@ -139,6 +139,79 @@ G2C_BattleResult → { ok | mismatch, 权威奖励 }
 **A 的额外好处**：强制把"框架不该知道业务"这条边界变成物理边界——包一旦发出去，业务仓就不可能 `internal` 穿透。
 
 **风险**：源生成器的 Analyzer 打包 + `AdditionalFiles`（`msg_id.json`/`topology.json`/Unity proto）跨包传递有坑，需要一次 spike 验证。
+
+#### 实施记录（框架侧已完成 2026-11-25；业务仓未改）
+
+走了 A 方案，但**只动框架仓**。不动 `../next` 的理由：那是另一个仓、另一套发布节奏，改它要让它的作者知道；这里把改法写成可执行的步骤，谁执行谁负责验。
+
+**1. 单一版本号源**（新 `Directory.Build.props`，仓库根）
+
+```xml
+<NexTsVersion>1.0.0</NexTsVersion>
+<Version>$(NexTsVersion)</Version>
+<AssemblyVersion>$(NexTsVersion).0</AssemblyVersion>
+```
+
+混版本是这类拆分最典型的坑：Core 是 1.2 而 Transport 还是 1.1，编译能过，运行时在某个泛型实例化上炸，而且只在特定包组合下炸。所以版本号只能有一个来源。
+
+同时把「谁是交付物」写死：路径不含 `/src/` 的工程（`samples`/`tests`/`bench`）一律 `IsPackable=false`。
+
+**2. 分析器包必须落在 `analyzers/`**
+
+`src/NexTs.SourceGenerator` 加：
+
+```xml
+<SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+<DevelopmentDependency>true</DevelopmentDependency>
+<None Include="$(OutputPath)$(AssemblyName).dll" Pack="true"
+      PackagePath="analyzers/dotnet/cs" Visible="false" />
+```
+
+这正是计划里点名的那个坑，实测表现是：包造出来了、也装上了，但编译报「没有 `Generated` 命名空间」——因为 dll 落在 `lib/` 时 NuGet 把它当运行时引用，Roslyn 根本不会加载它。
+
+**3. `scripts/pack.sh`：打包 + 消费冒烟**
+
+`dotnet pack` 成功只说明包造出来了。真正要证的是「只引 nupkg 就能编译、源生成器还在产出代码」，所以脚本第二步用 `mktemp` 建一个临时工程，只靠 `artifacts/nuget` 这个本地源编译并运行：
+
+```
+13 个包
+== 冒烟：用这些包编译一个临时工程 ==
+  AddCoinsReq 号 = 18004（生成器产物）
+  本服 = z1/node-1（拓扑生成物）
+  帧头 = 13 字节
+  战斗摘要 = 87f47814a6fa99f5
+== 打包与消费冒烟通过 ==
+```
+
+它还硬断言分析器 dll 在 `analyzers/dotnet/cs` 下——布局错了就直接红，而不是等到业务仓编译时才发现。
+
+**4. 业务仓改法（未执行，写在这里供执行者用）**
+
+```xml
+<!-- next/Server/Host/Next.Server.Host.csproj -->
+<ItemGroup>
+  <PackageReference Include="NexTs.Core" Version="1.0.0" />
+  <PackageReference Include="NexTs.Protobuf" Version="1.0.0" />
+  <PackageReference Include="NexTs.Transport.Tcp" Version="1.0.0" />
+  <PackageReference Include="NexTs.Transport.WebSocket" Version="1.0.0" />
+  <PackageReference Include="NexTs.Transport.Kcp" Version="1.0.0" />
+  <PackageReference Include="NexTs.Transport.Composite" Version="1.0.0" />
+  <PackageReference Include="NexTs.Persistence.Mongo" Version="1.0.0" />
+  <PackageReference Include="NexTs.SourceGenerator" Version="1.0.0" />
+</ItemGroup>
+```
+
+加一个 `nuget.config` 指向框架仓的 `artifacts/nuget`（或私有源）。**`AdditionalFiles` 三条必须留在业务仓自己的 csproj 里**：`msg_id.json` / `topology.json` / Unity proto 是业务资产的指针，不能让框架包替它决定（决定了的后果是「换个 Unity 目录就得重发框架包」）。
+
+**风险与代价（实测）**：
+
+| 项 | 说明 |
+|---|---|
+| 源码调试 | 换成 `PackageReference` 之后 F11 进不去框架源码，要 `SourceLink` + 符号包，或保留一个「开发用」的 `Directory.Build.props` 分支 |
+| 发包历史 | 包一旦发出去就不能删（同级版本可覆盖，已缓存的人拿不到新版）。规则：**版本号只加不减，坏包换号** |
+| 验什么 | 升级框架后必须跑的业务侧验证：登录闭环、`MsgIds` 编译通过（证明生成器吃的 `AdditionalFiles` 还是那份）、一个战斗上报能过校验（证明两边 `NextBattle.Core` 同版本） |
+
+**没有做**：私有 NuGet 源（现在是本地目录）、CI 里自动发包（现在手动 `./scripts/pack.sh`）、版本兼容性用例（判据 5 要求「业务仓升级框架不需要改代码」——这条要等业务仓真换过去之后才能验）。
 
 ### 3.3 #19 安全补强（S，3–5 天）
 

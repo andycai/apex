@@ -53,6 +53,13 @@ internal static class Program
         if (cfg.BattleBench > 0)
             return await BattleBench.RunAsync(cfg.BattleBench, cfg.BattleUnits).ConfigureAwait(false) ? 0 : 1;
 
+        if (cfg.BattleVectors)
+        {
+            foreach (var line in NextBattle.Core.BattleVectors.Manifest())
+                Console.WriteLine(line);
+            return 0;
+        }
+
         Console.WriteLine("== NexTs 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
         Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
@@ -476,6 +483,9 @@ internal sealed class BenchConfig
     /// <summary>大于 0 时只跑单场战斗重算基准（轮数）。判据：p99 &lt; 5ms。</summary>
     public int BattleBench { get; private init; }
 
+    /// <summary>打印黄金向量清单（跨平台逐行比对用）。</summary>
+    public bool BattleVectors { get; private init; }
+
     /// <summary>战斗基准里的单位数（一半对一半）。</summary>
     public int BattleUnits { get; private init; } = 12;
 
@@ -507,6 +517,7 @@ internal sealed class BenchConfig
                 case "--conn-hold": cfg = cfg.With(connHold: int.Parse(Value())); break;
                 case "--battle-bench": cfg = cfg.With(battleBench: int.Parse(Value())); break;
                 case "--battle-units": cfg = cfg.With(battleUnits: int.Parse(Value())); break;
+                case "--battle-vectors": cfg = cfg.With(battleVectors: true); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -520,7 +531,7 @@ internal sealed class BenchConfig
         bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null,
         int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null,
         bool? outbox = null, int? connBench = null, int? connHold = null,
-        int? battleBench = null, int? battleUnits = null)
+        int? battleBench = null, int? battleUnits = null, bool? battleVectors = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -542,6 +553,7 @@ internal sealed class BenchConfig
             ConnBench = connBench ?? ConnBench,
             ConnHold = connHold ?? ConnHold,
             BattleBench = battleBench ?? BattleBench,
+            BattleVectors = battleVectors ?? BattleVectors,
             BattleUnits = battleUnits ?? BattleUnits,
         };
 }

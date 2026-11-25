@@ -14,9 +14,21 @@
     <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
     <IncludeBuildOutput>false</IncludeBuildOutput>
     <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <!--
+      作为 NuGet 包交付时必须把自己放进 analyzers/ 而不是 lib/，否则业务仓引用它之后
+      什么也不会生成（包装上了，编译报「没有 Generated 命名空间」）。
+      SuppressDependenciesWhenPacking：分析器不能给宿主带任何包依赖，
+      而它自己确实依赖 Roslyn——那是构建期的事。
+    -->
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <DevelopmentDependency>true</DevelopmentDependency>
+    <PackageDescription>NexTs 的编译期源生成器：把 msg_id.json / proto / topology.json 生成 MsgIds、MsgMeta、ProtoRegistry、HandlerRegistration、HotReloadModules。</PackageDescription>
     <!-- 内部组件，不需要 analyzer release tracking 文件 -->
     <NoWarn>$(NoWarn);RS2008</NoWarn>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(OutputPath)$(AssemblyName).dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+  </ItemGroup>
   <ItemGroup>
     <!-- analyzer 不能带运行时依赖进宿主，全部 PrivateAssets=all -->
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" PrivateAssets="all" />

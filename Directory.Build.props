@@ -1,0 +1,44 @@
+<Project>
+
+  <!--
+    跨仓版本边界。
+    ==============
+    业务仓（../next/Server/Host）现在用 8 个 ProjectReference 直接指向这里的源码。
+    那意味着「框架改了行代码」与「业务要发版」之间没有任何边界：业务仓 clone 下来的
+    永远是 nexts 的 HEAD，构建结果取决于别人今天提交了什么。
+
+    这里把框架做成可打包的一组 NuGet 包，业务仓改成 PackageReference + 钉住版本号，
+    于是「升级框架」变成一次显式的版本变更，而不是 git pull 的副作用。
+
+    版本号只有一个来源：下面这一行。所有 src/ 下的工程共用它——
+    混版本是这类拆分最典型的坑：Core 是 1.2 而 Transport 还是 1.1，
+    编译能过，运行时在某个泛型实例化上炸，而且只在特定包组合下炸。
+    -->
+  <PropertyGroup>
+    <NexTsVersion>1.0.0</NexTsVersion>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <Version>$(NexTsVersion)</Version>
+    <AssemblyVersion>$(NexTsVersion).0</AssemblyVersion>
+    <FileVersion>$(NexTsVersion).0</FileVersion>
+
+    <!-- 包元数据：缺这些 dotnet pack 会给 NU5xxx 警告，而本项目 src/ 下是警告即错误 -->
+    <Authors>NexTs</Authors>
+    <Product>NexTs</Product>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/andycai/nexts</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/andycai/nexts</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>game-server;actor;protobuf;aot</PackageTags>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <!-- 每个工程自己在 csproj 里补 Description；不从这里给一个全局描述，
+         因为「和包名一样的描述」等于没有描述。 -->
+  </PropertyGroup>
+
+  <!-- 只有 src/ 下的东西是可交付物；sample、bench、测试不该被别人引用。 -->
+  <PropertyGroup Condition="'$(MSBuildProjectDirectory)' != '' and !$([System.String]::Copy('$(MSBuildProjectDirectory)').Contains('/src/'))">
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+</Project>
