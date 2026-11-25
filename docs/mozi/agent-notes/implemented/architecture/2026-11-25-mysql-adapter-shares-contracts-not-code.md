@@ -71,7 +71,23 @@ Mongo 侧 unordered bulk 在传输中断时整批抛，已经写进去的那几�
 
 ## 已知边界
 
-- **AOT 与 MySQL 同样互斥**：`MySqlAotGuard.Ensure()` 与 `MongoAotGuard` 同位置同语义，构造期直接抛
-  `PlatformNotSupportedException`，理由请见 [AOT 与 MongoDB 二选一](2026-11-23-aot-and-mongo-are-mutually-exclusive.md)——
-  那边的实证是「裁剪后静默写空文档」，MySQL 侧的连接串解析与结果映射同样是反射式的。
+- ~~**AOT 与 MySQL 同样互斥**~~ **这条已被实测推翻（2026-11-25 晚）**。原文写的是「MySQL 侧的连接串解析与
+  结果映射同样是反射式的」——把 Mongo 的结论按类比套了过来，没有量过。实测结论：`MySqlConnector` 2.6.2
+  只带 `IsTrimmable` / `RequiresUnreferencedCode`，**没有 `RequiresDynamicCode`**；AOT 发布件带
+  `--mysql <连接串>` 跑完整自测 723 条全绿，带 `--mysql-probe` 跑 92 条全绿。
+
+  AOT 下真正会炸的是**我们自己的快照 JSON**：第一次实验（临时放行守卫）时 `--mysql-probe` 在 2 条断言后
+  抛 `InvalidOperationException: Reflection-based serialization has been disabled`——那两条断言是
+  「表名按状态类型名推导」与「未写入的键读回 null」，也就是说连接、建表 DDL、参数化查询全部正常。
+  补救办法是交一次序列化元数据（`MySqlStateRepository<T>.DefaultTypeInfo` /
+  `MySqlPartitionedStateRepository<T>.DefaultJsonOptions`），交了就没有反射依赖。
+
+  所以 `MySqlAotGuard` 的判定条件从「AOT」改成「AOT **且**没交元数据」，只保留两个调用点
+  （单份仓储、分区仓储），`MySqlOutboxStore` / `MySqlTimerStore` / `MySqlAuditSink` /
+  `MySqlBattleRecordingSink` 上那四处 `Ensure()` 全部删掉——它们根本不序列化 JSON
+  （payload 是 `byte[]`、审计是列、定时器是字符串、录像 setup/cmds 是 `byte[]`），守卫对它们没有保护作用。
+
+  与 MongoDB 的差异因此是结构性的，不是程度差异：Mongo 的反射在**驱动内部**（`BsonClassMap.AutoMap()`
+  映射到 0 个成员，没有元数据可交），失效形态是**静默丢数据**；MySQL 的反射只在**我们的 JSON**，
+  有元数据可交，失效形态是构造期 **`PlatformNotSupportedException` 并指名缺哪个类型**。
 - 录像保留期需要外部定时任务；宿主只打印提示，不代跑。

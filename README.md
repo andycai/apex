@@ -475,15 +475,26 @@ SIGTERM 后进程自己退出（退出码 0）、在线连接回落到 0。延�
 
 | 项 | JIT | Native AOT |
 | --- | --- | --- |
-| 产物 | `bin/Release/net8.0/` 目录 209MB | 单文件 25MB |
-| 自测断言 | 345 条全绿 | 345 条全绿（同一套） |
-| 8 连接浸泡吞吐 | 8.6 万 msg/s | 28 万 msg/s |
+| 产物 | `bin/Release/net8.0/` 目录 243MB | 单文件 31MB |
+| 自测断言 | 726 条全绿 | 726 条全绿（同一套） |
+| MySQL 仓储实测 | 92 条全绿 | 92 条全绿（同一套，需 `APEX_MYSQL_URL`） |
+| 8 连接浸泡吞吐（早前一轮实测） | 8.6 万 msg/s | 28 万 msg/s |
 
 AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射式 `System.Text.Json` 关掉，
-而内存仓储的状态快照（`InMemoryStateRepository`）和热更模块的信封都走 JSON。
-两者现在都从 `DemoJson`（source-gen 上下文）取元数据，`InMemoryStateRepository<TState>.DefaultTypeInfo`
-在 `Program.Main` 第一行赋值。漏登记一个类型不会在启动时报错，而是**每次落库都抛
-`Reflection-based serialization has been disabled`**，然后 Actor 逐个停机——所以这条命令必须跑得通，
+而状态快照（`InMemoryStateRepository` / `MySqlStateRepository` / `MySqlPartitionedStateRepository`）
+和热更模块的信封都走 JSON。它们都从 `DemoJson`（source-gen 上下文）取元数据，在 `Program.Main`
+里赋值一次：
+
+```csharp
+InMemoryStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
+MySqlStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
+MySqlPartitionedStateRepository<PlayerState>.DefaultJsonOptions = DemoJson.Default.Options;  // 用了分区仓储才需要
+```
+
+分区仓储要的是 `JsonSerializerOptions` 而不是单个 `JsonTypeInfo`：分区体的类型由
+`BodyTypeOf(partition)` 运行时给出，编译期拿不到完整类型集。漏登记一个类型不会在启动时报错，
+而是**每次落库都抛 `Reflection-based serialization has been disabled`**，然后 Actor 逐个停机；
+MySQL 仓储因此在 AOT 下构造期就按「有没有元数据」拦一次并指名缺哪个类型，所以这条命令必须跑得通，
 它就是「零反射」这条架构约束的判据。
 
 **MongoDB 存储在 AOT 下开不了机，这是故意的。** 驱动的 BSON 类映射与序列化器都靠运行时反射构造，
@@ -492,9 +503,21 @@ serializer type: 'MongoDB.Bson.Serialization.Serializers.StringSerializer'`；�
 `MongoDB.Driver` 声明成 `TrimmerRootAssembly` 之后崩得少了，但 `BsonClassMap.AutoMap()` 映射到 0 个成员，
 写入只落一个驱动自动生成的 ObjectId `_id`，`state/version/updatedAt` 全丢，读回来是 null——**静默丢数据**。
 所以 `MongoStateRepository` 在构造时按 `RuntimeFeature.IsDynamicCodeSupported` 直接抛
-`PlatformNotSupportedException`。两条路各自都验过：AOT 用内存仓储，MongoDB 用 JIT 发布。
+`PlatformNotSupportedException`。两条路各自都验过：AOT 用内存仓储或 MySQL，MongoDB 用 JIT 发布。
 `./scripts/aot.sh` 里有一条判据盯着这件事（AOT 发布件带 `--mongo-probe` 必须以非 0 退出，
 且理由是上面那句话）。
+
+**MySQL 存储在 AOT 下是能用的，与 MongoDB 相反。** 这个差异值得写清楚，因为直觉上两者都「靠反射」：
+
+| | MongoDB | MySQL |
+| --- | --- | --- |
+| 反射依赖在哪 | **驱动内部**（BSON 类映射、序列化器构造） | **只有我们自己的快照 JSON** |
+| 能否补救 | 不能。`BsonClassMap.AutoMap()` 映射到 0 个成员，没有元数据可交 | 能。交一次 `JsonTypeInfo` / 带 resolver 的 `JsonSerializerOptions` 就没有反射 |
+| 失效形态 | **静默丢数据**（写进去只剩 `_id`，读回 null） | 启动即失败，并把缺元数据的类型名报出来 |
+| 结论 | AOT 下拒绝 | AOT 下可用，`MySqlConnector` 本身只带 `IsTrimmable` / `RequiresUnreferencedCode`，没有 `RequiresDynamicCode` |
+
+实测证据：AOT 发布件带 `--mysql <连接串>` 跑完整自测 723 条全绿、带 `--mysql-probe` 跑 92 条全绿
+（`APEX_MYSQL_URL=… ./scripts/aot.sh`）。
 
 仍然没覆盖：IL2CPP（Unity 侧）产物、Linux x64 交叉发布的运行时验证。
 
