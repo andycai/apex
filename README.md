@@ -47,6 +47,7 @@ src/Apex.Core/                  零 NuGet 依赖
   Server/  HotReload/  Actors/  Persistence/
 src/Apex.Protobuf/              唯一引用 Google.Protobuf
 src/Apex.Persistence.Mongo/     唯一引用 MongoDB.Driver
+src/Apex.Persistence.MySql/     唯一引用 MySqlConnector（与 Mongo 适配器同构：状态/分区/outbox/定时器/审计/录像）
 src/Apex.Transport.Tcp/         最小 TCP 传输（裸字节流）
 src/Apex.Transport.WebSocket/   最小 WebSocket 传输（HttpListener 握手，不引 ASP.NET）
 src/Apex.Transport.Kcp/         KCP over UDP（kcp2k，浏览器与小游戏之外的弱网链路）
@@ -57,6 +58,7 @@ samples/Server.Host/             完整装配 + 端到端自测
   SelfTestIdempotency.cs         重发与重连：[20] [21] [23]
   SelfTestContract.cs            契约与落库：[18] [25] [27] [28]
   MongoProbe.cs                  仓储实测（--mongo-probe，需真 mongod）
+  MySqlProbe.cs                  仓储实测（--mysql-probe，需真 mysqld）
 ```
 
 生成器产物落在 `obj/generated`（`EmitCompilerGeneratedFiles=true`），**不提交进仓库**。想看实际产出：`dotnet build` 后打开 `samples/Server.Host/obj/generated/`。
@@ -167,6 +169,7 @@ await session.PushChatPushAsync(new ChatPush { Text = "hi" });
 cd samples/Server.Host
 dotnet run                                  # 默认 InMemory 仓储，零外部服务
 dotnet run -- --mongo mongodb://localhost:27017   # 切 MongoDB
+dotnet run -- --mysql "Server=127.0.0.1;Port=3306;User ID=root;Database=apex"   # 切 MySQL
 dotnet run -- --serve                             # 联调模式：不跑自测，打印端口与一张演示票后一直服务
 dotnet run -- --serve --ws                        # 同上，但换 WebSocket 传输（端点 ws://127.0.0.1:PORT/ws/）
 dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输（端点 kcp://127.0.0.1:PORT）
@@ -175,7 +178,7 @@ dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输�
 `--serve` 是给游戏仓的 `tools/ci/interop.sh` 用的：端口让系统分配、票由进程内随机密钥签出，
 客户端两样都造不出来，所以只能从这里的输出里读。
 
-首次 `dotnet restore` 需要网络：`Google.Protobuf`、`Grpc.Tools`、`MongoDB.Driver`、`Microsoft.CodeAnalysis.CSharp`（生成器，仅编译期依赖）。`Grpc.Tools` 的 `<Protobuf>` 在 build 时自动跑 protoc。
+首次 `dotnet restore` 需要网络：`Google.Protobuf`、`Grpc.Tools`、`MongoDB.Driver`、`MySqlConnector`、`Microsoft.CodeAnalysis.CSharp`（生成器，仅编译期依赖）。`Grpc.Tools` 的 `<Protobuf>` 在 build 时自动跑 protoc。
 
 自测 10 项：
 
@@ -200,11 +203,11 @@ dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输�
 信封层  [Len:4][Flags:1][MsgId:4][RequestId:4][Payload:N]
 传输层  ITransport (TCP / WS / KCP / UDP)
 状态层  ActorSystem → ActorBase<TState>，脏标记 + 邮箱内串行 flush
-持久化  IStateRepository<TState>（InMemory / MongoDB）
+持久化  IStateRepository<TState>（InMemory / MongoDB / MySQL）
 序列化  IMessageSerializer（protobuf 只负责 Body）
 ```
 
-Core 不引用 `Google.Protobuf`，不引用 `MongoDB.Driver`，也**不引用生成器**：analyzer 只按符号名识别 `[MessageHandler]` / `IHotReloadModule`，产出纯文本代码。这是 Roslyn 组件的标准约束——生成器不能带运行时依赖进宿主进程。
+Core 不引用 `Google.Protobuf`，不引用 `MongoDB.Driver` / `MySqlConnector`，也**不引用生成器**：analyzer 只按符号名识别 `[MessageHandler]` / `IHotReloadModule`，产出纯文本代码。这是 Roslyn 组件的标准约束——生成器不能带运行时依赖进宿主进程。
 
 **两条别踩的坑**（沿用 v2）：
 - proto 生成类不当 MongoDB 文档 / Actor 状态，网络 DTO 与领域状态 `PlayerState` 分开

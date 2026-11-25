@@ -1,0 +1,59 @@
+# MySQL 适配器：与 Mongo 同构，但两处语义靠连接串与列类型才成立
+
+- 日期：2026-11-25
+- 状态：implemented
+
+## 决定
+
+新增 `src/Apex.Persistence.MySql/`（驱动 `MySqlConnector` 2.6.2），与 `src/Apex.Persistence.Mongo/`
+**同构地**实现同一组契约：`IStateRepository<TState>`、`IPartitionedStateBatchWriter<TState>`、
+`IOutboxStore`、`ITimerStore`、`IAuditSink`、`NextBattle.IBattleRecordingSink`。
+两个适配器互不引用、不共享代码，只共享 `Apex.Core` 里的接口——「换库不动业务」的全部含义就在这里。
+
+宿主编译期开关：`--mysql "<connstring>"`（对应 `--mongo`），探针 `--mysql-probe`（对应 `--mongo-probe`）。
+
+## 为什么不是「照抄 Mongo，改个 API 调用」
+
+有四件事在 MySQL 上是**新的正确性前提**，抄不过来，写错了也编译通过、单线程测试也通过：
+
+1. **`UseAffectedRows=true` 是乐观锁的前提。** MySqlConnector 默认是 MySQL 的 CLIENT_FOUND_ROWS
+   语义：一条什么都没改的 `UPDATE` 也报「1 行受影响」。而「版本对不上就一个字段都不改」正是冲突时
+   发生的事——found-rows 下它会报 1，冲突被当成成功，**静默丢写**。改成 changed-rows 之后：
+   插入 1、真更新 2、无改动 0，冲突检测才有落点。
+2. **`ON DUPLICATE KEY UPDATE` 的赋值顺序不能调换。** MySQL 从左到右求值，**后面引用的列已经是新值**。
+   所以分区 upsert 里 `body` / `updated_at` 必须在 `v` 之前赋值；反过来写会让 `v` 的判断看到刚被推进的
+   版本，条件恒假 → 版本推进了而 `updated_at` 永远停在第一次写入。
+3. **排序规则必须是 `utf8mb4_bin`。** 默认的 `utf8mb4_0900_ai_ci` 大小写不敏感，`player:ABC` 与
+   `player:abc` 会撞主键——两条身份静默合并成一条，没有任何报错。`verify_mysql.sh` 用两个只差大小写的
+   键钉住这条。
+4. **状态快照存 `MEDIUMBLOB` 的 UTF-8 JSON，不存 `JSON` 列。** `JSON` 列会被服务端规范化
+   （重排键、去空白、合并重复键），写进去的字节与读出来的不同，破坏「同一份状态两次序列化摘要一致」
+   这条自测前提；`BLOB` 与内存仓储存 `byte[]` 的语义一致，16MB 上限也与 Mongo 单文档上限对齐。
+
+## 放弃了什么
+
+| 备选 | 为什么不用 |
+| --- | --- |
+| Oracle `MySql.Data` / Connector/NET | 依赖树更重（Oracle 自家组件），且许可与纯托管性都不如 MySqlConnector |
+| 状态存 `JSON` 列、按路径查询 | 规范化破坏字节级一致性；本框架的状态读写都是整份快照，从不需要服务端按路径查询 |
+| 分区写入合成一条多行 upsert | `ON DUPLICATE KEY UPDATE` 只报整条语句的影响行数，多行合一句分不出哪一行冲突；要分辨得加探针列。24 分区量级不值得，逐行语句更直白 |
+| 分区写入包一个事务 | 会把「一个分区冲突」放大成「整批回滚」，而 Mongo 侧语义是允许部分成功；且事务不减少往返，只增加锁持有时间 |
+| 录像表用「库自己帮你删」的机制 | MySQL 没有 TTL 索引。改为显式 `PruneAsync(cutoff, batch)`，并在宿主日志里明说**必须有人定期调**——配了就以为会自动清是这类功能最典型的失败方式 |
+| 按 kind 拆多张分区表（照 Mongo 分集合） | InnoDB 按主键聚簇，跨 kind 的批量写会退化成多条语句；`kind` 存一列即可 |
+
+## 判据
+
+- `./scripts/verify_mysql.sh`：真 mysqld 上的仓储契约（插入/条件更新两条分支、20 并发恰好一个成功、
+  大小写敏感、outbox 重试幂等、定时器同名重排覆盖），判定输出 `== 仓储实测通过 ==` 且 exit 0。
+  只用 `apex_probe_` 表前缀，可反复执行。
+- `./scripts/verify.sh` 第 6 步（CI 里跳过按失败算，与 Mongo 同口径）。
+- `tools/check_arch.py`：包白名单加 `src/Apex.Persistence.MySql/Apex.Persistence.MySql.csproj`；
+  时间源规则的豁免前缀加 `src/Apex.Persistence.MySql/`（适配器要写 `updated_at` / `due_at`，
+  那是对外可见的数据而非框架判定）。
+
+## 已知边界
+
+- **AOT 与 MySQL 同样互斥**：`MySqlAotGuard.Ensure()` 与 `MongoAotGuard` 同位置同语义，构造期直接抛
+  `PlatformNotSupportedException`，理由请见 [AOT 与 MongoDB 二选一](2026-11-23-aot-and-mongo-are-mutually-exclusive.md)——
+  那边的实证是「裁剪后静默写空文档」，MySQL 侧的连接串解析与结果映射同样是反射式的。
+- 录像保留期需要外部定时任务；宿主只打印提示，不代跑。
