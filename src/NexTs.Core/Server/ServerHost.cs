@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using NexTs.Actors;
 using NexTs.Diagnostics;
@@ -698,6 +699,28 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _ => "服务端内部错误",
     };
 
+    /// <summary>
+    /// 给缓存的响应帧换上这次请求的 <paramref name="requestId"/>。
+    ///
+    /// <para>
+    /// 跨连接重放必须换：RequestId 是**按连接**分配的，重连后客户端的第一次请求通常又是 1。
+    /// 原样发回旧 RequestId，客户端匹配不上，只能等到 RPC 超时——于是「做了去重」的用户体验
+    /// 比「没做去重」还差（至少没去重时会再执行一次并回来）。
+    /// </para>
+    /// <para>
+    /// 复制而不是原地改：同一份缓存帧可能被两条连接同时重放，原地改会让它们互相覆盖
+    /// 对方的 RequestId。重放本身就是罕见路径，一次拷贝无所谓。
+    /// </para>
+    /// </summary>
+    private static byte[] RewriteRequestId(byte[] encodedFrame, int requestId)
+    {
+        // 布局：[Length:4][Flags:1][MsgId:4][RequestId:4][...]，RequestId 在第 9 字节。
+        const int RequestIdOffset = FrameCodec.LengthPrefixSize + 1 + 4;
+        var copy = (byte[])encodedFrame.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(copy.AsSpan(RequestIdOffset, 4), requestId);
+        return copy;
+    }
+
     private async ValueTask TerminalAsync(Session session, MessageContext ctx, CancellationToken ct)
     {
         if (ctx.ShortCircuited) return;
@@ -739,6 +762,17 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.RateLimited, "该操作过于频繁，请稍后再试")
                         .ConfigureAwait(false);
+                return;
+            }
+
+            // 幂等键只对「客户端要求服务端做事」的帧有意义。心跳/响应带 token 是协议错——
+            // 它进不了去重表（uid 是服务端自己的），但也不能默默当正常帧放行：
+            // 那种帧背后一定有个客户端实现错了，现在报出来比上线后查双扣币便宜。
+            // 放在心跳分支之前：否则一条带 token 的心跳会在下面被当成正常心跳吃掉。
+            if (inbound.IdemToken != 0 && (flags & (FrameFlags.RpcRequest | FrameFlags.Notify)) == 0)
+            {
+                Notice?.Invoke(
+                    $"连接 {session.Id} 的 uid={session.UserId} 在 flags={flags} 的帧上带了幂等键 {inbound.IdemToken}，已丢弃");
                 return;
             }
 
@@ -804,21 +838,27 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 return;
             }
 
-            // 重放保护：只有在已认证、且客户端给了 RequestId 的情况下才能判断「这是同一个请求」。
-            // 未认证的连接不参与去重——登录本身就允许重试，用 uid=0 当键会把两个玩家的登录合并。
+            // 重放保护，两种作用域：
+            //   带 IdemToken → 玩家级（跨重连），这才是「断线重发」的真需求；
+            //   没带 → 退回原来的连接内去重（RequestId 按连接分配，重连后重编号）。
+            // 未认证的连接不参与：登录本身就允许重试，用 uid=0 当键会把两个玩家的登录合并。
+            bool hasIdemToken = inbound.IdemToken != 0;
             if (_dedupe is not null
-                && (flags & FrameFlags.RpcRequest) != 0
-                && inbound.RequestId != 0
-                && session.UserId != 0)
+                && session.UserId != 0
+                && (hasIdemToken || ((flags & FrameFlags.RpcRequest) != 0 && inbound.RequestId != 0)))
             {
-                var key = new RequestDeduplicator.Key(
-                    session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
+                var key = hasIdemToken
+                    ? RequestDeduplicator.Key.OfIdemToken(session.UserId, inbound.MsgId, inbound.IdemToken)
+                    : RequestDeduplicator.Key.OfRequest(
+                        session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
                 if (!_dedupe.TryBegin(key, out var cachedFrame))
                 {
-                    // 重放：把第一次的响应原样再发一遍；还在执行时什么都不发，
+                    // 重放：把第一次的响应再发一遍；还在执行时什么都不发，
                     // 因为那次的响应会带回同一个 RequestId。
-                    if (cachedFrame is not null)
-                        await session.SendEncodedAsync(cachedFrame).ConfigureAwait(false);
+                    // 空数组 = Notify 那次已完成、无事可回（见 CompleteWithoutReply）。
+                    if (cachedFrame is { Length: > 0 })
+                        await session.SendEncodedAsync(RewriteRequestId(cachedFrame, inbound.RequestId))
+                            .ConfigureAwait(false);
                     return;
                 }
                 dedupeKey = key;
@@ -859,7 +899,13 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 activity?.Dispose();
             }
 
-            if ((flags & FrameFlags.RpcRequest) == 0) return;
+            if ((flags & FrameFlags.RpcRequest) == 0)
+            {
+                // Notify 也带了幂等键：执行完了要标一声，否则重发会被当成第一次请求再执行一遍。
+                // 标成「已完成、无事可回」而不是丢掉条目。
+                if (dedupeKey is { IsPlayerScoped: true } notifyKey) _dedupe!.CompleteWithoutReply(notifyKey);
+                return;
+            }
 
             var reply = ctx.ShortCircuited || ctx.Reply is null
                 ? Session.BuildError(

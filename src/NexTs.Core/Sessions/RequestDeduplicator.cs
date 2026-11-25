@@ -3,27 +3,49 @@ using NexTs.Time;
 namespace NexTs.Sessions;
 
 /// <summary>
-/// RPC 请求去重：同一 (uid, MsgId, RequestId) 只执行一次，重放直接回第一次的响应帧。
+/// RPC 请求去重：同一请求只执行一次，重放直接回第一次的响应帧。
 ///
 /// 为什么需要它：客户端超时重发是最常见的重放来源——它并不恶意，只是没收到响应。
 /// 没有这一层，`AddCoinsReq` 发两次就真的加两次币，而「网络重试」在移动端是常态。
 ///
-/// 为什么用 RequestId 当键：它本来就在帧头里、由客户端分配并要求在重试时保持不变
-/// （不保持的话连 RPC 匹配都做不到）。要求客户端额外带一个幂等键会把这件事变成
-/// 每个 handler 的自觉——而这正是上一次「身份靠 handler 自己查」出问题的同一种形状。
+/// 两种键，对应两种作用域：
+/// <list type="bullet">
+/// <item>没带 IdemToken：按 <c>(uid, ConnectionId, MsgId, RequestId)</c> 去重。覆盖「同一条连接上超时重发」。</item>
+/// <item>带了 IdemToken：按 <c>(uid, MsgId, IdemToken)</c> 去重，**刻意不看连接**。覆盖
+/// 「断线重连之后重发」——这才是真丢包的那一类，而 RequestId 按连接分配、重连后从 1 重编号，
+/// 按它去重会把新连接的第一次请求当成重放，回一份毫不相干的旧响应。</item>
+/// </list>
 ///
-/// 边界：只覆盖「同 uid + 同 MsgId + 同 RequestId」。客户端换一个 RequestId 重发，
-/// 框架无从判断那是重试还是新请求——那是业务语义，属于 handler 的幂等键。
+/// 边界：客户端换了 IdemToken 重发，框架无从判断那是重试还是新请求——那是业务语义，
+/// 属于 handler 自己的幂等键。
 /// </summary>
 public sealed class RequestDeduplicator
 {
     /// <summary>
-    /// 去重键。两个限定符都不能省：
-    /// uid —— 不加会把两个玩家的同号请求并成一个；
-    /// ConnectionId —— RequestId 是**按连接**分配的，玩家重连后从 1 重新编号，
-    /// 只按 uid 记会让新连接的第 1 号请求命中旧连接的缓存，回放一份毫不相干的响应。
+    /// 去重键。两套字段用零值区分，不要混用：
+    /// <see cref="ConnectionId"/> 非零 = 连接内去重（<see cref="OfRequest"/>）；
+    /// <see cref="IdemToken"/> 非零 = 玩家级去重（<see cref="OfIdemToken"/>）。
     /// </summary>
-    public readonly record struct Key(long Uid, long ConnectionId, int MsgId, int RequestId);
+    public readonly record struct Key(long Uid, long ConnectionId, int MsgId, int RequestId, long IdemToken)
+    {
+        /// <summary>
+        /// 连接内去重。<see cref="ConnectionId"/> 不能省：RequestId 是**按连接**分配的，
+        /// 玩家重连后从 1 重新编号，只按 uid 记会让新连接的第 1 号请求命中旧连接的缓存。
+        /// </summary>
+        public static Key OfRequest(long uid, long connectionId, int msgId, int requestId)
+            => new(uid, connectionId, msgId, requestId, 0);
+
+        /// <summary>
+        /// 玩家级去重。<see cref="MsgId"/> 也进键，不是保守而是必须：
+        /// 如果只按 <c>(uid, token)</c>，一个把 token 复用给另一条消息的客户端 bug
+        /// 会收到上一条消息的缓存响应——那比多执行一次糟糕得多（多执行一次至少账目是真的）。
+        /// </summary>
+        public static Key OfIdemToken(long uid, int msgId, long idemToken)
+            => new(uid, 0, msgId, 0, idemToken);
+
+        /// <summary>是否跨连接（由 IdemToken 去重）。</summary>
+        public bool IsPlayerScoped => IdemToken != 0;
+    }
 
     private readonly int _capacity;
     private readonly TimeSpan _window;
@@ -115,12 +137,41 @@ public sealed class RequestDeduplicator
         }
     }
 
-    /// <summary>连接断开时清掉它留下的条目——RequestId 的作用域就是这条连接，留着只会污染下一次重连。</summary>
+    /// <summary>
+    /// 执行结束但**没有响应帧**（Notify 也带 IdemToken 的情形）。
+    ///
+    /// <para>
+    /// 标成「已完成、无事可回」而不是直接丢掉条目：丢掉的话重发会被当成第一次请求
+    /// 再执行一遍——而 Notify 恰恰是「扣了钱再告诉你」那类消息最常用的形式，
+    /// 重复执行等于双扣。记一个空帧，重放时既不发任何东西、也不会再执行。
+    /// </para>
+    /// </summary>
+    public void CompleteWithoutReply(in Key key)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue(key, out var entry)) return;
+            entry.Frame = Array.Empty<byte>();
+            entry.ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds;
+        }
+    }
+
+    /// <summary>
+    /// 连接断开时清掉它留下的连接内条目——RequestId 的作用域就是这条连接，留着只会污染下一次重连。
+    ///
+    /// <para>
+    /// **跨连接条目（带 IdemToken 的那些）必须留下**：它们的存在就是为了让重连后的重发
+    /// 撞上缓存，清掉等于把 #10 整条功能关掉，而且症状很隐蔽——只在「重连 + 重发」这个
+    /// 组合下双扣币。判据靠 <c>Key.ConnectionId == 0</c>，不是靠「是不是这条连接建的」。
+    /// </para>
+    /// </summary>
     public int ForgetConnection(long connectionId)
     {
         lock (_gate)
         {
-            var doomed = _entries.Keys.Where(k => k.ConnectionId == connectionId).ToArray();
+            var doomed = _entries.Keys
+                .Where(k => k.ConnectionId == connectionId && !k.IsPlayerScoped)
+                .ToArray();
             foreach (var key in doomed) _entries.Remove(key);
             return doomed.Length;
         }

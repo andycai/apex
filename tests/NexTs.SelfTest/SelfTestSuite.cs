@@ -676,7 +676,7 @@ public static partial class SelfTestSuite
 
             // ① 去重窗口：同一键在窗口内回放原帧，推进过窗口后是全新请求
             var dedupe = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
-            var dupKey = new RequestDeduplicator.Key(Uid: 1, ConnectionId: 1, MsgId: MsgIds.AddCoinsReq, RequestId: 7);
+            var dupKey = RequestDeduplicator.Key.OfRequest(uid: 1, connectionId: 1, msgId: MsgIds.AddCoinsReq, requestId: 7);
             Check("[26] 首次请求进入执行", dedupe.TryBegin(dupKey, out _));
             dedupe.Complete(dupKey, new byte[] { 1 });
             Check("[26] 窗口内重放命中原帧",
@@ -689,7 +689,8 @@ public static partial class SelfTestSuite
             // ①' 容量是硬上限：表里全在执行中时，放弃登记新请求而不是顶掉执行中的条目。
             // 顶掉执行中的条目 = 同号重试会真的再执行一次，双扣币比少一次重放保护严重得多。
             var full = new RequestDeduplicator(capacity: 2, window: TimeSpan.FromSeconds(30), clock: clock);
-            RequestDeduplicator.Key KeyOf(int requestId) => new(Uid: 1, ConnectionId: 1, MsgId: MsgIds.AddCoinsReq, RequestId: requestId);
+            RequestDeduplicator.Key KeyOf(int requestId) => RequestDeduplicator.Key.OfRequest(
+                uid: 1, connectionId: 1, msgId: MsgIds.AddCoinsReq, requestId: requestId);
             Check("[50] 三条执行中的请求都能登记（前两条）",
                 full.TryBegin(KeyOf(1), out _) && full.TryBegin(KeyOf(2), out _));
             Check("[50] 表满且全在执行中时，新请求照常执行", full.TryBegin(KeyOf(3), out var thirdCached) && thirdCached is null);
@@ -756,6 +757,7 @@ public static partial class SelfTestSuite
         await PersistFailuresAsync();
         await PushAsync();
         await DistributionAsync();
+        await IdemTokenAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         return _failures;
@@ -910,6 +912,12 @@ public static partial class SelfTestSuite
     /// <summary>客户端侧也用 MsgMeta.DefaultFlags：FrameFlags 不再手写，由号表的 kind 推导。</summary>
     internal static byte[] MakeProto<T>(int msgId, int reqId, T body) where T : IMessage
         => FrameCodec.ToArray(new Frame(MsgMeta.DefaultFlags(msgId), msgId, reqId, body.ToByteArray()));
+
+    /// <summary>带幂等键的请求帧（Plan 03 #10）：帧头多 8 字节，重连重发也只执行一次。</summary>
+    internal static byte[] MakeProtoWithToken<T>(int msgId, int reqId, T body, long idemToken)
+        where T : IMessage
+        => FrameCodec.ToArray(
+            new Frame(MsgMeta.DefaultFlags(msgId), msgId, reqId, body.ToByteArray(), idemToken));
 
     private static byte[] Concat(params byte[][] parts)
     {

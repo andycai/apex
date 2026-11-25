@@ -25,12 +25,14 @@ public struct InboundFrame
     private byte[]? _pooled;
 
     public InboundFrame(
-        FrameFlags flags, int msgId, int requestId, ReadOnlyMemory<byte> payload, byte[]? pooled = null)
+        FrameFlags flags, int msgId, int requestId, ReadOnlyMemory<byte> payload,
+        byte[]? pooled = null, long idemToken = 0)
     {
         Flags = flags;
         MsgId = msgId;
         RequestId = requestId;
         Payload = payload;
+        IdemToken = idemToken;
         _pooled = pooled;
     }
 
@@ -38,6 +40,9 @@ public struct InboundFrame
     public int MsgId { get; }
     public int RequestId { get; }
     public ReadOnlyMemory<byte> Payload { get; }
+
+    /// <summary>客户端分配的幂等键，0 表示没带（见 <see cref="Frame.IdemToken"/>）。</summary>
+    public long IdemToken { get; }
 
     /// <summary>本帧的载荷长度（不是池里那块的容量）。</summary>
     public int PayloadLength => Payload.Length;
@@ -409,11 +414,14 @@ public sealed class Session
     {
         int length = frame.Payload.Length;
         if (length == 0)
-            return new InboundFrame(frame.Flags, frame.MsgId, frame.RequestId, ReadOnlyMemory<byte>.Empty);
+            return new InboundFrame(
+                frame.Flags, frame.MsgId, frame.RequestId, ReadOnlyMemory<byte>.Empty,
+                idemToken: frame.IdemToken);
         var buffer = ArrayPool<byte>.Shared.Rent(length);
         frame.Payload.Span.CopyTo(buffer);
         return new InboundFrame(
-            frame.Flags, frame.MsgId, frame.RequestId, new ReadOnlyMemory<byte>(buffer, 0, length), buffer);
+            frame.Flags, frame.MsgId, frame.RequestId, new ReadOnlyMemory<byte>(buffer, 0, length), buffer,
+            frame.IdemToken);
     }
 
     internal void Complete()

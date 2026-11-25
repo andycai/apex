@@ -155,6 +155,35 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 
 **Redis 依赖**：这是本项目第一次引入外部依赖。`NexTs.Core` 必须保持零依赖 → Redis 实现放在新工程 `src/NexTs.Persistence.Redis`，`check_arch.py` 的依赖方向规则覆盖它。
 
+#### 实施记录（帧格式部分已完成 2026-11-25；Redis 部分未开工）
+
+落在 `src/NexTs.Core/Protocol/Frame.cs`、`src/NexTs.Core/Sessions/{RequestDeduplicator,IdemTokenCounter}.cs`、`src/NexTs.Core/Server/ServerHost.cs`。
+
+**四处偏离计划，都是实现时撞到的真问题**：
+
+| 计划原文 | 实际做法 | 为什么 |
+| --- | --- | --- |
+| 键 = `Key(Uid, IdemToken)`，去掉 `MsgId` | `Key(Uid, MsgId, IdemToken)`（`Key.OfIdemToken`） | 去掉 `MsgId` 后，一个把 token 复用给另一条消息的客户端 bug 会收到**上一条消息的缓存响应**——客户端拿着 A 的字节去解析 B，比多执行一次糟糕得多（多执行一次至少账目是真的）。两条路径都保住：正常客户端行为完全一致 |
+| 只有 `rpc_req` 允许带 token，`notify` 带了算协议错 | `RpcRequest` 与 `Notify` 都允许 | 「扣了钱再告诉你」这类操作最常用 Notify 形式，恰恰最需要去重。为此新增 `RequestDeduplicator.CompleteWithoutReply`：执行完标成「已完成、无事可回」（空数组），重放时既不发东西也不再执行 |
+| 命中缓存时回放第一次的响应帧 | 回放前**重写 `RequestId`**（`ServerHost.RewriteRequestId`） | RequestId 按连接分配、重连后从 1 重编号。原样回放旧号，客户端匹配不上只能等到超时——「做了去重」的体验比没做还差。复制而非原地改：同一份缓存帧可能被两条连接同时重放 |
+| 未提 `ForgetConnection` | 保留跨连接条目（判 `Key.IsPlayerScoped`） | 原实现断连时清掉该连接全部条目。不清的话 #10 整条功能在「重连+重发」下失效，症状是双扣币 |
+
+**`IdemTokenCounter`（客户端侧分配器）的两个硬约束**（写进 XML 注释，因为写错不报错、只偶发双扣币）：
+1. `resumeMargin`（默认 `4096`）必须大于「一次会话里最多同时在途的请求数」——崩溃时那些键还在服务端去重表里。
+2. checkpoint 间隔必须保证「两次 checkpoint 之间产生的键数 < resumeMargin」。
+
+**服务端两条协议守卫**（都放在 `ProcessAsync` 心跳分支**之前**，否则带 token 的心跳会被当成正常心跳吃掉）：
+- `IdemToken != 0` 且 flags 既非 `RpcRequest` 也非 `Notify` → `Notice` + 丢弃。
+- 客户端发 `RpcResponse|HasIdemToken` → 既有「RPC 响应标记非法」检查（`ServerHost.cs:673`）先拦住，走 `Error` 通道。
+
+**自测 `[75]` 28 条**（`tests/NexTs.SelfTest/SelfTestIdemToken.cs`），四组：
+- 编解码：自动置位 / 帧头 21 字节 / 原样往返 / 载荷没被挤掉 8 字节 / 不带 token 仍 13 字节 / 置位但 token=0 被规范成不带 / 负值构造期拒。
+- 变长帧头的半包处理：只收到长度前缀不动 / 收到 Flags 仍不动 / 差最后一字节不动 / 补齐后一次解出 / 缓冲清空。**这一组是变长头最容易出错的地方**——按固定 9 字节头硬解会把 token 前 8 字节当载荷，症状是业务反序列化时莫名其妙的少 8 字节。
+- 畸形帧：`Length=12` 却置了 token 位 → `InvalidDataException`。
+- 端到端（判据 1）：连接 A 登录 + 加币（token 5001，币变 1）→ 断连 → 连接 B 重新登录（同 uid）→ 用 **RequestId=9 + token 5001** 重发 → 币仍是 1（没重执行）、且响应 RequestId 是 9（证明重写生效）→ 换 token 5002 → 币变 2 → 库里最终 2。
+
+**判据进度**：✅ 1（`IdemToken` 跨连接去重）、✅ 7（架构规则）；⬜ 2（outbox）、3–4（双进程）、5–6（混沌/万连接）。
+
 ### 3.3 #15 outbox 多文档一致性（M，1 周，与 Plan 02 的 #5 同设计轮）
 
 **问题**：Plan 02 拆分区后，`CommitAsync` 的"单 actor 单文档"保证不再够用。扣道具（inventory 分区）+ 发邮件（mail 分区）+ 写流水（log 集合）是三次写，中途崩就是半成功。
@@ -181,7 +210,8 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 | 项 | 规模 | 主要风险 |
 | --- | --- | --- |
 | #9 位置透明预留 | M / 1 周 | 预留变提前实现——必须靠"CI 里没有多进程部署"来约束 |
-| #10 跨实例状态表 | L / 1.5–2 周 | 首次引入 Redis 依赖；`IdemToken` 帧格式变更需客户端同步发版，故排在客户端有版本控制之后 |
+| #10 `IdemToken` 帧格式 | M / 3 天 | 已完成。可选帧头，老客户端包体不变；帧格式变更仍需客户端同步发版 |
+| #10 跨实例状态表（Redis） | L / 1.5–2 周 | 首次引入 Redis 依赖；未开工 |
 | #15 outbox | M / 1 周 | 2–3 倍写放大，与 Plan 02 bulkWrite 强耦合 |
 | #17 混沌压测 | M / 1.5 周 | 2 万连接受 OS 参数限制，不能只在代码里"支持" |
 
