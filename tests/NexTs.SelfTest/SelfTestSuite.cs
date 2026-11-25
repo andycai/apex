@@ -766,6 +766,7 @@ public static partial class SelfTestSuite
         await CrossServerAsync();
         await DeviceKickAsync();
         await AdminMessagesAsync();
+        PartitionContractAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         return _failures;

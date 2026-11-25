@@ -84,6 +84,45 @@
 2. **新状态从不标脏**：`OnCreateDefault()` 造好状态后若业务代码没有 `MarkDirty()`，且激活钩子用 `State.Uid == 0` 判别（默认值里已填好 Uid → 判别恒假）→ 只读操作也不标脏 → **actor 全部激活、零个落库、进程毫不知情**。实测 20 个 actor 只落库 2 个。改为「加载返回 null 时框架自己 `MarkDirty()`」+ 暴露 `protected bool IsNewState`。
 3. **`ActorBase.PersistError` 在 `ActorSystem` 层没有汇总出口**（**已修**：容器创建每个 Actor 时用 `Track()` 订阅，聚合成 `ActorSystem.PersistError` + `PersistFailures` 计数 + `LastPersistError`，并记 `nexts.actor.persist_failures` 计数器；宿主首次立刻打日志、之后每 100 次打一条，`[73]` 5 条断言钉住），落库失败只发 per-actor 事件、没人订阅就完全静默。基准里手工挂上才看见 12748 条 `MongoWaitQueueFullException`。框架需要一层汇总（`PersistError` 聚合到 `Error` 或 `Notice`）。
 
+**后补的第四个缺陷（2026-11-25，最重要的一次）：分区状态能写出去，但读不回来**
+
+做「开 / 不开 outbox」对比时，基准的预载阶段报 `已落库 2048 个`（应为 2064），紧接着
+`[error] System.ArgumentOutOfRangeException: 未知分区：troop_1` ——
+栈是 `BenchState.cs` 的 `BodyTypeOf` ← `MongoPartitionedStateRepository.LoadAsync` ← `ActorBase.ActivateStateAsync`。
+
+根因不在框架的分区实现，而在**状态的形状**：`BenchPlayerState` 用 `troop_{id}` 做动态分区，
+而「有哪些队」这份花名册（`Army.Troops`）本身不是分区。于是：
+
+- 花名册里的 `TroopId` 是「把分区名下解回数组下标」的唯一依据；
+- 刚构造的状态花名册是空的，而库里 `troop_1..troop_20` 齐全；
+- 第一份 troop 文档合并就找不到下标 → 抛「未知分区」。
+
+**后果的严重性在于它什么时候才现形**：这个状态一旦写出就再也读不回来，而加载只发生在
+「实例被淘汰后重新激活」时。正常跑一整晚都不会碰到 —— 线上第一次见到它的时候，
+玩家进度已经在库里、读不出来。
+
+一次故障链把三件事串了起来（同一次基准里全部可见、修一处后一并消失）：
+加载失败 → 激活失败 → 该 actor 的版本停在 0 而库里已是 1 → 后续每笔落库都
+`StateConflictException: 版本冲突：期望 0，实际 1`（实测 32 条）→ 容器换掉实例再重激活 → 又加载失败；
+停机时 `StopAllAsync` 收齐这些失败，抛 `AggregateException: Actor 最终落库失败`，
+**进程非零退出**。
+修复后同一组参数（2000 actor、64 连接、500 msg/s、稳态 60s、真 Mongo）：预载 2064/2064、
+`persist-error` 0 条、`未知分区` 0 条、正常退出。
+
+**修法（状态侧）**：动态分区的存在性由**分区文档**决定，不由任何「索引字段」决定。
+
+1. `BodyTypeOf` 只看分区名，不看花名册 —— 形状校验跑在加载之前，那时花名册必然是空的，
+   依赖它会把好数据判成坏分区。
+2. `MergeBody`/`BodyOf` 在花名册里找不到时**按 id 升序补一条**，而不是抛。
+   补的时候必须插到正确位置（不能追加到末尾）：库返回分区的次序是任意的，
+   追加会让花名册顺序跟着库漂，同一份数据两次加载得到两种顺序 ——
+   状态的 BSON 字节跟着变，比哈希、比快照、看 diff 全部失效。
+
+**修法（契约侧）**：`tests/NexTs.SelfTest/SelfTestPartitionContract.cs` 的 `[84]` 10 条断言，
+用**和基准同形状**的状态把规则钉住：没加载过的状态也能报出动态分区类型；
+空花名册 + 倒序装回仍能被分区文档重建；花名册按 id 升序与加载顺序无关；
+只剩一份残留下的动态分区文档也能装回。这就是本项遗留的「分区写路径自测断言」。
+
 **仍欠的一项**：`MongoOptions` 加了 `MaxConnectionPoolSize` / `MaxConnectionPoolWaitQueueSize`，但那只是缓解。2000 个 actor 各自 `bulkWrite` 时，Mongo 连接池（默认 100）会被瞬时挤满，超出的写**直接失败而不是排队**。真正的解法是计划原文那条「同一轮 flush 的多个 actor 用 bulkWrite 合并」——需要一个跨 actor 的共享写队列 + 有界并发，属于本项剩余工作。
 
 ### 3.2 #6 持久定时器（L，2 周）

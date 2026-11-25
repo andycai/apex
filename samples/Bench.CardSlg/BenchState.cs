@@ -128,22 +128,42 @@ public sealed class BenchPlayerState : IPartitionedState
         if (partition == BenchPartitions.Inventory) return typeof(BenchInventoryPart);
         if (partition == BenchPartitions.Quest) return typeof(BenchQuestPart);
         if (partition == BenchPartitions.Timers) return typeof(BenchTimersPart);
-        if (TryTroopIndex(partition, out _)) return typeof(BenchTroop);
+        // 只看名字，不看花名册：形状校验会在加载之前跑，
+        // 那时候 Army.Troops 还是空的，依赖它就会把「好数据」判成坏分区。
+        if (TryTroopId(partition, out _)) return typeof(BenchTroop);
         throw new ArgumentOutOfRangeException(nameof(partition), $"未知分区：{partition}");
     }
 
-    /// <summary>把 <c>troop_{id}</c> 解回数组下标。分区名里的 id 与下标不一定相等（队可以解散）。</summary>
-    private bool TryTroopIndex(StatePartition partition, out int index)
+    /// <summary>把 <c>troop_{id}</c> 里的 id 解出来。</summary>
+    private static bool TryTroopId(StatePartition partition, out int troopId)
     {
         string name = partition.Name;
-        if (!name.StartsWith("troop_", StringComparison.Ordinal)) { index = -1; return false; }
-        if (!int.TryParse(name.AsSpan(6), out int troopId)) { index = -1; return false; }
+        if (!name.StartsWith("troop_", StringComparison.Ordinal)) { troopId = -1; return false; }
+        return int.TryParse(name.AsSpan(6), out troopId);
+    }
+
+    /// <summary>
+    /// 把 <c>troop_{id}</c> 解回数组下标；花名册里没有就地补一条。
+    ///
+    /// <para>
+    /// **为什么必须补而不是报错**：部队花名册本身不是一个分区（它只是「有哪些队」的索引），
+    /// 所以从库里读回来的时候它是空的，而各个 <c>troop_*</c> 文档是齐全的。
+    /// 早先的版本在这里抛「未知分区」，后果是这类状态**一旦写出就再也读不回来** ——
+    /// 而这个错误只在「实例被淘汰后重新激活」时才出现，正常跑一整晚都不会碰到。
+    /// 现在补一条：队存在与否由它的分区文档决定，不由花名册决定。
+    /// </para>
+    /// </summary>
+    private bool TryTroopIndex(StatePartition partition, out int index)
+    {
+        if (!TryTroopId(partition, out int troopId)) { index = -1; return false; }
         for (int i = 0; i < Army.Troops.Count; i++)
         {
             if (Army.Troops[i].TroopId == troopId) { index = i; return true; }
         }
-        index = -1;
-        return false;
+
+        Army.Troops.Add(new BenchTroop { TroopId = troopId });
+        index = Army.Troops.Count - 1;
+        return true;
     }
 
     public const int AppliedOpsWindowMs = 120_000;
