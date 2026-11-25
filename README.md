@@ -523,3 +523,8 @@ SIGTERM 是显式注册的（`PosixSignalRegistration`），不走 `ProcessExit`
 未覆盖：排空超时（退出码 2）没有端到端证据——要造一个超过 5 秒的在途 handler，
 目前只有 `[RStop]` 证明超时确实抛 `TimeoutException`。SIGINT 在脚本里测不出来：
 非交互 shell 用 `&` 起的进程按 POSIX 继承 `SIGINT=SIG_IGN`。
+
+## 协议
+
+MIT，见 [LICENSE](LICENSE)。NuGet 包在元数据里同样声明协议（`Directory.Build.props` 的
+`<PackageLicenseExpression>MIT</PackageLicenseExpression>`），使用者不必回到仓库确认。
