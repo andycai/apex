@@ -13,6 +13,7 @@ using Apex.Hosting;
 using Apex.Demo.Proto;
 using Apex.Persistence;
 using Apex.Persistence.Mongo;
+using Apex.Persistence.MySql;
 using Apex.Protocol;
 using Apex.Routing;
 using Apex.Security;
@@ -50,6 +51,8 @@ internal static class Program
         string? mongo = null;
         string? mongoProbe = null;
         string? probeDb = null;
+        string? mysql = null;
+        string? mysqlProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
         bool ws = Array.IndexOf(args, "--ws") >= 0;
@@ -69,6 +72,8 @@ internal static class Program
             if (args[i] == "--mongo") mongo = args[i + 1];
             if (args[i] == "--mongo-probe") mongoProbe = args[i + 1];
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
+            if (args[i] == "--mysql") mysql = args[i + 1];
+            if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
             if (args[i] == "--soak") soakSeconds = int.Parse(args[i + 1]);
             if (args[i] == "--soak-clients") soakClients = int.Parse(args[i + 1]);
             if (args[i] == "--load") loadPort = int.Parse(args[i + 1]);
@@ -119,14 +124,30 @@ internal static class Program
             return SelfTestSuite.Failures == 0 ? 0 : 1;
         }
 
+        // MySQL 探针同样需要真 mysqld，理由与 Mongo 探针相同：仓储的两条写入路径
+        // 只经过编译是看不出「冲突被当成成功」的。
+        if (mysqlProbe is not null)
+        {
+            await MySqlProbe.RunAsync(mysqlProbe).ConfigureAwait(false);
+            Console.WriteLine(SelfTestSuite.Failures == 0 ? "== 仓储实测通过 ==" : $"== 仓储实测失败：{SelfTestSuite.Failures} 项 ==");
+            return SelfTestSuite.Failures == 0 ? 0 : 1;
+        }
+
         Console.WriteLine("== Apex v3 自测 ==");
         SelfTestSuite.ContractSelfCheck();
 
-        // 默认零外部依赖；传 --mongo mongodb://localhost:27017 切到 MongoDB
-        IStateRepository<PlayerState> repository = mongo is null
-            ? new InMemoryStateRepository<PlayerState>()
-            : MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo });
-        Console.WriteLine($"storage = {(mongo is null ? "InMemory" : "MongoDB")}");
+        // 默认零外部依赖；--mongo mongodb://localhost:27017 或 --mysql "Server=…;Database=…" 切到真库
+        MySqlOptions? mysqlOptions = mysql is null ? null : new MySqlOptions { ConnectionString = mysql };
+        IStateRepository<PlayerState> repository =
+            mongo is not null ? MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo })
+            : mysqlOptions is not null ? new MySqlStateRepository<PlayerState>(mysqlOptions)
+            : new InMemoryStateRepository<PlayerState>();
+        // MySQL 不会像 Mongo 那样「第一笔写凭空造出集合」：表不存在时报 Table 'xxx' doesn't exist，
+        // 而它在 Actor 提交路径上，表现成「所有经济操作提交失败」。所以建表在装配期做完。
+        if (repository is MySqlStateRepository<PlayerState> mySqlStates)
+            await mySqlStates.CreateSchemaAsync().ConfigureAwait(false);
+        string storeName = mongo is not null ? "MongoDB" : mysqlOptions is not null ? "MySQL" : "InMemory";
+        Console.WriteLine($"storage = {storeName}");
 
         TlsServerOptions? tlsOptions = null;
         if (tls && (ws || kcp))
@@ -177,11 +198,14 @@ internal static class Program
             Environment.GetEnvironmentVariable("SERVE_RATE"), out double sr) ? sr : 100;
         // 定时器与状态分开存：两者写频率差两个数量级（排一条定时器几十字节，状态 143KB），
         // 合在一张文档里就是 #5 花两周修掉的写放大。
-        ITimerStore timerStore = mongo is null
-            ? new InMemoryTimerStore()
-            : MongoTimerStore.Create(new MongoOptions { ConnectionString = mongo });
+        ITimerStore timerStore =
+            mongo is not null ? MongoTimerStore.Create(new MongoOptions { ConnectionString = mongo })
+            : mysqlOptions is not null ? new MySqlTimerStore(mysqlOptions)
+            : new InMemoryTimerStore();
         if (timerStore is MongoTimerStore mongoTimers)
             await mongoTimers.EnsureIndexesAsync().ConfigureAwait(false);
+        if (timerStore is MySqlTimerStore mySqlTimers)
+            await mySqlTimers.CreateSchemaAsync().ConfigureAwait(false);
 
         // 声明在前、赋值在后：Actor 工厂要 scheduler，scheduler 要能往 Actor 投递，直接依赖成环。
         // 闭包捕获的是变量不是值，而工厂只在第一条消息到达时才读它——那时下面已经赋好值了。
@@ -190,11 +214,14 @@ internal static class Program
         // outbox 与状态分开存：它记录的是「状态落库之后还要做什么」，应用完就删，
         // 读写模式与状态文档完全不同（恢复时是一次全局扫描）。没配 Mongo 时退回内存实现——
         // 那时进程一挂就什么都没了，测试环境可以接受，生产不行。
-        IOutboxStore outboxStore = mongo is null
-            ? new InMemoryOutboxStore()
-            : MongoOutboxStore.Create(new MongoOptions { ConnectionString = mongo });
+        IOutboxStore outboxStore =
+            mongo is not null ? MongoOutboxStore.Create(new MongoOptions { ConnectionString = mongo })
+            : mysqlOptions is not null ? new MySqlOutboxStore(mysqlOptions)
+            : new InMemoryOutboxStore();
         if (outboxStore is MongoOutboxStore mongoOutbox)
             await mongoOutbox.EnsureIndexesAsync().ConfigureAwait(false);
+        if (outboxStore is MySqlOutboxStore mySqlOutbox)
+            await mySqlOutbox.CreateSchemaAsync().ConfigureAwait(false);
         var ledgerSink = new DemoLedgerSink();
 
         // 审计：Mongo 用只追加的集合，没配 Mongo 时退回内存（重启即丢——开发够用，生产不行）。
@@ -203,7 +230,10 @@ internal static class Program
             : MongoAuditSink.Create(new MongoOptions { ConnectionString = mongo });
         if (mongoAudit is not null)
             await mongoAudit.EnsureIndexesAsync().ConfigureAwait(false);
-        IAuditSink auditSink = (IAuditSink?)mongoAudit ?? new InMemoryAuditSink();
+        MySqlAuditSink? mysqlAudit = mysqlOptions is null ? null : new MySqlAuditSink(mysqlOptions);
+        if (mysqlAudit is not null)
+            await mysqlAudit.CreateSchemaAsync().ConfigureAwait(false);
+        IAuditSink auditSink = (IAuditSink?)mongoAudit ?? (IAuditSink?)mysqlAudit ?? new InMemoryAuditSink();
 
         // 战斗录像：Mongo 用带 TTL 的集合（30 天），没配 Mongo 时退回内存。
         // 退回内存一定要在启动时说出来——「以为有录像、申诉时发现什么都没有」
@@ -212,11 +242,20 @@ internal static class Program
             ? null
             : MongoBattleRecordingSink.Create(new MongoOptions { ConnectionString = mongo });
         mongoRecordings?.EnsureIndexes();
+        MySqlBattleRecordingSink? mysqlRecordings =
+            mysqlOptions is null ? null : new MySqlBattleRecordingSink(mysqlOptions);
+        if (mysqlRecordings is not null)
+            await mysqlRecordings.CreateSchemaAsync().ConfigureAwait(false);
         IBattleRecordingSink battleRecordings =
-            (IBattleRecordingSink?)mongoRecordings ?? new InMemoryBattleRecordingSink();
-        Console.WriteLine(mongoRecordings is null
-            ? "[battle] 录像落地端 = 内存（重启即丢，仅开发环境可接受）"
-            : "[battle] 录像落地端 = MongoDB battle_recordings（TTL 30 天）");
+            (IBattleRecordingSink?)mongoRecordings ?? (IBattleRecordingSink?)mysqlRecordings
+            ?? new InMemoryBattleRecordingSink();
+        // MySQL 没有 TTL：过期录像不会自己消失，必须有人定期调 PruneAsync。这台宿主不起那个定时任务，
+        // 只把话说清楚——「配了就以为会自动清」是这类功能最典型的失败方式。
+        Console.WriteLine(mongoRecordings is not null
+            ? "[battle] 录像落地端 = MongoDB battle_recordings（TTL 30 天）"
+            : mysqlRecordings is not null
+                ? "[battle] 录像落地端 = MySQL recordings（无 TTL，需要外部定时调 PruneAsync）"
+                : "[battle] 录像落地端 = 内存（重启即丢，仅开发环境可接受）");
 
         var options = new ServerOptions
         {
@@ -266,12 +305,14 @@ internal static class Program
         // 恢复必须在开门之前，理由与定时器相同：晚于它，同一个玩家可能先处理了新请求，
         // 而上一轮没投完的副作用排在新请求后面。
         int outboxRecovered = await OutboxRecovery.ReplayAsync(outboxStore, server.Actors!).ConfigureAwait(false);
-        Console.WriteLine($"[outbox] 恢复 {outboxRecovered} 个属主，存储 = {(mongo is null ? "InMemory" : "MongoDB")}");
-        Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {(mongo is null ? "InMemory" : "MongoDB")}");
+        Console.WriteLine($"[outbox] 恢复 {outboxRecovered} 个属主，存储 = {storeName}");
+        Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {storeName}");
         // 没配审计时要说出来：否则上线后第一个「谁封的」问题就无人可答。
-        Console.WriteLine(mongoAudit is null
-            ? "[audit] 落地端 = 内存（重启即丢，仅开发环境可接受）"
-            : "[audit] 落地端 = MongoDB audit_log（只追加）");
+        Console.WriteLine(mongoAudit is not null
+            ? "[audit] 落地端 = MongoDB audit_log（只追加）"
+            : mysqlAudit is not null
+                ? "[audit] 落地端 = MySQL 审计表（只追加；生产请只给该表 INSERT/SELECT 权限）"
+                : "[audit] 落地端 = 内存（重启即丢，仅开发环境可接受）");
         _ = timers.RunAsync();
 
         // 两条凭据路径都由宿主注入：handler 只认校验出来的 uid，不认客户端自报的账号。
@@ -384,9 +425,10 @@ internal static class Program
         }
 
         // 宿主只管装配与生命周期；断言、造帧、造登录请求都在 tests/Apex.SelfTest。
-        // 传 usingMongo 而不是连接串：套件只需知道「落库是不是同步可读」，不该知道怎么连库。
+        // 传 usingDurableStore 而不是连接串：套件只需知道「落库是不是同步可读」，不该知道怎么连库。
         int failures = await SelfTestSuite
-            .RunAsync(server, boundPort, clientTransport, repository, usingMongo: mongo is not null)
+            .RunAsync(server, boundPort, clientTransport, repository,
+                usingDurableStore: mongo is not null || mysqlOptions is not null)
             .ConfigureAwait(false);
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{failures} 项 ==");

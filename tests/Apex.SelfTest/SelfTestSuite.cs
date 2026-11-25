@@ -78,8 +78,8 @@ public static partial class SelfTestSuite
 
     /// <summary>
     /// 跑完整自测并返回退出码。宿主只负责把一台已启动的 ServerHost 交进来。
-    /// <paramref name="usingMongo"/> 为 true 时跳过「内存仓储快照」那两条断言——
-    /// Mongo 模式的落库是异步写后读，时序上不可能在这里同步断言。
+    /// <paramref name="usingDurableStore"/> 为 true 时跳过「内存仓储快照」那几条断言——
+    /// 接真库（Mongo / MySQL）时落库不是进程内的字典，时序上不可能在这里同步断言。
     /// </summary>
     /// <summary>失败条数。宿主用它决定退出码，测试套件自己不返回退出码。</summary>
     public static int Failures => _failures;
@@ -100,7 +100,7 @@ public static partial class SelfTestSuite
     public static Task KcpLifecycleOnlyAsync() => KcpLifecycleAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
-        IStateRepository<PlayerState> repository, bool usingMongo)
+        IStateRepository<PlayerState> repository, bool usingDurableStore)
     {
         const string account = "tom";
         long uid = 0;
@@ -654,7 +654,7 @@ public static partial class SelfTestSuite
             await leakServer.DisposeAsync().ConfigureAwait(false);
         }
 
-        if (!usingMongo)
+        if (!usingDurableStore)
         {
             var saved = await repository.LoadAsync(StateKey.Of(ActorId.Player(uid)), CancellationToken.None).ConfigureAwait(false);
             CheckEq("[9] 仓储快照 coins", saved?.State.Coins, 10L);
@@ -663,7 +663,7 @@ public static partial class SelfTestSuite
         }
         else
         {
-            Console.WriteLine("[9] Mongo 模式：请查看 actor_state_playerstate 集合");
+            Console.WriteLine("[9] 真库模式（Mongo / MySQL）：快照请到库里查，见 verify_*.sh");
         }
 
         await StateKeyIsContractAsync().ConfigureAwait(false);
