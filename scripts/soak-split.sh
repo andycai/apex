@@ -43,14 +43,14 @@ i=0
 while [ "$i" -lt 600 ]; do
   # 用 grep -c 的输出，别接 `|| echo 0`：没有匹配时它会打印 0 并以 1 退出，
   # 拼接会得到两行，[ ] 直接报 integer expression expected
-  count=$(grep -c '^interop-token=' "$log" 2>/dev/null)
+  count=$(grep -c '^interop-cred=' "$log" 2>/dev/null)
   [ "${count:-0}" -ge "$clients" ] && break
   sleep 0.1
   i=$((i + 1))
 done
 if [ "$i" -ge 600 ]; then echo "服务端没能在 60s 内就绪："; sed -n 1,20p "$log"; exit 1; fi
 
-sed -n 's/^interop-token=//p' "$log" | head -n "$clients" > "$tokens"
+sed -n 's/^interop-cred=//p' "$log" | head -n "$clients" > "$tokens"
 port=$(sed -n 's/^listening 127\.0\.0\.1:\([0-9]*\)$/\1/p' "$log" | head -1)
 [ -n "$port" ] || { echo "解析不到游戏端口："; grep listening "$log"; exit 1; }
 

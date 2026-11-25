@@ -33,14 +33,14 @@ healthz() { curl -s --max-time 2 "http://127.0.0.1:$health/healthz" || true; }
 # 就绪：既要端口，也要票据（票在 listening 之后才打印）
 i=0
 while [ "$i" -lt 200 ]; do
-  grep -q '^interop-token=' "$log" 2>/dev/null && \
-    [ "$(grep -c '^interop-token=' "$log")" -ge "$clients" ] && break
+  grep -q '^interop-cred=' "$log" 2>/dev/null && \
+    [ "$(grep -c '^interop-cred=' "$log")" -ge "$clients" ] && break
   sleep 0.1
   i=$((i + 1))
 done
 if [ "$i" -ge 200 ]; then echo "服务端没能在 20s 内就绪："; sed -n 1,20p "$log"; exit 1; fi
 
-sed -n 's/^interop-token=//p' "$log" | head -n "$clients" > "$tokens"
+sed -n 's/^interop-cred=//p' "$log" | head -n "$clients" > "$tokens"
 port=$(sed -n 's/^listening 127\.0\.0\.1:\([0-9]*\)$/\1/p' "$log" | head -1)
 [ -n "$port" ] || { echo "解析不到游戏端口："; grep listening "$log"; exit 1; }
 
