@@ -759,6 +759,7 @@ public static partial class SelfTestSuite
         await DistributionAsync();
         await IdemTokenAsync();
         await OutboxAsync();
+        await ChaosAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         return _failures;

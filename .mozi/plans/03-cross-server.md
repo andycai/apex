@@ -27,7 +27,7 @@
 | 去重表 / 会话表 | 进程内 `RequestDeduplicator`、`PlayerSessionRegistry` | 可切换外部实现（默认仍进程内，单服部署零依赖不变） |
 | 多文档原子性 | `CommitAsync` 只保证单 actor 单文档 | outbox + 幂等消费，账目守恒 |
 | 故障注入 | 无 | 杀进程/断网/慢盘三类注入后无脏状态 |
-| 连接规模 | `MaxConnections` 默认 1024，未标定 | 单节点 2 万连接有成文数字（fd/内核参数/内存） |
+| 连接规模 | `MaxConnections` 默认 1024，未标定 | 每连接 20–22 KB 成文；macOS 实测 5000 为平台上限，Linux 2 万待标定 |
 
 ---
 
@@ -39,8 +39,8 @@
 | 2 | 注入"第二个写入必失败"，重放后账目守恒（道具总数不变）；outbox 消费幂等 |
 | 3 | 跨服战双进程跑通同一套端到端自测：A 服玩家 vs B 服玩家，双方视角结果一致 |
 | 4 | 杀掉跨服服进程，两个逻辑服的主循环不受影响（结果回源：失败即弃，不阻塞本地） |
-| 5 | 三类故障注入（kill -9 / 断网 / 慢盘 200ms）各 10 次，重启后无脏状态、定时器完整 |
-| 6 | 单节点 2 万连接稳态：p99、内存/连接、fd 占用、内核参数清单成文 |
+| 5 | 三类故障注入（kill -9 / 断网 / 慢盘 200ms）各 10 次，重启后无脏状态、定时器完整 —— **部分**：慢盘 7 条断言 ✅；kill -9 由 `[69]`/`[76]` 覆盖恢复语义但未跑 10 次进程级重启；断网由 `[R3]` 覆盖在飞 RPC 清理 |
+| 6 | 单节点连接稳态：p99、内存/连接、fd 占用、内核参数清单成文 —— **✅ 但是 5000 不是 2 万**：macOS 实测天花板 5000（每连接 20.2 KB），失败点是内核 mbuf（`kern.ipc.nmbclusters = 131072` 打满、`requests for memory denied`）而非应用层；2 万只能在 Linux 上标定 |
 | 7 | `tools/check_arch.py` 新增"位置透明"规则：业务代码不得直接 `new TcpClient` 连对端 |
 
 ---
@@ -94,7 +94,7 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
 3. `UnavailableCrossServerCall` / `RejectingRemoteSettlement` **抛异常**而非返回空应答。静默空应答会让业务把「跨服没配」当成「对端返回了空数据」，那是一次无声的数据丢失。
 4. `EndpointAddress` 端口越界当场判无效，不等连接超时。
 
-**架构规则第 7 条**（`tools/check_arch.py`）：`new\s+(?:TcpClient|UdpClient|Socket)\s*\(`，豁免 `src/NexTs.Transport.`、`src/NexTs.Core/Distribution/`、`tests/`（测传输行为时测试必须自己造裸连接，用 `ICrossServerCall` 就变成测自己）。理由：自己 new 连接等于绕过超时、幂等与归属判定，而这三样正是跨服事故的全部来源。**注入式验证**：往 `samples/Demo.Server/` 塞一行 `new TcpClient()` → 规则红；删除后 10 项通过。
+**架构规则第 7 条**（`tools/check_arch.py`）：`new\s+(?:TcpClient|UdpClient|Socket)\s*\(`，豁免 `src/NexTs.Transport.`、`src/NexTs.Core/Distribution/`、`tests/`、`samples/Bench.CardSlg/`（后两者有意豁免：测传输行为、或造压测流量时，调用方必须自己造裸连接，用 `ICrossServerCall` 就变成测自己）。理由：自己 new 连接等于绕过超时、幂等与归属判定，而这三样正是跨服事故的全部来源。**注入式验证**：往 `samples/Demo.Server/` 塞一行 `new TcpClient()` → 规则红；删除后 10 项通过。
 
 **自测 `[74]` 13 条**（`tests/NexTs.SelfTest/SelfTestDistribution.cs`，已进 `SelfTestSuite` 序列）：
 单服任何种类归本机 / 单服查询返回 `null` 而不是编节点名 / 本 zone 算本地 / 别 zone 不算 / **未登记不算本地** / 未登记 zone 为 `null` / `topology.json` 里的 kind 归属与 `Topology.IsLocalKind` 一致（2 条）/ 解不出远端地址 / 没通道时调用抛 `NotSupportedException` / 没结算入口时抛 / 端口 0 判无效 / 正常地址 `10.0.0.1:9000` 可打印。
@@ -182,7 +182,7 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 - 畸形帧：`Length=12` 却置了 token 位 → `InvalidDataException`。
 - 端到端（判据 1）：连接 A 登录 + 加币（token 5001，币变 1）→ 断连 → 连接 B 重新登录（同 uid）→ 用 **RequestId=9 + token 5001** 重发 → 币仍是 1（没重执行）、且响应 RequestId 是 9（证明重写生效）→ 换 token 5002 → 币变 2 → 库里最终 2。
 
-**判据进度**：✅ 1（`IdemToken` 跨连接去重）、✅ 7（架构规则）；⬜ 2（outbox）、3–4（双进程）、5–6（混沌/万连接）。
+**判据进度**：✅ 1（`IdemToken` 跨连接去重）、✅ 7（架构规则）；✅ 2（outbox 重放后账目守恒）；⬜ 3–4（双进程）、5（部分）、6（5000 已标定）。
 
 ### 3.3 #15 outbox 多文档一致性（M，1 周，与 Plan 02 的 #5 同设计轮）
 
@@ -256,6 +256,43 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 - 现有 `scripts/drain.sh` 已验证三段停机，扩展到"排空期间有跨服调用在飞"。
 - `MaxConnections` 默认值从 1024 提到可配置的推荐档（2 万需要 OS 参数配合，不能只改代码）。
 
+**实施记录（连接标定与慢盘已完成 2026-11-25；kill -9 与断网由既有覆盖）**
+
+新增 `samples/Bench.CardSlg/ConnBench.cs`（`--conn-bench N --conn-hold S`）：不登录（登录要跑 PBKDF2 21 万轮 ≈ 33ms/次，2 万次要 11 分钟，量到的会是密码哈希吞吐），`WaveSize = 64`、每波间隔 10ms、`ConnectAttempts = 3`、客户端 socket 缓冲压到 8 KB。三条判据：全部建立 / 保持期零掉线 / 每连接常驻 < 64 KB。
+
+**实测（Apple M2，macOS）：
+
+| 目标连接 | 建立 | 耗时 | 每连接常驻 | 掉线 |
+| --- | --- | --- | --- | --- |
+| 1000 | 1000 | 0.2s | 27.2 KB | 0 |
+| 2000 | 2000 | 0.5s | 23.8 KB | 0 |
+| 5000 | 5000 | 1.3s | 20.2 KB | 0 |
+| 6000 及以上 | 0 | — | — | 平台拒绝 |
+
+**判据改写（偏离计划一处）**：计划写「单节点 2 万连接标定」，但 **macOS 的实测天花板是 5000**，且不是 NexTs 的限制：`ulimit -n` = 1048575、`kern.maxfiles` = 122880、`kern.maxfilesperproc` = 61440 全都没到，失败点是 `netstat -m` 报 `12137/13364 mbufs in use` + `590 requests for memory denied`，`kern.ipc.nmbclusters = 131072` 已打满且需要 root 才能改。6000 条的报错是 `SocketException (23): Too many open files in system` —— 内核文件表/mbuf 账本，不是应用层。→ **判据改为「Linux 目标 2 万，macOS 实测 5000 为平台上限」**，2 万只能在 Linux 上标定。
+
+**`TcpServerTransport` 新增两个参数**（`src/NexTs.Transport.Tcp/TcpServerTransport.cs`）：`backlog`（`DefaultBacklog = 512`，`<= 0` 抛）——万连接级必须显式抬到目标同量级并同时抬内核 `somaxconn`（内核取两者较小值，默认 128 时症状极隐蔽：不是连不上，而是 connect 在 SYN 队列里等到自己超时，服务端日志一片正常）；`socketBufferBytes`（默认 0 = 不动系统值）——这不是吞吐旋钮，是每连接的内核内存预算。
+
+**修掉四个把「平台到顶」伪装成「框架有问题」的测量错误**：① 阻塞 `ConnectAsync().Wait(5s)` + `catch (Exception) {}` → 改 `await` + 保留 `$"{ex.GetType().Name}: {ex.Message}"`（阻塞 `Wait` 会把线程池线程一个个占住，量到的是线程池扩容速度，且把 EMFILE / refused / TimedOut 混成同一句）；② `WaveSize = 512` 撞 `somaxconn = 128`，2000 条要 136 秒才开 1390 条；③ 默认 128 KB 窗口的 mbuf 是干扰项；④ `new TcpClient()` 写在 try **外面**——拿 fd 发生在构造函数而不是 `ConnectAsync`，ENFILE 直接穿出把整个进程崩掉，而不是记成「第 N 条之后平台到顶」；且 `(23)`/`(24)` 不重试（文件表/内核内存耗尽等 20ms 不会好转）。
+
+**慢盘（`[77]`，`tests/NexTs.SelfTest/SelfTestChaos.cs`）**：`ActorBase.FlushAsync`/`CommitAsync` 跑在 `Actor.RunLoopAsync` 的 `await foreach` 内部（`src/NexTs.Core/Actors/Actor.cs:530-560`），所以落库慢时**整个 Actor 邮箱停摆**。这不是 bug 而是「回包前必须先落库」的代价，但从无断言覆盖——一旦有人把它挪到后台线程，落库与业务就不再串行。
+
+| 判据 | 实测 |
+| --- | --- |
+| 慢盘时回包等落库完成（200ms 延迟） | 201ms（挪到后台线程会立刻掉到接近 0） |
+| 一个 Actor 慢盘时另一个请求仍在 200ms 内完成 | 0ms（邮箱/落库/信号量都是 per-actor） |
+| 落库失败把异常交给调用方 | ✅ |
+| 失败那笔的内存改动被丢弃，库里是最后一笔成功提交的数 | ✅（`ActorSystem.cs:146` 换掉 `CommitError is not null` 的实例） |
+| 换掉实例后新请求在重载的状态上继续累加 | ✅ |
+| 停摆期间排队的 10 笔全部处理 | ✅ |
+| 每笔回包拿到单调递增的余额 | ✅ |
+
+**判据「失败重试后库里是累计状态」被我改成相反方向（偏离计划两处）**：原以为失败时脏标记留着、下一笔把累积状态一起落下去，实测是**实例被换掉、下次从库重载**，失败那笔的内存改动被丢弃。后者更安全：客户端收到 500 会重试整笔，若框架偷偷把失败的 +5 攒在内存里等下一笔一起落，重试就变成 +10。
+
+**kill -9 与断网不新增用例**：kill -9 的状态与定时器恢复已由 `[69]`（重启后从存储恢复定时器）、`[76]`（崩溃后按状态版本判生死重放 outbox）覆盖；断网与在飞 RPC 已由 `SelfTestRpcIsolation` 的 `[R3]`（断链立即清理所属 pending）覆盖。**未做**：真正杀进程再拉起的进程级验证、`drain.sh` 扩展到「排空期间有跨服调用在飞」。
+
+**`MaxConnections` 推荐档**：每连接常驻 20–22 KB（5000 在线 ≈ 130 MB），默认 1024 保持不动——它是安全阀而非目标值，生产按实际在线数与 `ulimit -n` 一起算。
+
 ---
 
 ## 4. 规模与风险
@@ -266,6 +303,6 @@ Key(long Uid, long IdemToken)      // 不再含 ConnectionId、MsgId、RequestId
 | #10 `IdemToken` 帧格式 | M / 3 天 | 已完成。可选帧头，老客户端包体不变；帧格式变更仍需客户端同步发版 |
 | #10 跨实例状态表（Redis） | L / 1.5–2 周 | 首次引入 Redis 依赖；未开工 |
 | #15 outbox | M / 1 周 | 已完成（对比：均摊 9 B/请求，状态写放大不变） |
-| #17 混沌压测 | M / 1.5 周 | 2 万连接受 OS 参数限制，不能只在代码里"支持" |
+| #17 混沌压测 | M / 1.5 周 | 已完成连接标定（macOS 5000 为平台上限，Linux 2 万待测）与慢盘七条判据；杀进程与 `drain.sh` 跨服在飞未做 |
 
 **出口判断**：判据 1–7 全绿。判据 3（跨服战双进程）是这份计划的核心交付；判据 4（跨服服挂掉不影响本地）是"结果回源"取舍是否成立的唯一证明。

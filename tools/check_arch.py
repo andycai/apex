@@ -59,9 +59,11 @@ RULES = [
     (
         "位置透明（业务代码不得自己连对端）",
         r"new\s+(?:TcpClient|UdpClient|Socket)\s*\(",
-        # tests/ 有意豁免：测传输与防火墙行为时，测试必须自己造一条裸连接，
-        # 用 ICrossServerCall 就变成「测自己」。business 面只覆盖 src/ 与 samples/。
-        lambda p: not p.startswith(("src/NexTs.Transport.", CORE + "Distribution/", "tests/")),
+        # tests/ 与 Bench.CardSlg/ 有意豁免：测传输与防火墙行为、或造压测流量时，调用方
+        # 必须自己造裸连接，用 ICrossServerCall 就变成「测自己」。business 面只覆盖
+        # src/ 与 samples/ 里除压测工具以外的部分。
+        lambda p: not p.startswith(
+            ("src/NexTs.Transport.", CORE + "Distribution/", "tests/", "samples/Bench.CardSlg/")),
         "跨服调用必须走 ICrossServerCall：自己 new 连接等于绕过超时、幂等与归属判定，"
         "而这三样正是跨服事故的全部来源。允许的位置只有传输实现和 Distribution/ 的默认实现。",
     ),
