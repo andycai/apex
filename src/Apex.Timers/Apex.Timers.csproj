@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- 时间轮与投递。零 PackageReference：Mongo 侧的定时器存储放在 Apex.Persistence.Mongo，
+       这里只管内存索引与调度，这样「调度逻辑」可以脱离存储单独测。 -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Apex.Core/Apex.Core.csproj" />
+  </ItemGroup>
+
+</Project>

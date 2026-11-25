@@ -1,8 +1,8 @@
 syntax = "proto3";
 
-package nexts.demo;
+package apex.demo;
 
-option csharp_namespace = "NexTs.Demo.Proto";
+option csharp_namespace = "Apex.Demo.Proto";
 
 // ─────────────────────────────────────────────────────────────
 // 这里只定义消息形状。编号与角色（请求/应答/推送）不在这份文件里 ——
@@ -204,7 +204,7 @@ message BattleStartRes {
 message BattleReportReq {
   int64  battle_id      = 1;
   // 指令流：每条 12 字节（tick / unit_id / target_id 各 int32 小端）。
-  // 用定长而不是 protobuf repeated：同一份字节要能被 Unity 侧与 nexts 侧
+  // 用定长而不是 protobuf repeated：同一份字节要能被 Unity 侧与 apex 侧
   // 逐位相同地解析，多一层编码就多一处可能漂移的地方。
   bytes  command_stream = 2;
   uint64 result_hash    = 3;   // 客户端算出的摘要

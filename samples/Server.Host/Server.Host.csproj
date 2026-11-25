@@ -7,21 +7,21 @@
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
 
-  <!-- 宿主只剩装配与生命周期。演示业务在 ../Demo.Server，断言在 ../../tests/NexTs.SelfTest。
+  <!-- 宿主只剩装配与生命周期。演示业务在 ../Demo.Server，断言在 ../../tests/Apex.SelfTest。
        契约生成物（MsgIds/MsgMeta/ProtoRegistry/HandlerRegistration/HotReloadModules）与 proto
        消息类都由 Demo.Server 产出一次：这里若也跑生成器，同一个全限定名会在两个程序集里
        各出现一份，调用点全部变成 CS0121 二义性。 -->
   <ItemGroup>
-    <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
-    <ProjectReference Include="../../src/NexTs.Hosting/NexTs.Hosting.csproj" />
+    <ProjectReference Include="../../src/Apex.Core/Apex.Core.csproj" />
+    <ProjectReference Include="../../src/Apex.Hosting/Apex.Hosting.csproj" />
     <ProjectReference Include="../Demo.Server/Demo.Server.csproj" />
-    <ProjectReference Include="../../tests/NexTs.SelfTest/NexTs.SelfTest.csproj" />
-    <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
-    <ProjectReference Include="../../src/NexTs.Transport.WebSocket/NexTs.Transport.WebSocket.csproj" />
-    <ProjectReference Include="../../src/NexTs.Transport.Kcp/NexTs.Transport.Kcp.csproj" />
-    <ProjectReference Include="../../src/NexTs.Transport.Composite/NexTs.Transport.Composite.csproj" />
-    <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
-    <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
-    <ProjectReference Include="../../src/NexTs.Timers/NexTs.Timers.csproj" />
+    <ProjectReference Include="../../tests/Apex.SelfTest/Apex.SelfTest.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.Tcp/Apex.Transport.Tcp.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.WebSocket/Apex.Transport.WebSocket.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.Kcp/Apex.Transport.Kcp.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.Composite/Apex.Transport.Composite.csproj" />
+    <ProjectReference Include="../../src/Apex.Protobuf/Apex.Protobuf.csproj" />
+    <ProjectReference Include="../../src/Apex.Persistence.Mongo/Apex.Persistence.Mongo.csproj" />
+    <ProjectReference Include="../../src/Apex.Timers/Apex.Timers.csproj" />
   </ItemGroup>
 </Project>

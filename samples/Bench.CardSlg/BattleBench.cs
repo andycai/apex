@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using NextBattle;
 
-namespace NexTs.Bench
+namespace Apex.Bench
 {
     /// <summary>
     /// 单场战斗重算耗时基准（Plan 04 判据 3）。

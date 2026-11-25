@@ -1,8 +1,8 @@
-using NexTs.Actors;
-using NexTs.Time;
-using NexTs.Timers;
+using Apex.Actors;
+using Apex.Time;
+using Apex.Timers;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 时间轮容量与抖动基准。

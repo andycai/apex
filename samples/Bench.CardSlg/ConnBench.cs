@@ -1,11 +1,11 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using NexTs.Protocol;
-using NexTs.Server;
-using NexTs.Transport.Tcp;
+using Apex.Protocol;
+using Apex.Server;
+using Apex.Transport.Tcp;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 连接数标定：一条连接在服务端要花多少内存，以及到哪个量级开始崩。

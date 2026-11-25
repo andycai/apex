@@ -1,6 +1,6 @@
-using NexTs.Security;
+using Apex.Security;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 演示用的签名器与权限名。放在业务层而不是宿主里：宿主和自测必须是同一个实例，

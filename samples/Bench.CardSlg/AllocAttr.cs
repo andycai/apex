@@ -1,15 +1,15 @@
 using System.Threading.Channels;
 using Google.Protobuf;
-using NexTs.Actors;
-using NexTs.Persistence;
-using NexTs.Time;
-using NexTs.Demo;
-using NexTs.Demo.Proto;
-using NexTs.Protocol;
-using NexTs.Routing;
-using NexTs.Sessions;
+using Apex.Actors;
+using Apex.Persistence;
+using Apex.Time;
+using Apex.Demo;
+using Apex.Demo.Proto;
+using Apex.Protocol;
+using Apex.Routing;
+using Apex.Sessions;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 分配归因：把「每帧 N 百字节」拆成一个个可指名道姓的构造。

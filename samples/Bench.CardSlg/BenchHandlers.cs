@@ -1,10 +1,10 @@
-using NexTs.Actors;
-using NexTs.Routing;
-using NexTs.Sessions;
-using NexTs.Demo;
-using NexTs.Demo.Proto;
+using Apex.Actors;
+using Apex.Routing;
+using Apex.Sessions;
+using Apex.Demo;
+using Apex.Demo.Proto;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 四条基准 handler：拉主城（读）→ 行军下达（写）→ 结算（写+落库）→ 邮件拉取（读）。

@@ -1,9 +1,9 @@
-using NexTs.Actors;
-using NexTs.Persistence;
-using NexTs.Time;
-using NexTs.Timers;
+using Apex.Actors;
+using Apex.Persistence;
+using Apex.Time;
+using Apex.Timers;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 public sealed class PlayerActor : ActorBase<PlayerState>
 {

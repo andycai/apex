@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 按「单玩家 100 KB」铺状态。

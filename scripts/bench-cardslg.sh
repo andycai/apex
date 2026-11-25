@@ -19,7 +19,7 @@ RATE=5000
 SECONDS=60
 WARMUP=10
 MONGO="mongodb://127.0.0.1:27017"
-DATABASE="nexts_bench"
+DATABASE="apex_bench"
 IN_MEMORY=0
 
 while [[ $# -gt 0 ]]; do

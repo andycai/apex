@@ -6,32 +6,32 @@ using System.Net.Sockets;
 using System.Text.Json;
 using Google.Protobuf;
 using NextBattle;
-using NexTs.Actors;
-using NexTs.Demo.Generated;
-using NexTs.Diagnostics;
-using NexTs.Hosting;
-using NexTs.Demo.Proto;
-using NexTs.Persistence;
-using NexTs.Persistence.Mongo;
-using NexTs.Protocol;
-using NexTs.Routing;
-using NexTs.Security;
-using NexTs.Rpc;
-using NexTs.Server;
-using NexTs.Sessions;
-using NexTs.Time;
-using NexTs.Timers;
-using NexTs.Transport;
-using NexTs.Transport.Kcp;
-using NexTs.Transport.Tcp;
-using NexTs.Transport.WebSocket;
+using Apex.Actors;
+using Apex.Demo.Generated;
+using Apex.Diagnostics;
+using Apex.Hosting;
+using Apex.Demo.Proto;
+using Apex.Persistence;
+using Apex.Persistence.Mongo;
+using Apex.Protocol;
+using Apex.Routing;
+using Apex.Security;
+using Apex.Rpc;
+using Apex.Server;
+using Apex.Sessions;
+using Apex.Time;
+using Apex.Timers;
+using Apex.Transport;
+using Apex.Transport.Kcp;
+using Apex.Transport.Tcp;
+using Apex.Transport.WebSocket;
 
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 宿主：只负责选传输、装配服务端、起服务或把断言交给自测套件。
-/// 演示业务在 samples/Demo.Server，断言在 tests/NexTs.SelfTest —— 这里不定义任何业务类型。
+/// 演示业务在 samples/Demo.Server，断言在 tests/Apex.SelfTest —— 这里不定义任何业务类型。
 /// </summary>
 internal static class Program
 {
@@ -119,7 +119,7 @@ internal static class Program
             return SelfTestSuite.Failures == 0 ? 0 : 1;
         }
 
-        Console.WriteLine("== NexTs v3 自测 ==");
+        Console.WriteLine("== Apex v3 自测 ==");
         SelfTestSuite.ContractSelfCheck();
 
         // 默认零外部依赖；传 --mongo mongodb://localhost:27017 切到 MongoDB
@@ -136,17 +136,17 @@ internal static class Program
         }
         if (tls)
         {
-            string? pfx = Environment.GetEnvironmentVariable("NEXTS_TLS_PFX");
+            string? pfx = Environment.GetEnvironmentVariable("APEX_TLS_PFX");
             if (!string.IsNullOrEmpty(pfx))
             {
-                tlsOptions = ServerTls.FromPfx(pfx, Environment.GetEnvironmentVariable("NEXTS_TLS_PFX_PASSWORD"));
+                tlsOptions = ServerTls.FromPfx(pfx, Environment.GetEnvironmentVariable("APEX_TLS_PFX_PASSWORD"));
             }
             else
             {
                 // 没有证书时用运行时自签名：只够联调与自测，域名与信任链都不对。
-                tlsOptions = ServerTls.Development(SystemClock.Instance, "nexts-dev");
+                tlsOptions = ServerTls.Development(SystemClock.Instance, "apex-dev");
                 Console.WriteLine(
-                    $"[tls] 未给 NEXTS_TLS_PFX，用临时开发证书 sha256={ServerTls.Fingerprint(tlsOptions.Certificate)}");
+                    $"[tls] 未给 APEX_TLS_PFX，用临时开发证书 sha256={ServerTls.Fingerprint(tlsOptions.Certificate)}");
             }
         }
         TcpServerTransport? tcpTransport = ws || kcp ? null : new TcpServerTransport(IPAddress.Loopback, 0, tlsOptions);
@@ -383,7 +383,7 @@ internal static class Program
             return exitCode;
         }
 
-        // 宿主只管装配与生命周期；断言、造帧、造登录请求都在 tests/NexTs.SelfTest。
+        // 宿主只管装配与生命周期；断言、造帧、造登录请求都在 tests/Apex.SelfTest。
         // 传 usingMongo 而不是连接串：套件只需知道「落库是不是同步可读」，不该知道怎么连库。
         int failures = await SelfTestSuite
             .RunAsync(server, boundPort, clientTransport, repository, usingMongo: mongo is not null)

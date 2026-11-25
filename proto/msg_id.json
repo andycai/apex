@@ -1,7 +1,7 @@
 {
   "$comment": "协议号唯一来源：编号 + 角色 + 号段都在这一个文件里。proto 只管消息形状，注释不参与解析。改协议 = 改这里 + 改 proto，两处都由 tools/check_contract.py 与生成器校验。编号只增不改、已分配的号永不回收。",
   "contract_version": 1,
-  "constants_namespace": "NexTs.Demo",
+  "constants_namespace": "Apex.Demo",
   "ranges": {
     "System": [
       10000,

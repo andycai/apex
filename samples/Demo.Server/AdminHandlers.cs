@@ -1,11 +1,11 @@
-using NexTs.Protocol;
-using NexTs.Demo.Proto;
-using NexTs.Routing;
-using NexTs.Security;
-using NexTs.Server;
-using NexTs.Sessions;
+using Apex.Protocol;
+using Apex.Demo.Proto;
+using Apex.Routing;
+using Apex.Security;
+using Apex.Server;
+using Apex.Sessions;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 把「断连接」与「作废票」绑成一件事。
@@ -21,9 +21,9 @@ public sealed class AdminOps
 {
     private readonly ServerHost _host;
     private readonly SignedToken _tokens;
-    private readonly NexTs.Time.IClock _clock;
+    private readonly Apex.Time.IClock _clock;
 
-    public AdminOps(ServerHost host, SignedToken tokens, NexTs.Time.IClock clock)
+    public AdminOps(ServerHost host, SignedToken tokens, Apex.Time.IClock clock)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _tokens = tokens ?? throw new ArgumentNullException(nameof(tokens));

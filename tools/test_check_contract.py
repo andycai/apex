@@ -10,7 +10,7 @@ import check_contract as contract
 
 BASE_SPEC = {
     "contract_version": 1,
-    "constants_namespace": "NexTs.Demo",
+    "constants_namespace": "Apex.Demo",
     "ranges": {"Login": [11000, 11999], "Demo": [18000, 18999]},
     "ids": {"C2G_LoginRequest": 11001, "G2C_LoginResponse": 11002},
     "kinds": {
@@ -21,7 +21,7 @@ BASE_SPEC = {
 }
 
 BASE_PROTO = """syntax = "proto3";
-option csharp_namespace = "NexTs.Demo.Proto";
+option csharp_namespace = "Apex.Demo.Proto";
 
 message C2G_LoginRequest { string account = 1; }
 message G2C_LoginResponse { int32 code = 1; }
@@ -131,12 +131,12 @@ class ShapeRuleTests(unittest.TestCase):
 
     def test_namespace_in_table_is_rejected(self):
         spec = json.loads(json.dumps(BASE_SPEC))
-        spec["csharp_namespace"] = "NexTs.Demo.Proto"
+        spec["csharp_namespace"] = "Apex.Demo.Proto"
         errors = self.errors(spec=spec)
         self.assertTrue(any("不该写 csharp_namespace" in e for e in errors), errors)
 
     def test_missing_namespace_in_proto_is_rejected(self):
-        proto = BASE_PROTO.replace('option csharp_namespace = "NexTs.Demo.Proto";', "")
+        proto = BASE_PROTO.replace('option csharp_namespace = "Apex.Demo.Proto";', "")
         errors = self.errors(proto=proto)
         self.assertTrue(any("csharp_namespace" in e for e in errors), errors)
 

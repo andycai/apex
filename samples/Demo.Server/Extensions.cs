@@ -1,10 +1,10 @@
 using System.Text.Json;
-using NexTs.HotReload;
-using NexTs.Routing;
-using NexTs.Sessions;
-using NexTs.Time;
+using Apex.HotReload;
+using Apex.Routing;
+using Apex.Sessions;
+using Apex.Time;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 public sealed class LoggingMiddleware : IMessageMiddleware
 {

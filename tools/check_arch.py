@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 SAMPLES = ROOT / "samples"
 TESTS = ROOT / "tests"
-CORE = "src/NexTs.Core/"
+CORE = "src/Apex.Core/"
 
 # 扫描范围有两层，别把两者混成一个 True：
 #   lambda p: True          -> src/ samples/ tests/ 都查（纯行为约束，哪儿违规都是违规）
@@ -38,7 +38,7 @@ RULES = [
     (
         "时间源收敛（只允许 Time/ 与 Persistence.Mongo 读墙钟）",
         r"DateTime(?:Offset)?\.(?:Utc)?Now|DateTime\.Today|Environment\.TickCount|Stopwatch\.GetTimestamp|\bTimeProvider\b",
-        lambda p: p.startswith("src/") and not p.startswith((CORE + "Time/", "src/NexTs.Persistence.Mongo/")),
+        lambda p: p.startswith("src/") and not p.startswith((CORE + "Time/", "src/Apex.Persistence.Mongo/")),
         "窗口到期与空闲回收必须走注入的 IClock，否则无法测、无法对齐。本地时间比 UTC 更禁；"
         "Stopwatch/TimeProvider 一并禁——同时存在两套时间抽象，就是下一次不一致的种子。"
         "（不管 samples：宿主里的超时判定与演示令牌过期用的是真墙钟，那是测试自己的时钟，不是框架的判断。）",
@@ -63,7 +63,7 @@ RULES = [
         # 必须自己造裸连接，用 ICrossServerCall 就变成「测自己」。business 面只覆盖
         # src/ 与 samples/ 里除压测工具以外的部分。
         lambda p: not p.startswith(
-            ("src/NexTs.Transport.", CORE + "Distribution/", "tests/", "samples/Bench.CardSlg/")),
+            ("src/Apex.Transport.", CORE + "Distribution/", "tests/", "samples/Bench.CardSlg/")),
         "跨服调用必须走 ICrossServerCall：自己 new 连接等于绕过超时、幂等与归属判定，"
         "而这三样正是跨服事故的全部来源。允许的位置只有传输实现和 Distribution/ 的默认实现。",
     ),
@@ -81,8 +81,8 @@ RULES = [
 PROJECT_RULES = [
     (
         "分层不逆转（Core 不得引用 Hosting）",
-        "src/NexTs.Core/NexTs.Core.csproj",
-        "NexTs.Hosting",
+        "src/Apex.Core/Apex.Core.csproj",
+        "Apex.Hosting",
         "Hosting 依赖 Core 才成立；反过来就会让「零依赖基底」一夜之间长出装配、"
         "HTTP 探针、TLS 与信号处理——那时候 Core 已经不是可移植的基底了。",
     ),
@@ -148,11 +148,11 @@ def find(pattern: str, files: list[Path], in_scope) -> list[str]:
 # 「零依赖」的承诺——而且往往是以「只是个小的工具库」为理由进来的。
 # 每项： (工程相对路径, 为什么它可以有)
 PACKAGE_WHITELIST = {
-    "src/NexTs.SourceGenerator/NexTs.SourceGenerator.csproj":
+    "src/Apex.SourceGenerator/Apex.SourceGenerator.csproj":
         "源生成器必须用 Roslyn（PrivateAssets=all，不进产物）",
-    "src/NexTs.Protobuf/NexTs.Protobuf.csproj":
+    "src/Apex.Protobuf/Apex.Protobuf.csproj":
         "protobuf 运行时本身就是外部库，没有替代品",
-    "src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj":
+    "src/Apex.Persistence.Mongo/Apex.Persistence.Mongo.csproj":
         "仓储实现必然依赖驱动；它已在 src/ 最外层，Core 不引用它",
 }
 
@@ -196,12 +196,12 @@ def main() -> int:
     files = source_files()
     failures: list[tuple[str, list[str]]] = []
 
-    core_csproj = ROOT / "src/NexTs.Core/NexTs.Core.csproj"
+    core_csproj = ROOT / "src/Apex.Core/Apex.Core.csproj"
     manifest = core_csproj.read_text(encoding="utf-8")
     if "<PackageReference" in manifest or "<ProjectReference" in manifest:
         failures.append((
             "依赖方向（Core 零外部引用）",
-            ["src/NexTs.Core/NexTs.Core.csproj: 出现 PackageReference/ProjectReference"],
+            ["src/Apex.Core/Apex.Core.csproj: 出现 PackageReference/ProjectReference"],
         ))
 
     for name, pattern, in_scope, _why in RULES:

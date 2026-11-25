@@ -53,7 +53,7 @@ mongo_out=$(mktemp)
 set +e
 # 子 shell 包一层：进程被 abort 时 bash 会往脚本 stderr 打一行 “Abort trap”，那是噪声不是证据；
 # 驱动自己要说的那句在 $mongo_out 里。
-( "${BIN}" --mongo-probe "mongodb://127.0.0.1:27017" --mongo-probe-db nexts_aot_guard >"$mongo_out" 2>&1 ) 2>/dev/null
+( "${BIN}" --mongo-probe "mongodb://127.0.0.1:27017" --mongo-probe-db apex_aot_guard >"$mongo_out" 2>&1 ) 2>/dev/null
 mongo_exit=$?
 set -e
 if [ "$mongo_exit" -eq 0 ]; then

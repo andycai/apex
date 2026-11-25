@@ -3,16 +3,16 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using Google.Protobuf;
-using NexTs.Demo;
-using NexTs.Demo.Proto;
-using NexTs.Protocol;
-using NexTs.Push;
-using NexTs.Routing;
-using NexTs.Server;
-using NexTs.Sessions;
-using NexTs.Transport.Tcp;
+using Apex.Demo;
+using Apex.Demo.Proto;
+using Apex.Protocol;
+using Apex.Push;
+using Apex.Routing;
+using Apex.Server;
+using Apex.Sessions;
+using Apex.Transport.Tcp;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 推送分组容量基准：一个 N 人组，按固定速率广播，量「每次广播的耗时」。

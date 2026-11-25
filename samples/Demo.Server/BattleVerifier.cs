@@ -1,10 +1,10 @@
 using System;
 using NextBattle;
-using NexTs.Battle;
-using NexTs.Demo.Proto;
-using NexTs.Diagnostics;
+using Apex.Battle;
+using Apex.Demo.Proto;
+using Apex.Diagnostics;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 演示用的战斗规则表：3v3，双方各三个单位，数值由 <c>stage_id</c> 决定。
@@ -131,7 +131,7 @@ public static class DemoBattleVerifier
 
         if (outcome.Hash64 != req.ResultHash)
         {
-            NexTsTelemetry.BattleMismatch.Add(1);
+            ApexTelemetry.BattleMismatch.Add(1);
             // 不一致也带上 setup：这条录像正是申诉时要看的那一条。
             return new BattleVerdict(false, CodeMismatch,
                 $"摘要不一致（客户端 {req.ResultHash:x16}，服务端 {outcome.Hash64:x16}）",

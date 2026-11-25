@@ -16,10 +16,10 @@ VERSION="${1:-}"
 
 if [ -n "$VERSION" ]; then
   echo "== 用临时版本号 ${VERSION} 打包（不改 Directory.Build.props）=="
-  VERSION_ARG="-p:NexTsVersion=$VERSION"
+  VERSION_ARG="-p:ApexVersion=$VERSION"
   VERSION_STR="$VERSION"
 else
-  VERSION_STR="$(sed -n 's:.*<NexTsVersion>\(.*\)</NexTsVersion>.*:\1:p' Directory.Build.props | head -1)"
+  VERSION_STR="$(sed -n 's:.*<ApexVersion>\(.*\)</ApexVersion>.*:\1:p' Directory.Build.props | head -1)"
   VERSION_ARG=""
 fi
 
@@ -28,7 +28,7 @@ rm -rf "$OUT"
 
 echo "== 打包（版本 ${VERSION_STR}）=="
 # shellcheck disable=SC2086
-dotnet pack NexTs.sln -c Release -o "$OUT" --nologo $VERSION_ARG 2>&1 | grep -E "error|Successfully created" || true
+dotnet pack Apex.sln -c Release -o "$OUT" --nologo $VERSION_ARG 2>&1 | grep -E "error|Successfully created" || true
 
 count=$(find "$OUT" -name '*.nupkg' | wc -l | tr -d ' ')
 echo "  $count 个包"
@@ -37,13 +37,13 @@ if [ "$count" -lt 13 ]; then
   exit 1
 fi
 
-if ! unzip -l "$OUT/NexTs.SourceGenerator.$VERSION_STR.nupkg" | grep -q "analyzers/dotnet/cs/NexTs.SourceGenerator.dll"; then
+if ! unzip -l "$OUT/Apex.SourceGenerator.$VERSION_STR.nupkg" | grep -q "analyzers/dotnet/cs/Apex.SourceGenerator.dll"; then
   echo "== 分析器包布局错了：dll 不在 analyzers/dotnet/cs 下，业务仓引用后不会生成任何代码 ==" >&2
   exit 1
 fi
 
 echo "== 冒烟：用这些包编译一个临时工程 =="
-TMP="$(mktemp -d -t nexts-pack-smoke)"
+TMP="$(mktemp -d -t apex-pack-smoke)"
 trap 'rm -rf "$TMP"' EXIT
 
 cat > "$TMP/nuget.config" <<EOF
@@ -66,11 +66,11 @@ cat > "$TMP/PackSmoke.csproj" <<EOF
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="NexTs.Core" Version="$VERSION_STR" />
-    <PackageReference Include="NexTs.Hosting" Version="$VERSION_STR" />
-    <PackageReference Include="NexTs.Transport.Tcp" Version="$VERSION_STR" />
-    <PackageReference Include="NexTs.Protobuf" Version="$VERSION_STR" />
-    <PackageReference Include="NexTs.SourceGenerator" Version="$VERSION_STR" />
+    <PackageReference Include="Apex.Core" Version="$VERSION_STR" />
+    <PackageReference Include="Apex.Hosting" Version="$VERSION_STR" />
+    <PackageReference Include="Apex.Transport.Tcp" Version="$VERSION_STR" />
+    <PackageReference Include="Apex.Protobuf" Version="$VERSION_STR" />
+    <PackageReference Include="Apex.SourceGenerator" Version="$VERSION_STR" />
     <PackageReference Include="NextBattle.Core" Version="$VERSION_STR" />
     <PackageReference Include="Google.Protobuf" Version="3.29.3" />
     <PackageReference Include="Grpc.Tools" Version="2.66.0" PrivateAssets="All" />
@@ -85,12 +85,12 @@ cat > "$TMP/PackSmoke.csproj" <<EOF
 EOF
 
 cat > "$TMP/Program.cs" <<'EOF'
-using NexTs.Protocol;
+using Apex.Protocol;
 using NextBattle;
 
 // 冒烟只证三件事：框架类型能引到、源生成器还在产出代码、战斗内核能出结果。
-Console.WriteLine($"  AddCoinsReq 号 = {NexTs.Demo.MsgIds.AddCoinsReq}（生成器产物）");
-Console.WriteLine($"  本服 = {NexTs.Demo.Topology.LocalZone}/{NexTs.Demo.Topology.LocalNode}（拓扑生成物）");
+Console.WriteLine($"  AddCoinsReq 号 = {Apex.Demo.MsgIds.AddCoinsReq}（生成器产物）");
+Console.WriteLine($"  本服 = {Apex.Demo.Topology.LocalZone}/{Apex.Demo.Topology.LocalNode}（拓扑生成物）");
 Console.WriteLine($"  帧头 = {FrameCodec.HeaderSize} 字节");
 var outcome = BattleEngine.Run(new BattleSetup(1, 42UL, new[]
 {
@@ -98,7 +98,7 @@ var outcome = BattleEngine.Run(new BattleSetup(1, 42UL, new[]
     new BattleUnitDef(2, 1, Fix.FromInt(90), Fix.FromInt(18), Fix.FromInt(4), Fix.FromInt(20)),
 }));
 Console.WriteLine($"  战斗摘要 = {outcome.Hash64:x16}");
-if (NexTs.Demo.MsgIds.AddCoinsReq == 0 || outcome.WinnerSide < 0)
+if (Apex.Demo.MsgIds.AddCoinsReq == 0 || outcome.WinnerSide < 0)
 {
     Console.Error.WriteLine("  冒烟失败：生成器或战斗内核没生效");
     return 1;

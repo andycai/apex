@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Apex.Core/Apex.Core.csproj" />
+  </ItemGroup>
+
+  <!--
+    零 PackageReference 是硬约束：这个工程只做「把 Core 里的 ActivitySource/Meter 接到某个出口」，
+    接出口的协议（OTLP/控制台/文件）要么用 BCL 自己写，要么交给宿主用 OpenTelemetry SDK 订阅。
+    一旦这里引入 OpenTelemetry，Apex 的零依赖承诺就在「诊断」这个最不该有的地方破了口子。
+  -->
+
+</Project>

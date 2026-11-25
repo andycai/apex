@@ -6,21 +6,21 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <RootNamespace>NexTs.Bench</RootNamespace>
+    <RootNamespace>Apex.Bench</RootNamespace>
     <!--
       本工程不跑源生成器、不带 proto 项：它只用 Demo.Server 已经生成好的
       MsgIds / MsgMeta / ProtoRegistry，自己再生成一份就会出现同名的
-      NexTs.Demo.MsgIds 二义性（CS0121）。
+      Apex.Demo.MsgIds 二义性（CS0121）。
     -->
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
-    <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
-    <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
-    <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
+    <ProjectReference Include="../../src/Apex.Core/Apex.Core.csproj" />
+    <ProjectReference Include="../../src/Apex.Protobuf/Apex.Protobuf.csproj" />
+    <ProjectReference Include="../../src/Apex.Persistence.Mongo/Apex.Persistence.Mongo.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.Tcp/Apex.Transport.Tcp.csproj" />
     <ProjectReference Include="../Demo.Server/Demo.Server.csproj" />
-    <ProjectReference Include="../../src/NexTs.Timers/NexTs.Timers.csproj" />
+    <ProjectReference Include="../../src/Apex.Timers/Apex.Timers.csproj" />
     <ProjectReference Include="../../src/NextBattle.Core/NextBattle.Core.csproj" />
   </ItemGroup>
 

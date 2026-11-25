@@ -1,13 +1,13 @@
 using System.Net.Sockets;
 using Google.Protobuf;
-using NexTs.Protocol;
+using Apex.Protocol;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 基准客户端：直连 TCP，自己收发帧。
 ///
-/// 不复用 <c>tests/NexTs.SelfTest/FrameClient.cs</c>：那个客户端为了把断言写清楚，
+/// 不复用 <c>tests/Apex.SelfTest/FrameClient.cs</c>：那个客户端为了把断言写清楚，
 /// 每读一帧都要 <c>ToArray()</c> 一次并保留历史；基准要的是「测量本身别成为瓶颈」，
 /// 所以这里只做最小动作：一次 send、按 RequestId 匹配回包、记一个时间戳。
 /// </summary>
@@ -43,16 +43,16 @@ internal sealed class BenchClient : IAsyncDisposable
     /// <summary>登录。失败直接抛：基准里一个连不上的客户端会让后面的数字全是错的。</summary>
     public async Task LoginAsync(string account, string password, CancellationToken ct)
     {
-        var req = new NexTs.Demo.Proto.C2G_LoginRequest
+        var req = new Apex.Demo.Proto.C2G_LoginRequest
         {
             Account = account,
             Password = password,
             AppVersion = "bench",
-            ProtocolVersion = NexTs.Demo.MsgIds.ContractVersion,
+            ProtocolVersion = Apex.Demo.MsgIds.ContractVersion,
         };
-        var res = await CallAsync<NexTs.Demo.Proto.G2C_LoginResponse>(
-            NexTs.Demo.MsgIds.C2G_LoginRequest, req, ct).ConfigureAwait(false);
-        if (res.Error != NexTs.Demo.Proto.ErrorCode.Unspecified || res.PlayerId == 0)
+        var res = await CallAsync<Apex.Demo.Proto.G2C_LoginResponse>(
+            Apex.Demo.MsgIds.C2G_LoginRequest, req, ct).ConfigureAwait(false);
+        if (res.Error != Apex.Demo.Proto.ErrorCode.Unspecified || res.PlayerId == 0)
             throw new InvalidOperationException($"登录失败：account={account} error={res.Error}");
         Uid = res.PlayerId;
     }

@@ -1,5 +1,5 @@
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 领域状态是普通 POCO，不是 protobuf 生成类。

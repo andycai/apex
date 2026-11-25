@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+
+  <!-- 库而不是 Exe：裸跑自测的入口必须留在 samples/Server.Host，
+       scripts/verify.sh 与 scripts/aot.sh 都是「裸调用宿主 = 跑全套自测」。
+       契约生成物与 proto 消息类由 Demo.Server 产出，这里只消费。 -->
+  <ItemGroup>
+    <ProjectReference Include="../../src/Apex.Core/Apex.Core.csproj" />
+    <ProjectReference Include="../../src/Apex.Hosting/Apex.Hosting.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.Tcp/Apex.Transport.Tcp.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.WebSocket/Apex.Transport.WebSocket.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.Kcp/Apex.Transport.Kcp.csproj" />
+    <ProjectReference Include="../../src/Apex.Transport.Composite/Apex.Transport.Composite.csproj" />
+    <ProjectReference Include="../../src/Apex.Protobuf/Apex.Protobuf.csproj" />
+    <ProjectReference Include="../../src/Apex.Persistence.Mongo/Apex.Persistence.Mongo.csproj" />
+    <ProjectReference Include="../../src/Apex.Timers/Apex.Timers.csproj" />
+    <ProjectReference Include="../../src/Apex.CrossServer/Apex.CrossServer.csproj" />
+    <ProjectReference Include="../../src/NextBattle.Core/NextBattle.Core.csproj" />
+    <ProjectReference Include="../../samples/Demo.Server/Demo.Server.csproj" />
+  </ItemGroup>
+</Project>

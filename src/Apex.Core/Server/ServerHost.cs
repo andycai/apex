@@ -1,0 +1,1044 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using Apex.Actors;
+using Apex.Battle;
+using Apex.Diagnostics;
+using Apex.HotReload;
+using Apex.Protocol;
+using Apex.Push;
+using Apex.Routing;
+using Apex.Rpc;
+using Apex.Security;
+using Apex.Sessions;
+using Apex.Time;
+using Apex.Transport;
+
+namespace Apex.Server;
+
+public sealed class ServerOptions
+{
+    public TimeSpan RpcTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// 帧长度上限，**读与写两侧共用**：超过它的入站帧按畸形帧处理，
+    /// 超过它的出站帧在编码时抛 <see cref="InvalidOperationException"/>（不会发出去让对端断连）。
+    /// 实际生效值是它与连接声明的 <see cref="Transport.IConnection.MaxFrameSize"/> 的较小者——
+    /// KCP 的可靠消息上限（约 148 KB）比这里的默认值小得多，推送超过它的帧会在本端就被拒。
+    /// </summary>
+    public int MaxFrameSize { get; init; } = FrameCodec.DefaultMaxFrameSize;
+    public bool AutoPong { get; init; } = true;
+
+    /// <summary>
+    /// 不传则服务端不带 Actor 层（纯无状态转发也能用）。
+    /// 第二个参数就是 <see cref="Clock"/>：容器把时钟递给工厂，而不是让工厂自己去取——
+    /// 忘了传就是「Actor 盖的时间戳来自另一个钟」，空闲回收会静默失效或提前开火。
+    /// </summary>
+    public Func<ActorId, IClock, IActor>? ActorFactory { get; init; }
+
+    /// <summary>空闲 Actor 回收时间；到期会先 flush 再移除。</summary>
+    public TimeSpan ActorIdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>每轮停服等待原消费链的上限；超时抛错并保留 Actor，调用方可重试。</summary>
+    public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>每条连接的入站队列上限；写满说明对端发得比处理快，断链而不是无限缓冲。</summary>
+    public int InboundQueueCapacity { get; init; } = 1024;
+
+    /// <summary>
+    /// 每条连接入站队列的字节上限（帧数之外的第二道闸）。
+    /// 只数帧数拦不住「1024 个满尺寸帧」：<see cref="MaxFrameSize"/> 放宽到 1MB 时，
+    /// 一条连接就能让服务端为它留 1GB。默认 8MB ≈ 正常客户端几十秒的积压量。
+    /// </summary>
+    public long InboundQueueBytes { get; init; } = 8L * 1024 * 1024;
+
+    /// <summary>同时在线连接上限；超过直接拒连。</summary>
+    public int MaxConnections { get; init; } = 1024;
+
+    /// <summary>
+    /// 每条连接的出站推送队列容量（帧数）。<see cref="TimeSpan.Zero"/> 无关——这是帧数不是时长。
+    /// <para>
+    /// 256 帧 ≈ 200 人联盟广播频率下几秒的积压量：短时抖动（GC、切网）吸收得下，
+    /// 真正卡死的连接几秒内就会开始丢帧并出现在 <c>apex.push.dropped</c> 上。
+    /// 调大会把“掉帧”换成“内存”，并不会让卡死的连接恢复。
+    /// </para>
+    /// </summary>
+    public int PushQueueCapacity { get; init; } = 256;
+
+    /// <summary>战斗票表的容量。5000 在线、每人每秒 1 场、5 分钟有效期 → 峰值约 25 万，按需调。</summary>
+    public int BattleTicketCapacity { get; init; } = BattleTicketStore.DefaultCapacity;
+
+    /// <summary>
+    /// 审计落地端（只追加）。null = 不配，这时候运维动作照旧可做，但不会留下任何记录，
+    /// <see cref="AuditLog.Enabled"/> 会是 false——启动日志应该把这件事说出来。
+    /// </summary>
+    public IAuditSink? AuditSink { get; init; }
+
+    /// <summary>
+    /// 一次合并写的字节上限。放队列里攒的帧拼进同一段 buffer 再一次 <c>SendAsync</c>。
+    /// 太小（等于单帧）就退化成每帧一次系统调用；太大则小消息的投递延迟变长。
+    /// 16 KB 大约相当于几十条典型状态推送。
+    /// </summary>
+    public int PushBatchBytes { get; init; } = 16 * 1024;
+
+    /// <summary>
+    /// 连接必须在这么久之内完成认证，否则断开并归还名额。<see cref="TimeSpan.Zero"/> = 关闭。
+    ///
+    /// 存在的理由：名额是连接建立时就占的，认证发生在之后。没有这个截止时间，
+    /// 一批「连上就不说话」的半开连接就能把 MaxConnections 吃满，把真玩家挡在门外，
+    /// 而唯一信号是一条 Notice 文本。
+    /// </summary>
+    public TimeSpan UnauthenticatedTimeout { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// 一帧只收到一部分、且之后再也没有新字节，最多让它停这么久。<see cref="TimeSpan.Zero"/> = 关闭。
+    /// 字节上限拦的是「半包很大」，拦不住「半包很小但永远不补齐」——那是最便宜的资源占用方式。
+    /// </summary>
+    public TimeSpan PartialFrameTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// 已认证连接的空闲超时：这么久没收到任何字节就断开。<see cref="TimeSpan.Zero"/> = 关闭。
+    /// <para>
+    /// 只由「收到数据」刷新（<c>Session.LastActiveUtc</c>），代理层的 keepalive 不算——
+    /// 否则探活会把一条早已死掉的连接一直续命。客户端心跳间隔 5s，默认 60s 是 12 倍余量。
+    /// 拔网线、进程被杀这类断法不会发 FIN，只能靠这个数把名额与内存收回来。
+    /// </para>
+    /// </summary>
+    public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 未认证连接的独立名额上限；<c>0</c>（默认）= 自动取 <see cref="MaxConnections"/> 的 10%（至少 1）。
+    /// <para>
+    /// 独立名额的理由：只连不登录的连接（扫描器、半开 TCP）不该吃掉 MaxConnections 的全部名额，
+    /// 否则「不认证 15s 就断」只是把攻击窗口压到 15s——攻击者靠足够多的并发连接照样能把表占满，
+    /// 让真玩家登不进来。只读这些名额的连接在认证成功时立刻把它换回普通名额。
+    /// </para>
+    /// <para>
+    /// 但它必须容得下「同时正在登录」的正常流量：断网恢复、停服重启后的重连风暴里，
+    /// 几十个真客户端会同时处于未认证状态。按百分比算的小值（小服务上是 1）会把这种风暴
+    /// 变成“一律拒绝”，而拒绝看起来和“服务器入口坏了”一模一样。
+    /// </para>
+    /// </summary>
+    public int MaxUnauthenticatedConnections { get; init; }
+
+    /// <summary>
+    /// 一帧交给传输的截止时间；<see cref="TimeSpan.Zero"/> = 不给，只认调用方的 ct。
+    /// <para>
+    /// 没有它，一个只连不读的对端（TCP 窗口满）会让 <c>SendAsync</c> 永远不返回，
+    /// 这条连接的发送闸一直被占着——广播方、心跳回包、错误回包全排在它后面，
+    /// 一条死连接就能拖住整台服务器的推送。超时即断开该连接：死的是对端，不该是服务端。
+    /// </para>
+    /// </summary>
+    public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 顶号时先推给旧连接的那一帧（uid -> Frame）；返回 null 或留空 = 只断开、不推送。
+    /// <para>
+    /// core 不认识业务消息（<c>G2C_LoginPush</c> 属于契约层），所以这一帧由宿主提供。
+    /// 必须「先推再断」：直接关连接，客户端只会看到一次断线，把它当成网络抖动自动重连，
+    /// 于是两台设备来回互踢——而玩家看到的只是「一直在重连」。
+    /// </para>
+    /// </summary>
+    public Func<long, Frame>? DuplicateLoginNotice { get; init; }
+
+    /// <summary>
+    /// 同账号再次登录时把旧连接踢掉（顶号）。默认关：关着时同一账号允许多条连接共存
+    /// ——自测与内部工具靠它压同一个玩家的 actor，行为与改动前一致。
+    /// <para>
+    /// 线上应当打开：两条连接都「活着」时，旧连接仍带着 UserId、仍能通过鉴权，
+    /// 而 <c>Players</c> 指向新连接，两边各写一半状态。打开后与
+    /// <see cref="DuplicateLoginNotice"/> 配合：先推通知再断。
+    /// </para>
+    /// </summary>
+    public bool KickDuplicateLogins { get; init; }
+
+    /// <summary>扫查上述截止时间的周期。与业务无关，只是「多久发现一次」。</summary>
+    public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// 未认证名额的实际生效值：显式配了就用配置，没配取 MaxConnections 的 25%（至少 <see cref="MinUnauthenticatedConnections"/>）。
+    /// 下限的意义：百分比在小服务上会退化到 1，而重连风暴里同时处于登录中的真客户端远不止一个。
+    /// 上限永远是 MaxConnections 本身，所以不会把表留空。
+    /// </summary>
+    internal const int MinUnauthenticatedConnections = 32;
+
+    internal int EffectiveUnauthenticatedConnections =>
+        MaxUnauthenticatedConnections > 0
+            ? Math.Min(MaxUnauthenticatedConnections, MaxConnections)
+            : Math.Min(MaxConnections, Math.Max(MinUnauthenticatedConnections, MaxConnections / 4));
+
+    /// <summary>
+    /// 未认证连接只允许发这些消息（通常只有登录）。
+    /// 默认开启：没有它，任何连上来的客户端都能直接发业务消息，
+    /// 身份只能靠 handler 自觉检查——只要漏一处就是越权。
+    /// </summary>
+    public bool RequireAuthentication { get; init; } = true;
+
+    /// <summary>未认证时可以发的 MsgId。忘配置的表现是登录请求自己也被拦，立刻可见。</summary>
+    public IReadOnlyCollection<int> AnonymousMsgIds { get; init; } = Array.Empty<int>();
+
+    /// <summary>
+    /// 允许在同一个连接上并行执行的 MsgId（只读类请求）。空 = 全部串行。
+    /// <para>
+    /// 只放<b>不改状态</b>的请求：登录后客户端常一口气发 5–8 个拉取，串行时一个慢查询
+    /// 会把后面全堵住，而这些请求彼此没有顺序依赖。写类必须串行，否则同一连接上
+    /// 「刚读到的余额」与「刚写下的余额」会互相覆盖。
+    /// </para>
+    /// </summary>
+    public IReadOnlyCollection<int> ConcurrentLaneMsgIds { get; init; } = Array.Empty<int>();
+
+    /// <summary>单连接同时执行的只读请求上限。默认 4：再多只是把慢查询的排队搬到内存里。</summary>
+    public int MaxLaneConcurrency { get; init; } = 4;
+
+    /// <summary>
+    /// 按用途配额：MsgId → 令牌桶。默认空 = 不受配额限制。
+    /// <para>
+    /// 与 <see cref="MessagesPerSecondPerConnection"/> 互补：那个防「一条连接刷屏」，
+    /// 这个防「一个玩法被刷」。值来自契约（<c>msg_id.json</c> 的 <c>quota</c>），
+    /// 不写死在业务代码里——改配额该被评审。
+    /// </para>
+    /// </summary>
+    public IReadOnlyDictionary<int, MessageQuota> MessageQuotas { get; init; }
+        = new Dictionary<int, MessageQuota>();
+
+    /// <summary>
+    /// 消息 → 必需权限。空 = 不做权限判断（旧行为）。
+    ///
+    /// 存在的理由：认证只回答「你是谁」，不回答「你能干什么」。没有这一层，
+    /// 任何登录成功的玩家都能调管理侧接口（广播、发币、改配置），而这类越权
+    /// 不会报错、不会报警，只会被利用。
+    /// 权限由登录流程授予（见 <c>Session.GrantPermission</c>），来源必须是
+    /// 服务端可信数据（令牌里的 uid 映射出来的角色），不能是客户端自报的账号名。
+    /// </summary>
+    public IReadOnlyDictionary<int, string> MessagePermissions { get; init; } =
+        new Dictionary<int, string>();
+
+    /// <summary>
+    /// 每条连接每秒允许的消息数（令牌桶）；0 = 不限。
+    /// 默认值给的是「正常客户端不会碰到，刷子一眼被拦」的量级。
+    /// </summary>
+    public double MessagesPerSecondPerConnection { get; init; } = 100;
+
+    /// <summary>允许的突发帧数；默认允许 1 秒的额度一次性用掉。</summary>
+    public int MessageBurst { get; init; }
+
+    /// <summary>
+    /// 同 (uid, MsgId, RequestId) 的去重窗口；<see cref="TimeSpan.Zero"/> = 关闭。
+    /// 客户端超时重发在移动端是常态，没有这一层重发就真的执行两次。
+    /// </summary>
+    public TimeSpan RequestDeduplicationWindow { get; init; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>去重表上限；重放窗口有限，不追全历史。</summary>
+    public int RequestDeduplicationCapacity { get; init; } = 8192;
+
+    /// <summary>
+    /// 会话票有效期。登录成功时签一张，断线重连拿它静默重登。
+    /// 默认 7 天：要跨过「用户睡一觉」与「手机上切个网」；再长就该重新授权了。
+    /// 必须小于 <c>SignedToken</c> 的有效期上限，否则签发时会直接抛错。
+    /// </summary>
+    public TimeSpan SessionTicketLifetime { get; init; } = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// 本节点名。与 <see cref="ClusterNodes"/> 一起启用「玩家归属」判定：已登录的连接如果
+    /// 其 uid 归别的节点，请求一律回 <see cref="ErrorCodes.WrongNode"/>，不在本节点执行。
+    /// 不传 = 单机部署，不判归属（默认行为不变）。
+    /// </summary>
+    public string? NodeId { get; init; }
+
+    /// <summary>集群里的全部节点名（含本节点）。只有 <see cref="NodeId"/> 时等价于单节点集群。</summary>
+    public IReadOnlyList<string> ClusterNodes { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// 框架内所有时间读取的唯一入口（限速窗口、去重窗口、Actor 空闲回收）。
+    /// 不传用系统时钟；传 <see cref="ManualClock"/> 就能把"过了两分钟"变成一次函数调用。
+    /// </summary>
+    public IClock Clock { get; init; } = SystemClock.Instance;
+}
+
+/// <summary>把序列化、路由、RPC、中间件、热更、传输层组装起来。</summary>
+public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthenticator
+{
+    private readonly ITransport _transport;
+    private readonly ServerOptions _options;
+    private readonly ConcurrentDictionary<long, Session> _sessions = new();
+    private readonly ServerMetrics _metrics = new();
+    private readonly object _stopGate = new();
+    private readonly HashSet<Task> _consumptions = new();
+    private volatile bool _stopping;
+    private bool _inputClosed;
+    private Session[]? _stoppingSessions;
+    private Task? _draining;
+    private Task? _stopTask;
+    private CancellationTokenSource? _sweepCts;
+    private Task? _sweep;
+    private Task? _disposeTask;
+    private MiddlewarePipeline _pipeline = null!;
+    private readonly HashSet<int> _anonymousMsgIds;
+    private readonly HashSet<int>? _concurrentLaneMsgIds;
+    private readonly Dictionary<int, MessageQuota> _quotas;
+    private readonly RequestDeduplicator? _dedupe;
+    private readonly PlayerRouter? _ownership;
+
+    /// <summary>当前生效的配置。handler 要取时钟与会话票有效期时只能从这里读。</summary>
+    public ServerOptions Options => _options;
+
+    public SerializerRegistry Serializers { get; } = new();
+    public MessageRouter Router { get; }
+    public List<IMessageMiddleware> Middlewares { get; } = new();
+    public HotReloadHost HotReload { get; }
+
+    /// <summary>按 ActorId 串行的状态层；未配置 ActorFactory 时为 null。</summary>
+    public ActorSystem? Actors { get; }
+
+    /// <summary>uid -> 当前连接，用于推送与断线重连。</summary>
+    public PlayerSessionRegistry Players { get; }
+
+    /// <summary>进程内推送分组的订阅表（guild / alliance / zone / channel）。</summary>
+    public PushGroups Push { get; }
+
+    /// <summary>
+    /// 战斗票：服务端签发种子 + 一次性兑换。战斗规则本身属于业务，框架只负责
+    /// 「种子不能由客户端挑」与「一个种子只能交一份结果」这两件与公平相关的事。
+    /// </summary>
+    public BattleTicketStore BattleTickets { get; }
+
+    /// <summary>运维审计。谁在什么时候踢了谁、封了谁——只能追加，不能改也不能删。</summary>
+    public AuditLog Audit { get; }
+
+    /// <summary>向推送组广播。编码一次、多连接共享。</summary>
+    public PushBroadcaster Broadcaster { get; }
+
+    /// <summary>
+    /// 组装期服务表。生成器按 handler / 热更模块的构造参数从这里取依赖，
+    /// 所以「这条消息需要什么」写在构造函数签名上，而不是藏在对 <see cref="Session"/> 的调用里。
+    /// 框架自带的那几项在构造时已登记；宿主自有的服务在 <c>RegisterGenerated()</c> 之前 Add。
+    /// </summary>
+    public ServerServices Services { get; }
+
+    /// <summary>玩家归属判定；未配置 <see cref="ServerOptions.NodeId"/> 时为 null。</summary>
+    public PlayerRouter? Ownership { get; }
+
+    /// <summary>
+    /// 读一次计数快照。只读：给 /healthz、周期日志与告警用，不提供任何写入口。
+    /// 各计数各自读，所以不保证同一瞬间的原子快照，但每个数本身都是准的。
+    /// </summary>
+    public ServerCounters Snapshot() => _metrics.Snapshot();
+
+    /// <summary>
+    /// 是否已开始摘流。编排系统（/healthz、负载均衡）据此把本节点从池里摘掉，
+    /// 而不是等传输层真的关掉——这中间那几个 RTT 正是「新连接打到正在退出的进程上」的窗口。
+    /// </summary>
+    public bool IsDraining => _stopping;
+
+    /// <summary>
+    /// 摘流：只置标志，不停传输也不排空。给编排系统一个观察窗（先让探针回 503、让负载均衡
+    /// 把节点摘掉），随后再调 <see cref="StopAsync"/> 停传输并排空。重复调用无副作用。
+    /// 摘流期间已经连上的连接照常收发：砍掉它们等于把正在玩的人踢下线，那不是停机，是事故。
+    /// </summary>
+    public void BeginDraining()
+    {
+        lock (_stopGate) _stopping = true;
+    }
+
+    public event Action<Exception>? Error;
+
+    /// <summary>
+    /// 预期内的拒绝（连接超限、慢消费者被踢）。它们不是程序缺陷，但运维必须看得见。
+    /// 和 <see cref="Error"/> 分开：混在一起时，告警要么被正常拒绝刷爆，要么把真异常一起降级。
+    /// </summary>
+    public event Action<string>? Notice;
+
+    public ServerHost(ITransport transport, ServerOptions? options = null)
+    {
+        _transport = transport;
+        _options = options ?? new ServerOptions();
+        Players = new PlayerSessionRegistry(_options.Clock);
+        Push = new PushGroups();
+        BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
+        Audit = new AuditLog(_options.AuditSink, _options.Clock);
+        if (_options.PushQueueCapacity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "PushQueueCapacity 必须为正数");
+        if (_options.PushBatchBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "PushBatchBytes 必须为正数");
+        if (_options.InboundQueueCapacity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "InboundQueueCapacity 必须为正数");
+        if (_options.MaxConnections <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxConnections 必须为正数");
+        if (_options.ShutdownDrainTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "ShutdownDrainTimeout 必须为正数");
+        if (_options.SessionTicketLifetime <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "SessionTicketLifetime 必须为正数");
+        if (_options.UnauthenticatedTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "UnauthenticatedTimeout 不能为负");
+        if (_options.PartialFrameTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "PartialFrameTimeout 不能为负");
+        if (_options.SendTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "SendTimeout 不能为负");
+        if (_options.IdleTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "IdleTimeout 不能为负");
+        if (_options.ConnectionSweepInterval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "ConnectionSweepInterval 必须为正数");
+        _anonymousMsgIds = new HashSet<int>(_options.AnonymousMsgIds);
+        if (_options.MaxLaneConcurrency <= 0)
+            throw new ArgumentOutOfRangeException(nameof(_options), "MaxLaneConcurrency 必须为正数");
+        _concurrentLaneMsgIds = _options.ConcurrentLaneMsgIds.Count == 0
+            ? null
+            : new HashSet<int>(_options.ConcurrentLaneMsgIds);
+        _quotas = new Dictionary<int, MessageQuota>(_options.MessageQuotas);
+        _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
+            ? new RequestDeduplicator(
+                _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
+            : null;
+        Router = new MessageRouter();
+        Broadcaster = new PushBroadcaster(Push, Serializers, _options.MaxFrameSize);
+        // 只给 NodeId 时就当单节点集群：否则「配了本节点名却什么都没配」会被静默当成不判归属。
+        var cluster = _options.ClusterNodes.Count > 0
+            ? _options.ClusterNodes
+            : _options.NodeId is null ? Array.Empty<string>() : new[] { _options.NodeId };
+        if (_options.NodeId is not null && cluster.Count > 0 && !cluster.Contains(_options.NodeId, StringComparer.Ordinal))
+            throw new ArgumentException($"NodeId「{_options.NodeId}」不在 ClusterNodes 里", nameof(options));
+        _ownership = cluster.Count == 0 && _options.NodeId is null ? null : new PlayerRouter(cluster, _options.NodeId);
+        Ownership = _ownership;
+        HotReload = new HotReloadHost(this);
+        Actors = _options.ActorFactory is null
+            ? null
+            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock);
+        // 这里就是「handler 的依赖从哪来」的唯一答案。故意不登记 ServerHost 自己：
+        // 登记了等于把 session.Server 那条后门换个门牌重新开出来。
+        Services = new ServerServices()
+            .Add(_options)
+            .Add(_options.Clock)
+            .Add(Players)
+            .Add(Router)
+            .Add(Serializers)
+            .Add(HotReload)
+            .Add(BattleTickets)
+            .Add<ISessionAuthenticator>(this);
+        if (Actors is not null) Services.Add(Actors);
+        if (Ownership is not null) Services.Add(Ownership);
+        _transport.Attach(this);
+        RebuildPipeline();
+    }
+
+    /// <summary>热更模块增删中间件后调用；引用赋值是原子的，运行期切换无锁。</summary>
+    public void RebuildPipeline() => _pipeline = new MiddlewarePipeline(Middlewares, TerminalAsync);
+
+    public Task StartAsync(CancellationToken ct = default)
+    {
+        RebuildPipeline();
+        _sweepCts = new CancellationTokenSource();
+        _sweep = SweepLoopAsync(_sweepCts.Token);
+        return _transport.StartAsync(ct);
+    }
+
+    private async Task SweepLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(_options.ConnectionSweepInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+                SweepDeadlines();
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
+    /// 断开超过截止时间的连接。判据只看 Session 自己的时间戳与 <see cref="ServerOptions.Clock"/>，
+    /// 所以手动推进时钟就能整段复验，不需要等真实时间。
+    /// </summary>
+    public void SweepDeadlines() => SweepDeadlines(_options.Clock.UtcNow);
+
+    internal void SweepDeadlines(DateTimeOffset now)
+    {
+        if (_options.UnauthenticatedTimeout <= TimeSpan.Zero && _options.PartialFrameTimeout <= TimeSpan.Zero
+            && _options.IdleTimeout <= TimeSpan.Zero)
+            return;
+        foreach (var session in _sessions.Values)
+        {
+            string? reason = null;
+            // 「在飞」豁免：首包正在处理时不算连着不说话。PBKDF2 抖动、DB 慢查询都会让登录
+            // 跨过窗口，而此时杀连接就是玩家看到登录无响应——最难查的一类线上问题。
+            // 豁免本身必须有界：无凭据客户端持续刷登录请求就能一直保持一帧在飞，
+            // 所以超过 <see cref="ServerOptions.RpcTimeout"/> 还在飞的那帧不再受保护——
+            // handler 本来就该在这个尺度内结束。
+            bool inFlight = session.InFlightSinceUtc is { } since
+                && now.UtcDateTime - since < _options.RpcTimeout;
+            if (_options.UnauthenticatedTimeout > TimeSpan.Zero && !session.IsAuthenticated && !inFlight
+                && now.UtcDateTime - session.CreatedUtc >= _options.UnauthenticatedTimeout)
+            {
+                reason = $"连接 {session.Id} 在 {_options.UnauthenticatedTimeout.TotalSeconds:0.#}s 内没有完成认证，断开并归还名额";
+            }
+            else if (_options.PartialFrameTimeout > TimeSpan.Zero && session.StalledSinceUtc is { } stalled
+                && now.UtcDateTime - stalled >= _options.PartialFrameTimeout)
+            {
+                reason = $"连接 {session.Id} 的半包停留超过 {_options.PartialFrameTimeout.TotalSeconds:0.#}s（缓冲区 {session.QueuedBytes} 字节），断开";
+            }
+            else if (_options.IdleTimeout > TimeSpan.Zero && session.IsAuthenticated
+                && now.UtcDateTime - session.LastActiveUtc >= _options.IdleTimeout)
+            {
+                // 未认证的连接由上面那条更短的截止时间管，这里只管已认证的。
+                reason = $"连接 {session.Id}（uid={session.UserId}）空闲超过 {_options.IdleTimeout.TotalSeconds:0.#}s，断开并归还名额";
+            }
+            if (reason is null) continue;
+            // 先发信号再关：否则观察者看到连接消失时还看不到原因（这是唯一可观测的出口）。
+            Notice?.Invoke(reason);
+            // 再 Detach 后关：Detach 幂等（TryRemove），传输层随后报的 OnDisconnected 不会二次扣名额。
+            Detach(session);
+            session.Connection.Close();
+        }
+    }
+
+    public Task StopAsync()
+    {
+        lock (_stopGate)
+        {
+            if (_stopTask is { IsCompleted: false } or { IsCompletedSuccessfully: true }) return _stopTask;
+            _stopping = true;
+            _sweepCts?.Cancel();
+            if (_draining is null)
+            {
+                // 断链会从在线表摘除 Session，但它的消费链可能仍在写状态。
+                // 只拍一次原消费链；超时后重试仍等待它们，不从已空的在线表重建。
+                _stoppingSessions = _sessions.Values.ToArray();
+                _draining = Task.WhenAll(_consumptions);
+            }
+            return _stopTask = StopCoreAsync();
+        }
+    }
+
+    private async Task StopCoreAsync()
+    {
+        if (!_inputClosed)
+        {
+            await _transport.StopAsync().ConfigureAwait(false);
+            foreach (var session in _stoppingSessions!) session.Complete();
+            _stoppingSessions = null;
+            _inputClosed = true;
+        }
+
+        // WaitAsync 超时只终止本轮等待，不取消原消费链；更不能提前关闭 Actor。
+        await _draining!.WaitAsync(_options.ShutdownDrainTimeout).ConfigureAwait(false);
+        if (Actors is not null) await Actors.DisposeAsync().ConfigureAwait(false);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_stopGate)
+        {
+            if (_disposeTask is { IsCompleted: false } or { IsCompletedSuccessfully: true }) return new(_disposeTask);
+            return new(_disposeTask = DisposeCoreAsync());
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        if (_sweep is not null)
+        {
+            try { await _sweep.ConfigureAwait(false); } catch (Exception ex) { Error?.Invoke(ex); }
+        }
+        _sweepCts?.Dispose();
+        await _transport.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>当前还没认证完成的会话数（未认证名额的判据）。</summary>
+    private int CountUnauthenticated()
+    {
+        int count = 0;
+        foreach (var session in _sessions.Values)
+            if (!session.IsAuthenticated) count++;
+        return count;
+    }
+
+    void ITransportSink.OnConnected(IConnection connection)
+    {
+        lock (_stopGate)
+        {
+            if (_stopping) { connection.Close(); return; }
+            // 连接数是这里唯一能拦的地方：超限就当场关，不建 session、不入字典。
+            // 「+1 并判断」必须在 metrics 里一次做完，否则多条连接会同时看到同一个空位。
+            if (!_metrics.TryOpen(_options.MaxConnections))
+            {
+                _metrics.RejectedOverflow();
+                Notice?.Invoke($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
+                connection.Close();
+                return;
+            }
+
+            // 未认证名额：只连不登录的连接不能把 MaxConnections 吃满（RequireAuthentication=false 时不适用，
+            // 那种配置下「未认证」本来就是常态）。数一遍比维护一个增量计数器便宜，也不会与真实状态漂移。
+            if (_options.RequireAuthentication)
+            {
+                int budget = _options.EffectiveUnauthenticatedConnections;
+                if (budget < _options.MaxConnections && CountUnauthenticated() >= budget)
+                {
+                    _metrics.ConnectionClosed();
+                    _metrics.RejectedUnauthenticated();
+                    Notice?.Invoke(
+                        $"未认证连接已达 {budget} 个（MaxConnections={_options.MaxConnections} 的未认证名额），拒绝连接 {connection.Id}");
+                    connection.Close();
+                    return;
+                }
+            }
+
+            var session = new Session(
+                this, connection, Serializers, _options.Clock, ProcessAsync,
+                _options.MaxFrameSize, _options.RpcTimeout, _options.SendTimeout, _options.InboundQueueCapacity,
+                _options.InboundQueueBytes,
+                _options.MessagesPerSecondPerConnection, _options.MessageBurst,
+                _options.PushQueueCapacity, _options.PushBatchBytes,
+                _concurrentLaneMsgIds, _options.MaxLaneConcurrency);
+            session.HandlerError += (_, ex) => Error?.Invoke(ex);
+            // 推送抽水失败与业务异常分开报：前者是“连接写不动了”，后者是“代码抛了”。
+            // 两者都上错误通道，但文本不同——告警分得清是网络还是 bug。
+            session.PushError += (s, ex) =>
+                Error?.Invoke(new IOException($"连接 {s.Id} 推送写出失败：{ex.Message}", ex));
+            session.Overflow += (s, reason) =>
+            {
+                // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
+                _metrics.SlowConsumerDropped();
+                ApexTelemetry.SlowConsumerDropped.Add(1);
+                Detach(s);
+                Notice?.Invoke(reason switch
+                {
+                    SessionOverflowReason.Frames
+                        => $"连接 {s.Id} 入站队列已满（{s.InboundCapacity} 帧），判定为慢消费者并断开",
+                    _ => $"连接 {s.Id} 入站队列字节超限（{s.QueuedBytes}/{s.InboundByteLimit}），判定为慢消费者并断开",
+                });
+            };
+            session.OrphanResponse += (s, requestId) => Notice?.Invoke(
+                $"连接 {s.Id} 的 uid={s.UserId} 发来无人等待的响应帧（请求号 {requestId}），已忽略");
+            session.MalformedFrame += (s, inbound) => Notice?.Invoke(
+                $"连接 {s.Id} 的 uid={s.UserId} 发来带请求号 {inbound.RequestId} 却没有 RpcRequest 标志的帧（msg={inbound.MsgId}），已丢弃");
+            _sessions[connection.Id] = session;
+            _consumptions.Add(session.Consumption);
+            _ = session.Consumption.ContinueWith(task =>
+            {
+                // 失败消费链留到 Stop 报错；成功项可移除，避免随连接总数增长。
+                if (task.IsCompletedSuccessfully)
+                    lock (_stopGate) _consumptions.Remove(task);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    void ITransportSink.OnDisconnected(IConnection connection)
+    {
+        _dedupe?.ForgetConnection(connection.Id);
+        if (_sessions.TryGetValue(connection.Id, out var session)) Detach(session);
+    }
+
+    /// <summary>
+    /// 登录成功后由 handler 调用：把连接绑定到 uid 并登记进注册表。
+    /// 走框架而不是让 handler 自己写 State，是为了让「已认证」只有一处真相。
+    /// </summary>
+    public void CompleteLogin(Session session, long uid) => CompleteLogin(session, uid, deviceId: null);
+
+    /// <param name="deviceId">
+    /// 客户端上报的设备标识（可为 null）。只用于「踢掉某一台设备」，不参与鉴权。
+    /// </param>
+    public void CompleteLogin(Session session, long uid, string? deviceId)
+    {
+        session.MarkAuthenticated(uid, deviceId);
+        // 顶号：同账号还有一条活着的连接时，它必须先收到顶号通知再被断开。
+        // 只覆盖绑定、不踢旧连接的话，两条连接都「活着」：旧连接仍带着 UserId、
+        // 仍能通过鉴权，而 Players 里指向新连接 —— 两边的 actor 状态与推送各走一半。
+        if (_options.KickDuplicateLogins
+            && Players.TryGet(uid, out var existing) && existing is not null && !ReferenceEquals(existing, session))
+            _ = KickDuplicateLoginAsync(existing, uid);
+        Players.Bind(uid, session);
+    }
+
+    /// <summary>
+    /// 踢掉某账号在某台设备上的会话（只踢这一台，不动同账号的其他设备）。
+    /// <para>
+    /// 与「顶号」分开：顶号是同一账号又登了一次（新连接接管，旧连接收到通知后走）；
+    /// 这里是运维动作——丢手机、设备落入二手市场、客服收到「我另一台设备被盗」。
+    /// 两者都不能靠关连接就完事：活连接关掉了，客户端拿着还没过期的票重连又回来了，
+    /// 所以配套要用 <see cref="TokenRevocations.RevokeDevice"/> 把该设备的存量票作废。
+    /// </para>
+    /// </summary>
+    /// <returns>被断开的连接数（该账号此刻在这台设备上是 0 或 1 条；重连风暴中可能更多）。</returns>
+    /// <param name="operatorUid">发起这次踢人的操作者（客服/GM）；0 = 系统自动。它会进审计记录。</param>
+    public async Task<int> KickDeviceAsync(long uid, string deviceId, long operatorUid = 0,
+        CancellationToken ct = default)
+    {
+        if (uid <= 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 必须为正数");
+        if (string.IsNullOrWhiteSpace(deviceId))
+            throw new ArgumentException("设备标识不能为空白", nameof(deviceId));
+        if (operatorUid < 0) throw new ArgumentOutOfRangeException(nameof(operatorUid), "操作者 uid 不能为负");
+
+        var kicked = 0;
+        foreach (var session in _sessions.Values)
+        {
+            if (session.UserId != uid) continue;
+            // Ordinal：设备标识是客户端自己起的名字，与区域文化无关。
+            if (!string.Equals(session.DeviceId, deviceId, StringComparison.Ordinal)) continue;
+            await KickSessionAsync(session, uid, $"设备 {deviceId} 被踢下线").ConfigureAwait(false);
+            kicked++;
+        }
+
+        // 记录写的是「做了什么」而不是「成功了几条」：断了 0 条也是一次真实的运维动作
+        // （例如设备已经自己下线了），审计要能回答「他确实按过这个键」。
+        await Audit.WriteAsync("kick.device", operatorUid, uid, deviceId, $"断开 {kicked} 条连接", ct)
+            .ConfigureAwait(false);
+        return kicked;
+    }
+
+    /// <summary>
+    /// 把某个账号在线的那条连接断掉（强制下线）。
+    /// </summary>
+    /// <remarks>
+    /// 注意它**不是封号**：断掉之后客户端拿票或密码重新登录就会立刻回来。
+    /// 真正的封禁需要在登录路径上判一个账号级状态（且要落库），这里只负责「现在请他下线」。
+    /// 与 <see cref="KickDeviceAsync"/> 一样，配套要用
+    /// <see cref="Security.TokenRevocations.RevokeIssuedBefore"/> 把存量票作废，否则票没过期就白断。
+    /// </remarks>
+    /// <returns>被断开的连接数（0 表示这人此刻不在线）。</returns>
+    public async Task<int> KickUserAsync(long uid, long operatorUid = 0, string reason = "被运维强制下线",
+        CancellationToken ct = default)
+    {
+        if (uid <= 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 必须为正数");
+        if (operatorUid < 0) throw new ArgumentOutOfRangeException(nameof(operatorUid), "操作者 uid 不能为负");
+        if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("原因不能为空白", nameof(reason));
+
+        var kicked = 0;
+        foreach (var session in _sessions.Values)
+        {
+            if (session.UserId != uid) continue;
+            await KickSessionAsync(session, uid, reason).ConfigureAwait(false);
+            kicked++;
+        }
+
+        await Audit.WriteAsync("kick.user", operatorUid, uid, null, $"{reason}；断开 {kicked} 条连接", ct)
+            .ConfigureAwait(false);
+        return kicked;
+    }
+
+    /// <summary>
+    /// 关掉一条会话并记账。先摘字典再关连接：只关连接不摘的话，
+    /// 在下一次 Detach 之前它仍然能通过鉴权、仍然在 Players 里被找到。
+    /// </summary>
+    private Task KickSessionAsync(Session session, long uid, string reason)
+    {
+        Notice?.Invoke($"uid={uid} {reason}，连接 {session.Id} 已断开");
+        ApexTelemetry.Kicked.Add(1);
+        Detach(session);
+        session.Connection.Close();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>顶号的执行者：推送（可选）→ 摘出会话 → 关连接。推送失败不影响断开。</summary>
+    private async Task KickDuplicateLoginAsync(Session existing, long uid)
+    {
+        try
+        {
+            if (_options.DuplicateLoginNotice is { } notice)
+                await existing.SendFrameAsync(notice(uid)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // 推不出去也算踢掉：旧连接无论如何都要走，否则顶号就变成「两条都在」。
+            Error?.Invoke(ex);
+        }
+        await KickSessionAsync(existing, uid, "在另一条连接上重新登录（顶号）").ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 连接离开的唯一出口：摘出字典、解绑 uid、归还名额、封住入站队列。
+    /// 「先摘字典」是幂等的关键：慢消费者断开走一次 Detach，传输层随后又报一次
+    /// OnDisconnected 走第二次。无条件递减会让一次断开扣两个名额，别人反复踢自己
+    /// 就能把 MaxConnections 变成没有上限——上限是唯一的内存闸门，不能这么漏。
+    /// </summary>
+    private void Detach(Session session)
+    {
+        if (!_sessions.TryRemove(session.Id, out _)) return;
+        _metrics.ConnectionClosed();
+        if (session.UserId != 0)
+            Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接
+        // 订阅表存的是连接，所以断连必须把它从所有组里摘掉。漏了的话这个 Session
+        // 会活在组里直到进程重启：广播照常往一排死连接上写，而新登录的同一个人
+        // 收不到——因为组里只有旧连接。
+        Push.RemoveAll(session);
+        session.Complete();
+    }
+
+    void ITransportSink.OnData(IConnection connection, ReadOnlyMemory<byte> data)
+    {
+        if (_sessions.TryGetValue(connection.Id, out var session)) session.OnData(data);
+    }
+
+    // 传输的单读循环只处理应答；不执行中间件或业务 handler，业务仍由 Session 队列串行。
+    internal void ProcessRpcResponse(Session session, InboundFrame inbound)
+    {
+        try
+        {
+            if (!session.TryConsumeMessage()) return;
+            if (_options.RequireAuthentication && !session.IsAuthenticated && !_anonymousMsgIds.Contains(inbound.MsgId))
+                return;
+            if (inbound.Flags != FrameFlags.RpcResponse && inbound.Flags != (FrameFlags.RpcResponse | FrameFlags.Error))
+                throw new RpcProtocolException("RPC 响应标记非法");
+            session.CompleteRpc(inbound);
+        }
+        catch (Exception ex) { Error?.Invoke(ex); }
+    }
+
+    /// <summary>异常类型 -> 契约错误码。只有这几种是「客户端可以据此行动」的。</summary>
+    private static int CodeOf(Exception ex) => ex switch
+    {
+        UnknownMessageException => ErrorCodes.NotFound,
+        UnauthenticatedException => ErrorCodes.Unauthorized,
+        RpcProtocolException => ErrorCodes.BadRequest,
+        RateLimitedException => ErrorCodes.RateLimited,
+        OperationCanceledException => ErrorCodes.Unavailable,
+        _ => ErrorCodes.Internal,
+    };
+
+    /// <summary>给对端看的一句话。内部异常只回类型名，不回消息体。</summary>
+    private static string Describe(Exception ex) => ex switch
+    {
+        UnknownMessageException unknown => unknown.Message,
+        UnauthenticatedException unauthenticated => unauthenticated.Message,
+        RpcProtocolException protocol => protocol.Message,
+        RateLimitedException limited => limited.Message,
+        OperationCanceledException => "服务正在停机",
+        _ => "服务端内部错误",
+    };
+
+    /// <summary>
+    /// 给缓存的响应帧换上这次请求的 <paramref name="requestId"/>。
+    ///
+    /// <para>
+    /// 跨连接重放必须换：RequestId 是**按连接**分配的，重连后客户端的第一次请求通常又是 1。
+    /// 原样发回旧 RequestId，客户端匹配不上，只能等到 RPC 超时——于是「做了去重」的用户体验
+    /// 比「没做去重」还差（至少没去重时会再执行一次并回来）。
+    /// </para>
+    /// <para>
+    /// 复制而不是原地改：同一份缓存帧可能被两条连接同时重放，原地改会让它们互相覆盖
+    /// 对方的 RequestId。重放本身就是罕见路径，一次拷贝无所谓。
+    /// </para>
+    /// </summary>
+    private static byte[] RewriteRequestId(byte[] encodedFrame, int requestId)
+    {
+        // 布局：[Length:4][Flags:1][MsgId:4][RequestId:4][...]，RequestId 在第 9 字节。
+        const int RequestIdOffset = FrameCodec.LengthPrefixSize + 1 + 4;
+        var copy = (byte[])encodedFrame.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(copy.AsSpan(RequestIdOffset, 4), requestId);
+        return copy;
+    }
+
+    private async ValueTask TerminalAsync(Session session, MessageContext ctx, CancellationToken ct)
+    {
+        if (ctx.ShortCircuited) return;
+        ctx.Reply = await Router.DispatchAsync(session, ctx.MsgId, ctx.Message, ct).ConfigureAwait(false);
+    }
+
+    private async ValueTask ProcessAsync(Session session, InboundFrame inbound)
+    {
+        _metrics.Frame();
+        var flags = inbound.Flags;
+        // 在 try 之外声明：catch 里也要能放手，否则异常会把这条请求永远钉成「执行中」。
+        RequestDeduplicator.Key? dedupeKey = null;
+        try
+        {
+            // 限速在认证之前：连登录都刷的连接不该走到鉴权逻辑里去比对 HMAC。
+            // 心跳也要占额度——否则它在限速之外，一条连接光刷心跳就能把带宽和 CPU 打满。
+            if (!session.TryConsumeMessage())
+            {
+                // 429 有两条出口（这里的令牌桶 + handler 抛出的限速异常），两边都要计数，
+                // 否则「到底拒了多少」这个问题只有一半答案。
+                _metrics.RateLimited();
+                ApexTelemetry.RateLimited.Add(1);
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.RateLimited, "请求过于频繁").ConfigureAwait(false);
+                return;
+            }
+
+            // 按用途配额：在认证/归属/去重之前，和连接级限速同一层。
+            // 放在去重之前是对的——被配额拒掉的请求根本不该占用幂等键，
+            // 否则「先被拒、再合法重试」会被当成重放而拿回 429。
+            if (_quotas.Count > 0
+                && _quotas.TryGetValue(inbound.MsgId, out var quota)
+                && !session.TryConsumeQuota(inbound.MsgId, quota))
+            {
+                _metrics.RateLimited();
+                ApexTelemetry.RateLimited.Add(1);
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.RateLimited, "该操作过于频繁，请稍后再试")
+                        .ConfigureAwait(false);
+                return;
+            }
+
+            // 幂等键只对「客户端要求服务端做事」的帧有意义。心跳/响应带 token 是协议错——
+            // 它进不了去重表（uid 是服务端自己的），但也不能默默当正常帧放行：
+            // 那种帧背后一定有个客户端实现错了，现在报出来比上线后查双扣币便宜。
+            // 放在心跳分支之前：否则一条带 token 的心跳会在下面被当成正常心跳吃掉。
+            if (inbound.IdemToken != 0 && (flags & (FrameFlags.RpcRequest | FrameFlags.Notify)) == 0)
+            {
+                Notice?.Invoke(
+                    $"连接 {session.Id} 的 uid={session.UserId} 在 flags={flags} 的帧上带了幂等键 {inbound.IdemToken}，已丢弃");
+                return;
+            }
+
+            if ((flags & FrameFlags.Heartbeat) != 0)
+            {
+                if (_options.AutoPong)
+                    await session.SendFrameAsync(
+                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+                // 只带心跳就到此为止；但 Heartbeat|RpcRequest 的组合帧不能在这里 return，
+                // 否则 pong 回了、请求被静默丢掉，客户端只能等到超时。
+                if ((flags & FrameFlags.RpcRequest) == 0) return;
+            }
+
+            // 认证闸门放在最前面：未认证的连接连消息体都不该被路由/执行。
+            if (_options.RequireAuthentication && !session.IsAuthenticated && !_anonymousMsgIds.Contains(inbound.MsgId))
+            {
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.Unauthorized,
+                        "未认证：请先完成登录").ConfigureAwait(false);
+                return;
+            }
+
+            // 归属闸门：这个 uid 归别的节点时，在本节点执行就会出现「同一个玩家两份可写状态」。
+            // 放在权限闸与去重之前：幂等键在错误的节点上占位，会把发给 owner 的那一份当成重放。
+            if (_ownership is not null && session.UserId != 0 && !_ownership.IsOwnedHere(session.UserId))
+            {
+                var owner = _ownership.OwnerOf(session.UserId);
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.WrongNode,
+                        $"该玩家归节点 {owner}，请重连").ConfigureAwait(false);
+                else
+                    Notice?.Invoke(
+                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：该玩家归节点 {owner}");
+                return;
+            }
+
+            // 带请求号却没有 RpcRequest 标志的帧既不会回包、也不进去重表，
+            // 等于把「同号只执行一次」整条绕过（handler 照跑，客户端却得不到应答）。
+            // 正常客户端的单向消息请求号是 0（见 RpcManager.NextRequestId 的注释），
+            // 所以这里可以安全地把它当成畸形帧丢掉，而不是猜它想干什么。
+            if (inbound.RequestId != 0 && (flags & FrameFlags.RpcRequest) == 0)
+            {
+                session.ReportMalformedFrame(inbound);
+                return;
+            }
+
+            // 权限闸门在认证之后、去重之前：没权限的请求不应占一个去重键，
+            // 否则同一个请求号先被拒一次、拿到权限再发就会被当成重放。
+            if (_options.MessagePermissions.Count != 0
+                && _options.MessagePermissions.TryGetValue(inbound.MsgId, out var requiredPermission)
+                && !session.HasPermission(requiredPermission))
+            {
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.Forbidden,
+                        "无权限：该操作需要「" + requiredPermission + "」").ConfigureAwait(false);
+                else
+                    // 单向消息回不了包（没有请求号可配），只能靠 Notice 让运维看见
+                    Notice?.Invoke(
+                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：需要权限「{requiredPermission}」");
+                return;
+            }
+
+            // 重放保护，两种作用域：
+            //   带 IdemToken → 玩家级（跨重连），这才是「断线重发」的真需求；
+            //   没带 → 退回原来的连接内去重（RequestId 按连接分配，重连后重编号）。
+            // 未认证的连接不参与：登录本身就允许重试，用 uid=0 当键会把两个玩家的登录合并。
+            bool hasIdemToken = inbound.IdemToken != 0;
+            if (_dedupe is not null
+                && session.UserId != 0
+                && (hasIdemToken || ((flags & FrameFlags.RpcRequest) != 0 && inbound.RequestId != 0)))
+            {
+                var key = hasIdemToken
+                    ? RequestDeduplicator.Key.OfIdemToken(session.UserId, inbound.MsgId, inbound.IdemToken)
+                    : RequestDeduplicator.Key.OfRequest(
+                        session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
+                if (!_dedupe.TryBegin(key, out var cachedFrame))
+                {
+                    // 重放：把第一次的响应再发一遍；还在执行时什么都不发，
+                    // 因为那次的响应会带回同一个 RequestId。
+                    // 空数组 = Notify 那次已完成、无事可回（见 CompleteWithoutReply）。
+                    if (cachedFrame is { Length: > 0 })
+                        await session.SendEncodedAsync(RewriteRequestId(cachedFrame, inbound.RequestId))
+                            .ConfigureAwait(false);
+                    return;
+                }
+                dedupeKey = key;
+            }
+
+            var message = Serializers.Deserialize(inbound.MsgId, inbound.Payload);
+            var ctx = new MessageContext
+            {
+                MsgId = inbound.MsgId,
+                RequestId = inbound.RequestId,
+                Flags = flags,
+                Message = message,
+            };
+
+            // 只量管线执行，不含上面的闸门与反序列化：运维问「哪个 handler 慢」时，
+            // 把限速/鉴权/去重的开销摊进 handler 耗时只会让数字无法归因。
+            // 没有监听者时 activity 为 null、histogram 的 Record 是一次空委托调用。
+            long startedAt = MonotonicTimer.GetTimestamp();
+            var activity = ApexTelemetry.StartHandler(inbound.MsgId, session.UserId);
+            try
+            {
+                await _pipeline.InvokeAsync(session, ctx, CancellationToken.None).ConfigureAwait(false);
+                ApexTelemetry.HandlerDuration.Record(
+                    MonotonicTimer.ElapsedMs(startedAt, MonotonicTimer.GetTimestamp()),
+                    new KeyValuePair<string, object?>("apex.msg_id", inbound.MsgId),
+                    new KeyValuePair<string, object?>("apex.outcome", "ok"));
+            }
+            catch
+            {
+                ApexTelemetry.HandlerDuration.Record(
+                    MonotonicTimer.ElapsedMs(startedAt, MonotonicTimer.GetTimestamp()),
+                    new KeyValuePair<string, object?>("apex.msg_id", inbound.MsgId),
+                    new KeyValuePair<string, object?>("apex.outcome", "error"));
+                throw;
+            }
+            finally
+            {
+                activity?.Dispose();
+            }
+
+            if ((flags & FrameFlags.RpcRequest) == 0)
+            {
+                // Notify 也带了幂等键：执行完了要标一声，否则重发会被当成第一次请求再执行一遍。
+                // 标成「已完成、无事可回」而不是丢掉条目。
+                if (dedupeKey is { IsPlayerScoped: true } notifyKey) _dedupe!.CompleteWithoutReply(notifyKey);
+                return;
+            }
+
+            var reply = ctx.ShortCircuited || ctx.Reply is null
+                ? Session.BuildError(
+                    inbound.RequestId,
+                    ctx.ErrorCode == 0 ? ErrorCodes.Internal : ctx.ErrorCode,
+                    ctx.Error ?? "handler 未返回响应")
+                : session.BuildReply(inbound.RequestId, ctx.Reply.Value.MsgId, ctx.Reply.Value.Body);
+
+            // 成功的响应才进去重表：失败可能是瞬时的（数据库抖了一下），
+            // 把错误也缓存两分钟等于让玩家在两分钟内反复拿到同一个失败。
+            if (dedupeKey is { } completedKey)
+            {
+                if ((reply.Flags & FrameFlags.Error) == 0) _dedupe!.Complete(completedKey, FrameCodec.ToArray(reply));
+                else _dedupe!.Forget(completedKey);
+            }
+            await session.SendFrameAsync(reply).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // 细节只进服务端日志；对端只拿到一个稳定错误码和人话。
+            // 原来这里直接回 ex.Message：仓储连接串、驱动类型名、文件路径都会漏给客户端。
+            Error?.Invoke(ex);
+            // 必须放手：不放的话这个 (uid, 连接, MsgId, RequestId) 会永远停在「执行中」，
+            // 客户端重发只能等到 RPC 超时——比根本没做去重更糟。
+            if (dedupeKey is { } failedKey) _dedupe!.Forget(failedKey);
+            var code = CodeOf(ex);
+            if (code == ErrorCodes.RateLimited) _metrics.RateLimited();
+            if ((flags & FrameFlags.RpcRequest) != 0)
+                await session.ReplyErrorAsync(inbound.RequestId, code, Describe(ex)).ConfigureAwait(false);
+        }
+    }
+}

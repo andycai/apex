@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 演示用的恢复码派生：<c>HMAC-SHA256(服务端密钥, "recovery:" + uid)</c> 取前 10 字节转十六进制。

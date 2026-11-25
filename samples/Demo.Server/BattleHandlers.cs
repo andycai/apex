@@ -1,14 +1,14 @@
 using System;
 using System.Security.Cryptography;
 using NextBattle;
-using NexTs.Actors;
-using NexTs.Battle;
-using NexTs.Diagnostics;
-using NexTs.Demo.Proto;
-using NexTs.Routing;
-using NexTs.Sessions;
+using Apex.Actors;
+using Apex.Battle;
+using Apex.Diagnostics;
+using Apex.Demo.Proto;
+using Apex.Routing;
+using Apex.Sessions;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 开一场战斗：发种子。
@@ -107,7 +107,7 @@ public sealed class BattleReportHandler : MessageHandlerBase<BattleReportReq, Ba
         {
             // 录像写失败不影响本次裁定：玩家已经打完这一局。
             // 但必须让它可见——「录像静默丢失」要到三个月后玩家申诉时才会暴露。
-            NexTsTelemetry.BattleRecordingFailed.Add(1);
+            ApexTelemetry.BattleRecordingFailed.Add(1);
             Console.Error.WriteLine($"战斗 {req.BattleId} 录像失败：{ex.Message}");
         }
     }

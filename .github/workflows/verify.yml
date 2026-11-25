@@ -20,7 +20,7 @@ jobs:
 
     services:
       # verify.sh 的第 5 步要一个真 mongod：乐观锁是唯一的并发正确性保证，
-      # 而内存仓储验不到它。CI 里缺了它按失败算（NEXTS_MONGO_ALLOW_SKIP 才放过）。
+      # 而内存仓储验不到它。CI 里缺了它按失败算（APEX_MONGO_ALLOW_SKIP 才放过）。
       mongo:
         image: mongo:7
         ports:
@@ -45,4 +45,4 @@ jobs:
       - name: verify
         run: ./scripts/verify.sh
         env:
-          NEXTS_MONGO_URL: mongodb://127.0.0.1:27017
+          APEX_MONGO_URL: mongodb://127.0.0.1:27017

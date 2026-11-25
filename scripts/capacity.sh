@@ -17,7 +17,7 @@ clients=${CAPACITY_CLIENTS:-"8 64 256"}
 # 拿 20s 的数字当容量，会把冷启动成本写成服务器上限。
 seconds=${CAPACITY_SECONDS:-60}
 
-dotnet build NexTs.sln -v q --nologo >/dev/null
+dotnet build Apex.sln -v q --nologo >/dev/null
 
 emit() { printf '%s\n' "$*"; if [ -n "$out" ]; then printf '%s\n' "$*" >>"$out"; fi; return 0; }
 [ -n "$out" ] && : >"$out"

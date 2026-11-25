@@ -1,8 +1,8 @@
 using System.Collections.Concurrent;
 using System.Text;
-using NexTs.Persistence;
+using Apex.Persistence;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 演示用的副作用投递端：把流水记在内存里，并给出「每笔副作用被应用了几次」。

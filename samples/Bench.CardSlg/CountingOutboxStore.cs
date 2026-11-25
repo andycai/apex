@@ -1,7 +1,7 @@
-using NexTs.Actors;
-using NexTs.Persistence;
+using Apex.Actors;
+using Apex.Persistence;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 给 outbox 包一层计数。

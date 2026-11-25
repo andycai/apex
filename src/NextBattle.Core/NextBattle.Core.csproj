@@ -2,7 +2,7 @@
 
   <!--
     战斗内核。这份源码要同时被两处编译：Unity 的 Game.HotUpdate（客户端）与
-    nexts 的服务端工程。所以目标框架刻意压到 netstandard2.1 —— 那是 Unity 2021.3+
+    apex 的服务端工程。所以目标框架刻意压到 netstandard2.1 —— 那是 Unity 2021.3+
     能直接吃的最低公共面，一旦有人在这里写了 Int128 / Math.BigMul(long,long) /
     ArgumentOutOfRangeException.ThrowIfNegative 这类 net6+ 才有 API，会在 Unity 侧
     编译失败，而在服务端侧编译通过。把约束交给编译器，比交给纪律可靠。

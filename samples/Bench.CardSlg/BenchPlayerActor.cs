@@ -1,8 +1,8 @@
-using NexTs.Actors;
-using NexTs.Persistence;
-using NexTs.Time;
+using Apex.Actors;
+using Apex.Persistence;
+using Apex.Time;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 基准用的玩家 Actor。刻意和演示仓的 <c>PlayerActor</c> 不共享代码：
@@ -133,11 +133,11 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
             }
 
             // 登录复用演示仓的 LoginHandler（它 Ask 的就是这条消息），所以类型也复用它。
-            case NexTs.Demo.RegisterLogin login:
+            case Apex.Demo.RegisterLogin login:
                 State.Nickname = login.Nickname;
                 State.LoginCount++;
                 MarkDirty(BenchPartitions.Base);
-                return new NexTs.Demo.ProfileDto(State.Uid, State.Nickname, State.CityLevel, State.Coins, State.LoginCount);
+                return new Apex.Demo.ProfileDto(State.Uid, State.Nickname, State.CityLevel, State.Coins, State.LoginCount);
 
             default:
                 throw new InvalidOperationException($"未知 Actor 消息: {message.GetType().Name}");

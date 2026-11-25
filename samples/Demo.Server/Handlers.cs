@@ -1,16 +1,16 @@
-using NexTs.Actors;
-using NexTs.Protocol;
-using NexTs.Demo.Proto;
-using NexTs.Routing;
-using NexTs.Security;
-using NexTs.Server;
-using NexTs.Sessions;
+using Apex.Actors;
+using Apex.Protocol;
+using Apex.Demo.Proto;
+using Apex.Routing;
+using Apex.Security;
+using Apex.Server;
+using Apex.Sessions;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 // v3：attribute 只写 MsgId。ResponseMsgId 由生成器从号表的 resp 推导（MsgMeta.ResponseOf），
 //     返回类型 G2C_LoginResponse 由 MessageHandlerBase<TReq,TResp> 在编译期绑死；
-//     写错 MsgId / 泛型 / 响应配对，生成器直接报 NXT006~NXT008，编译不过。
+//     写错 MsgId / 泛型 / 响应配对，生成器直接报 APX006~APX008，编译不过。
 [MessageHandler(MsgIds.C2G_LoginRequest)]
 public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_LoginResponse>
 {

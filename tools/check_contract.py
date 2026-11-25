@@ -12,7 +12,7 @@ csharp_namespace。两者都不写对方的职责——注释不参与解析，�
 它多管两件生成器管不到的事：
   1. 编号必须落在声明的号段内，且号段之间不重叠。
   2. 登录契约的字段形状、号值、角色与应答号与游戏端（`next` 仓库）逐项比对。
-     两仓并列检出时它是硬校验，单独检出 `nexts` 时明确 skip 并打印原因——跳过必须是可见的。
+     两仓并列检出时它是硬校验，单独检出 `apex` 时明确 skip 并打印原因——跳过必须是可见的。
 """
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def compare_shape(errors: list[str], notes: list[str], proto_path: Path | None =
     game_enum = GAME_PROTO_ROOT / "common" / "error_code.proto"
     if not game_proto.exists():
         notes.append(f"[skip] 跨仓登录契约比对：{game_proto} 不存在"
-                     "（单独检出 nexts 时的正常情况；设 NEXT_PROTO_ROOT 可启用）")
+                     "（单独检出 apex 时的正常情况；设 NEXT_PROTO_ROOT 可启用）")
         return
 
     ours = parse_fields(proto_path)
@@ -189,7 +189,7 @@ def compare_ids(errors: list[str], notes: list[str], ids: dict[str, int],
     game_table = GAME_PROTO_ROOT / "msg_id.json"
     if not game_table.exists():
         notes.append(f"[skip] 跨仓号表比对：{game_table} 不存在"
-                     "（单独检出 nexts 时的正常情况；设 NEXT_PROTO_ROOT 可启用）")
+                     "（单独检出 apex 时的正常情况；设 NEXT_PROTO_ROOT 可启用）")
         return
 
     try:
@@ -359,7 +359,7 @@ def validate(spec_path: Path | None = None, proto_path: Path | None = None
 
 
 def main() -> int:
-    spec_path = Path(os.environ.get("NEXTS_SPEC", SPEC))
+    spec_path = Path(os.environ.get("APEX_SPEC", SPEC))
     try:
         spec, errors, warnings, notes = validate(spec_path)
     except FileNotFoundError:

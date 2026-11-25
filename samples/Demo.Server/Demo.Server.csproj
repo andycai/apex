@@ -15,14 +15,14 @@
     最先漂开的就是权限表与账号表。
   -->
   <ItemGroup>
-    <ProjectReference Include="../../src/NexTs.Core/NexTs.Core.csproj" />
-    <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
+    <ProjectReference Include="../../src/Apex.Core/Apex.Core.csproj" />
+    <ProjectReference Include="../../src/Apex.Protobuf/Apex.Protobuf.csproj" />
     <!-- 战斗内核：同一份源码也被 Unity 侧的 Game.HotUpdate 引用，规则与数值只能有一份。
          netstandard2.1，零 NuGet，不引 Unity 也不引服务端 API。 -->
     <ProjectReference Include="../../src/NextBattle.Core/NextBattle.Core.csproj" />
 
     <!-- 生成器按 Analyzer 方式接入：不把 Roslyn 依赖带进引用方 -->
-    <ProjectReference Include="../../src/NexTs.SourceGenerator/NexTs.SourceGenerator.csproj"
+    <ProjectReference Include="../../src/Apex.SourceGenerator/Apex.SourceGenerator.csproj"
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 
     <!-- 契约单一数据源，作为 AdditionalFiles 喂给生成器。

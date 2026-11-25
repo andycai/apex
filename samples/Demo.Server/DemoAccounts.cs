@@ -1,9 +1,9 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
-using NexTs.Security;
+using Apex.Security;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 演示用的账号表：内存里的「账号 → 盐 + 哈希」，PBKDF2-SHA256 21 万轮。

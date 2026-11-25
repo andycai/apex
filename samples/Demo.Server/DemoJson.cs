@@ -1,6 +1,6 @@
 using System.Text.Json.Serialization;
 
-namespace NexTs.Demo;
+namespace Apex.Demo;
 
 /// <summary>
 /// 样例里所有会被 JSON 序列化的类型的 source-gen 元数据。

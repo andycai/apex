@@ -14,7 +14,7 @@ step "2/7 架构边界（依赖方向 / 队列 / 时间源 / 零反射 / 落库�
 python3 tools/check_arch.py
 
 step "3/7 构建全部工程"
-dotnet build NexTs.sln -v q --nologo
+dotnet build Apex.sln -v q --nologo
 
 # 不用 --no-build 之外的花样：dotnet run 会把程序退出码原样带回来，
 # Program.cs 的 Check/CheckEq 有任一失败就非 0，set -e 直接终止。
@@ -49,9 +49,9 @@ done
 
 # 第 5 步要一个真 mongod。本地无 mongod 时跳过并把理由打出来（一条命令仍能跑到
 # 「全部通过」）；CI 里跳过按失败算，否则「乐观锁验过吗」这个问题在流水线上永远是空话。
-# 口径与跨仓联调一致：确要放过设 NEXTS_MONGO_ALLOW_SKIP=1。
+# 口径与跨仓联调一致：确要放过设 APEX_MONGO_ALLOW_SKIP=1。
 step "5/7 仓储实测（MongoDB）"
-if [ -n "${CI:-}${GITHUB_ACTIONS:-}" ] && [ "${NEXTS_MONGO_ALLOW_SKIP:-}" != "1" ]; then
+if [ -n "${CI:-}${GITHUB_ACTIONS:-}" ] && [ "${APEX_MONGO_ALLOW_SKIP:-}" != "1" ]; then
     scripts/verify_mongo.sh
 else
     scripts/verify_mongo.sh --optional
@@ -70,7 +70,7 @@ step "6/7 战斗确定性（20000 轮同输入，摘要必须逐轮相同）"
 # 要么就是定点/随机/排序在某个平台上分叉了，两者都不能静默接受。
 step "7/7 战斗黄金向量（与 gold 文件逐字节比对）"
 GOLD="src/NextBattle.Core/battle-vectors.gold.txt"
-ACTUAL="$(mktemp -t nexts-vectors)"
+ACTUAL="$(mktemp -t apex-vectors)"
 ./samples/Bench.CardSlg/bin/Debug/net8.0/Bench.CardSlg --battle-vectors > "$ACTUAL"
 if ! diff -u "$GOLD" "$ACTUAL"; then
   echo "== 黄金向量不匹配：战斗结果变了或者跨平台分叉了 ==" >&2

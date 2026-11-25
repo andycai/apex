@@ -6,11 +6,11 @@
 #
 #   ./scripts/verify_mongo.sh                    # 默认 mongodb://127.0.0.1:27017
 #   ./scripts/verify_mongo.sh mongodb://host:27017
-#   NEXTS_MONGO_URL=... ./scripts/verify_mongo.sh
+#   APEX_MONGO_URL=... ./scripts/verify_mongo.sh
 #   ./scripts/verify_mongo.sh --optional         # 连不上就 skip（verify.sh 用这个）
 #
-# 幂等：探针只读写自己的库 `nexts_probe`，开跑前 drop、跑完再 drop，
-# 不碰 `--mongo` 主自测用的 `nexts` 库，可以反复执行。
+# 幂等：探针只读写自己的库 `apex_probe`，开跑前 drop、跑完再 drop，
+# 不碰 `--mongo` 主自测用的 `apex` 库，可以反复执行。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -23,7 +23,7 @@ for arg in "$@"; do
         *)  MONGO_URL="$arg" ;;
     esac
 done
-MONGO_URL="${MONGO_URL:-${NEXTS_MONGO_URL:-mongodb://127.0.0.1:27017}}"
+MONGO_URL="${MONGO_URL:-${APEX_MONGO_URL:-mongodb://127.0.0.1:27017}}"
 
 # 先探端口：没有这一步，没装 mongod 的机器上要等满三个超时才看到一句 connect failed
 if ! python3 - "$MONGO_URL" <<'PY'

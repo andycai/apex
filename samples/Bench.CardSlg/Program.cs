@@ -1,20 +1,20 @@
 using System.Diagnostics;
 using System.Net;
 using MongoDB.Driver;
-using NexTs.Actors;
-using NexTs.Demo;
-using NexTs.Demo.Generated;
-using NexTs.Demo.Proto;
-using NexTs.Persistence;
-using NexTs.Persistence.Mongo;
-using NexTs.Protocol;
-using NexTs.Routing;
-using NexTs.Server;
-using NexTs.Sessions;
-using NexTs.Time;
-using NexTs.Transport.Tcp;
+using Apex.Actors;
+using Apex.Demo;
+using Apex.Demo.Generated;
+using Apex.Demo.Proto;
+using Apex.Persistence;
+using Apex.Persistence.Mongo;
+using Apex.Protocol;
+using Apex.Routing;
+using Apex.Server;
+using Apex.Sessions;
+using Apex.Time;
+using Apex.Transport.Tcp;
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 卡牌 + SLG 真实业务基准。
@@ -60,7 +60,7 @@ internal static class Program
             return 0;
         }
 
-        Console.WriteLine("== NexTs 卡牌+SLG 基准 ==");
+        Console.WriteLine("== Apex 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
         Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
 
@@ -480,7 +480,7 @@ internal sealed class BenchConfig
     public int Seconds { get; private init; } = 60;
     public int Warmup { get; private init; } = 10;
     public string? Mongo { get; private init; }
-    public string Database { get; private init; } = "nexts_bench";
+    public string Database { get; private init; } = "apex_bench";
     public bool Partitioned { get; private init; }
     public int MongoPool { get; private init; } = 200;
 

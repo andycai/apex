@@ -2,7 +2,7 @@
 using Next.Server.Config;
 #endif
 
-namespace NexTs.Bench;
+namespace Apex.Bench;
 
 /// <summary>
 /// 道具目录：优先用真实 Luban 表（背包/道具/任务），没有就用合成目录。
