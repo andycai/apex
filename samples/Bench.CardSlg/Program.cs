@@ -50,6 +50,9 @@ internal static class Program
         if (cfg.ConnBench > 0)
             return await ConnBench.RunAsync(cfg.ConnBench, cfg.ConnHold).ConfigureAwait(false) ? 0 : 1;
 
+        if (cfg.BattleBench > 0)
+            return await BattleBench.RunAsync(cfg.BattleBench, cfg.BattleUnits).ConfigureAwait(false) ? 0 : 1;
+
         Console.WriteLine("== NexTs 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
         Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
@@ -470,6 +473,12 @@ internal sealed class BenchConfig
     /// <summary>连接数标定里保持连接的秒数。</summary>
     public int ConnHold { get; private init; } = 10;
 
+    /// <summary>大于 0 时只跑单场战斗重算基准（轮数）。判据：p99 &lt; 5ms。</summary>
+    public int BattleBench { get; private init; }
+
+    /// <summary>战斗基准里的单位数（一半对一半）。</summary>
+    public int BattleUnits { get; private init; } = 12;
+
     public static BenchConfig Parse(string[] args)
     {
         var cfg = new BenchConfig();
@@ -496,6 +505,8 @@ internal sealed class BenchConfig
                 case "--outbox": cfg = cfg.With(outbox: true); break;
                 case "--conn-bench": cfg = cfg.With(connBench: int.Parse(Value())); break;
                 case "--conn-hold": cfg = cfg.With(connHold: int.Parse(Value())); break;
+                case "--battle-bench": cfg = cfg.With(battleBench: int.Parse(Value())); break;
+                case "--battle-units": cfg = cfg.With(battleUnits: int.Parse(Value())); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -508,7 +519,8 @@ internal sealed class BenchConfig
         int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
         bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null,
         int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null,
-        bool? outbox = null, int? connBench = null, int? connHold = null)
+        bool? outbox = null, int? connBench = null, int? connHold = null,
+        int? battleBench = null, int? battleUnits = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -529,6 +541,8 @@ internal sealed class BenchConfig
             Outbox = outbox ?? Outbox,
             ConnBench = connBench ?? ConnBench,
             ConnHold = connHold ?? ConnHold,
+            BattleBench = battleBench ?? BattleBench,
+            BattleUnits = battleUnits ?? BattleUnits,
         };
 }
 

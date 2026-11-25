@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    战斗内核。这份源码要同时被两处编译：Unity 的 Game.HotUpdate（客户端）与
+    nexts 的服务端工程。所以目标框架刻意压到 netstandard2.1 —— 那是 Unity 2021.3+
+    能直接吃的最低公共面，一旦有人在这里写了 Int128 / Math.BigMul(long,long) /
+    ArgumentOutOfRangeException.ThrowIfNegative 这类 net6+ 才有 API，会在 Unity 侧
+    编译失败，而在服务端侧编译通过。把约束交给编译器，比交给纪律可靠。
+
+    零 PackageReference、零 ProjectReference 是硬约束，不是风格偏好：
+    多一个依赖，Unity 侧就多一个必须能进 IL2CPP 的程序集。
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <!--
+      不开 GenerateDocumentationFile：它会逼每个 operator == / Equals 都写 XML 注释，
+      注释就会变成 noise 而不再解释任何东西。这个工程的「为什么」写在类和关键方法的
+      注释里，约束靠 tools/check_arch.py 的规则守，不靠编译器提醒。
+    -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Deterministic=true 只影响编译器输出的字节，不影响运行期；两件事都要。 -->
+    <Deterministic>true</Deterministic>
+    <RootNamespace>NextBattle</RootNamespace>
+  </PropertyGroup>
+
+</Project>

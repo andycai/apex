@@ -21,6 +21,7 @@
     <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
     <ProjectReference Include="../Demo.Server/Demo.Server.csproj" />
     <ProjectReference Include="../../src/NexTs.Timers/NexTs.Timers.csproj" />
+    <ProjectReference Include="../../src/NextBattle.Core/NextBattle.Core.csproj" />
   </ItemGroup>
 
   <!--
