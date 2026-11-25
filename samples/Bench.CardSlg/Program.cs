@@ -41,6 +41,9 @@ internal static class Program
         if (cfg.TimerBench > 0)
             return await TimerBench.RunAsync(cfg.TimerBench, cfg.TimerSpread).ConfigureAwait(false) ? 0 : 1;
 
+        if (cfg.PushBench > 0)
+            return await PushBench.RunAsync(cfg.PushMembers, cfg.PushBench, cfg.PushRate).ConfigureAwait(false) ? 0 : 1;
+
         Console.WriteLine("== NexTs 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
         Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
@@ -401,6 +404,13 @@ internal sealed class BenchConfig
 
     public int TimerSpread { get; private init; } = 10;
 
+    /// <summary>大于 0 时只跑推送分组基准（秒）。判据：200 人组 1 万帧/s、p99 &lt; 10ms。</summary>
+    public int PushBench { get; private init; }
+
+    public int PushMembers { get; private init; } = 200;
+
+    public int PushRate { get; private init; } = 50;
+
     public static BenchConfig Parse(string[] args)
     {
         var cfg = new BenchConfig();
@@ -420,6 +430,9 @@ internal sealed class BenchConfig
                 case "--mongo-pool": cfg = cfg.With(mongoPool: int.Parse(Value())); break;
                 case "--timer-bench": cfg = cfg.With(timerBench: int.Parse(Value())); break;
                 case "--timer-spread": cfg = cfg.With(timerSpread: int.Parse(Value())); break;
+                case "--push-bench": cfg = cfg.With(pushBench: int.Parse(Value())); break;
+                case "--push-members": cfg = cfg.With(pushMembers: int.Parse(Value())); break;
+                case "--push-rate": cfg = cfg.With(pushRate: int.Parse(Value())); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -430,7 +443,8 @@ internal sealed class BenchConfig
 
     private BenchConfig With(int? actors = null, int? connections = null, int? rate = null,
         int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
-        bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null)
+        bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null,
+        int? pushBench = null, int? pushMembers = null, int? pushRate = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -444,6 +458,9 @@ internal sealed class BenchConfig
             MongoPool = mongoPool ?? MongoPool,
             TimerBench = timerBench ?? TimerBench,
             TimerSpread = timerSpread ?? TimerSpread,
+            PushBench = pushBench ?? PushBench,
+            PushMembers = pushMembers ?? PushMembers,
+            PushRate = pushRate ?? PushRate,
         };
 }
 

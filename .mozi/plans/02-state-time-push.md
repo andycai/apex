@@ -33,7 +33,7 @@
 | 8 | 每帧分配 < 200 B | `scripts/alloc.sh` |
 | 9 | `FrameFlags.Compressed` 要么真实现、要么删掉 | 代码里不存在"预留但未实现"的位 |
 
-**判据进度（截至 #6 完成）**：✅ 1、2（`0.74 KB/actor/5s`、`0.30 MB/s`）· ✅ 3（10 万条零丢失、p99 19.8ms）· ✅ 4（`[69]` "重启后从存储恢复定时器"；把计划里的 `state.timers` 读作 `actor_timers` 集合）· ✅ 5（`[69]` "定时器走 OnTimerAsync 而不是业务的未知消息分支"——投递进邮箱即与业务消息串行）· ⬜ 6、7、8、9（#7 与 #11–#14 未开工）。
+**判据进度（截至 #7 完成）**：✅ 1、2（`0.74 KB/actor/5s`、`0.30 MB/s`）· ✅ 3（10 万条零丢失、p99 19.8ms）· ✅ 4（`[69]` "重启后从存储恢复定时器"；把计划里的 `state.timers` 读作 `actor_timers` 集合）· ✅ 5（`[69]` "定时器走 OnTimerAsync 而不是业务的未知消息分支"——投递进邮箱即与业务消息串行）· ✅ 6（`--push-bench 20 --push-members 200 --push-rate 50`：10,000 帧/s、p99 1.59ms、零掉帧；慢连接隔离由 `[70]` 断言）· ⬜ 7、8、9（#11–#14 未开工）。
 
 ---
 
@@ -139,6 +139,25 @@ CancelAsync(string timerId)
 - 广播时 payload **只编码一次**，多连接共享同一段 buffer（配合 3.4 的 `ArrayPool`）。
 - 每连接一次 flush 合并写：把 N 个帧拼进一个 `IBufferWriter` 再一次性 `SendAsync`。
 - 慢订阅者隔离：靠已有的 `SendTimeout=10s` + 慢消费者踢除机制（`Session.SendBytesAsync` 已有），广播路径要保证一个卡死的连接**不阻塞**其余 199 人。
+
+**实施记录（已完成，偏离计划四处）**
+
+| 计划原文 | 实际做法 | 理由 |
+|---|---|---|
+| 组名抄 MagicOnion 的 `"{Service}/{Method}/{group}"` | `PushChannel` 是 `record struct`，形如 `"guild:9001"`，命名空间白名单在**构造期**校验 | MagicOnion 那个分段是给 Hub 方法级组用的（同一个 Hub 下按方法分组）；这里的维度是业务（公会/联盟/服/频道），多一层 `Service/Method` 只会让组名跟着代码重构漂移。错拼命名空间会在构造时抛，而不是表现为「广播给 0 个人」 |
+| 拼进 `IBufferWriter` 再一次性 `SendAsync` | `OutboundQueue` 从 `ArrayPool<byte>.Shared` 租一块 `PushBatchBytes`（16 KB），把队列里攒的帧**拷**进去，再一次 `SendRawAsync` | `IConnection.SendAsync` 只吃 `ReadOnlyMemory<byte>`，`IBufferWriter` 传不下去；拷贝这一次换来的是「一次 syscall 发 N 帧」，200 人组时省掉的是 200×(N−1) 次写 |
+| 慢订阅者靠 `SendTimeout` 踢除 | **有界队列 + 计数掉帧**（`PushResult(Members, Accepted, Dropped)`），踢除仍保留但不再是隔离手段 | 被踢之前卡死的连接照样吃掉队列里的前 9 帧，而后「踢除」是一次性事件：业务侧既看不到「这段时间丢了什么」，也拿不到补发依据。三个数分开还有第二个用途：「组是空的」与「队列满了」处置完全不同，只回「送给了几个人」无法区分 |
+| （未写）订阅表主键 | 存 `Session` 而不是 `uid`，`_bySession` 用 `ReferenceEqualityComparer` | 存 uid 会让 30 人在线时做 200 次查找、170 次落空，而且成员表会变成业务花名册的第二份副本（花名册变了它不知道） |
+
+**为什么用 `BoundedChannelFullMode.Wait` 而不是 `DropWrite`**：`DropWrite` 的 `TryWrite` 恒返回 `true`，调用方永远拿不到「这一帧已经丢了」——掉帧计数会恒为 0，正是本轮修掉的同类缺陷（指标好看、事件不来）。
+
+**实测（`--push-bench 20 --push-members 200 --push-rate 50`，回环 TCP）**：广播 1000 次 / 收件人合计 200,000（= 1000×200，中途无人离组）/ 入队 200,000 / **零掉帧**；广播耗时 p50 0.19ms、**p99 1.59ms**、max 9.43ms；实际 9,999 帧/s。判据 `p99 < 10ms` 通过。
+
+**基准自身抓到的一个失真**：200 个连接都没走认证，而 `UnauthenticatedTimeout` 默认 15s，跑到第 15 秒全员被扫掉 → 后 25% 的广播发给 0 人，p99 与掉帧率一起变好看（首次跑出的是「p99 1.46ms、零掉帧、7,490 帧/s」，看起来达标）。已把基准的 `UnauthenticatedTimeout` 放到 30 分钟，并加断言「收件人合计 == 广播次数 × 人数」——**这个断言比 p99 更能发现同类失真**。
+
+**语义边界**：广播 = 尽力而为（`Accepted` 是「进了队列」不是「对端收到了」）。要确认送达的业务走 RPC，别在推送路径上加一次 ack（那是把弱网问题搬进热路径）。
+
+**文件**：`src/NexTs.Core/Push/`（`PushChannel.cs` 76 行、`PushGroups.cs`、`PushBroadcaster.cs`）· `src/NexTs.Core/Sessions/OutboundQueue.cs` · `Session.cs`（`SendRawAsync` + `PushError` 事件）· `ServerHost.cs`（`Push`/`Broadcaster` 属性 + `Detach` 里 `Push.RemoveAll`）· `NexTsTelemetry.PushDropped` 计数仪 · `tests/NexTs.SelfTest/SelfTestPush.cs`（14 条 `[70]`）· `samples/Bench.CardSlg/PushBench.cs`。
 
 ### 3.4 #11–#14 Session 热路径（M，1 周，四项必须同批）
 

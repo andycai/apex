@@ -55,6 +55,11 @@ public sealed class Session
     /// 于是一条死连接能拖住整台服务器的推送。
     /// </summary>
     private readonly TimeSpan _sendTimeout;
+    /// <summary>出站推送队列的容量（帧数）；0 = 不建队列（该连接的推送直发）。</summary>
+    private readonly int _pushQueueCapacity;
+    /// <summary>一次合并写的字节上限。</summary>
+    private readonly int _pushBatchBytes;
+    private OutboundQueue? _pushQueue;
     private readonly ConcurrentDictionary<string, object> _state = new();
     private readonly double _ratePerSecond;
     private readonly double _burst;
@@ -126,6 +131,15 @@ public sealed class Session
 
     public event Action<Session, Exception>? HandlerError;
 
+    /// <summary>
+    /// 推送抽水循环失败（连接已写不动）。与 <see cref="HandlerError"/> 分开：
+    /// 后者是「某条消息的业务代码抛了」，可以重试；本事件是「这条连接发不出去」，
+    /// 处置是踢掉它，混在一起会让告警分不清是代码 bug 还是网络问题。
+    /// </summary>
+    public event Action<Session, Exception>? PushError;
+
+    internal void ReportPushError(Exception error) => PushError?.Invoke(this, error);
+
     /// <summary>入站队列溢出：对端发得比处理快。宿主应该报错并断链，而不是让队列无限长。</summary>
     public event Action<Session, SessionOverflowReason>? Overflow;
 
@@ -157,7 +171,9 @@ public sealed class Session
         int inboundCapacity,
         long inboundQueueBytes = 8L * 1024 * 1024,
         double messagesPerSecond = 0,
-        int messageBurst = 0)
+        int messageBurst = 0,
+        int pushQueueCapacity = 0,
+        int pushBatchBytes = 16 * 1024)
     {
         Server = server;
         _connection = connection;
@@ -171,6 +187,8 @@ public sealed class Session
         // 读与写用同一把尺子：连接承载不了的长度，既不该发出去，也不该被接进来。
         _maxFrameSize = Math.Min(maxFrameSize, connection.MaxFrameSize);
         _assembler = new FrameAssembler(_maxFrameSize);
+        _pushQueueCapacity = pushQueueCapacity;
+        _pushBatchBytes = pushBatchBytes;
         _ratePerSecond = messagesPerSecond;
         _burst = messageBurst > 0 ? messageBurst : Math.Max(1, (int)messagesPerSecond);
         _tokens = _burst;
@@ -251,6 +269,7 @@ public sealed class Session
     internal void Complete()
     {
         _inbound.Writer.TryComplete();
+        _pushQueue?.Complete();
         _rpc.Dispose();
     }
 
@@ -343,8 +362,14 @@ public sealed class Session
     public bool HasPermission(string permission) =>
         !string.IsNullOrEmpty(permission) && _permissions.ContainsKey(permission);
 
+    /// <summary>写入侧的帧长度上限（本连接与 ServerOptions 取小者）。广播方编码一次时用它。</summary>
+    internal int MaxFrameSize => _maxFrameSize;
+
+    /// <summary>出站推送队列；未启用时为 null。</summary>
+    internal OutboundQueue? PushQueue => _pushQueue;
+
     public ValueTask SendFrameAsync(Frame frame, CancellationToken ct = default)
-        => SendBytesAsync(FrameCodec.ToArray(frame, _maxFrameSize), ct);
+        => SendRawAsync(FrameCodec.ToArray(frame, _maxFrameSize), ct);
 
     /// <summary>发一帧已经编码好的字节（去重命中时直接回放原帧，不重新序列化）。</summary>
     internal ValueTask SendEncodedAsync(byte[] encodedFrame, CancellationToken ct = default)
@@ -354,14 +379,48 @@ public sealed class Session
         if (encodedFrame.Length > _maxFrameSize)
             throw new InvalidOperationException(
                 $"回放的帧超过长度上限：帧 {encodedFrame.Length} 字节，上限 {_maxFrameSize} 字节");
-        return SendBytesAsync(encodedFrame, ct);
+        return SendRawAsync(encodedFrame, ct);
+    }
+
+    /// <summary>
+    /// 把一帧已编码的字节排进本连接的推送队列，<b>不等待真正写出去</b>。
+    /// <para>
+    /// 只给广播用（<c>NexTs.Push.PushBroadcaster</c>）。RPC 响应、错误回包仍然走
+    /// <see cref="SendFrameAsync"/> 直发：那些是「有人在等」的帧，丢一帧就是调用方挂死，
+    /// 而推送丢一帧只是少刷一次，下一次状态全量会补上。
+    /// </para>
+    /// <para>
+    /// 返回 <c>false</c> = 队列满，本帧被丢弃（已计入 <c>nexts.push.dropped</c>）。
+    /// </para>
+    /// </summary>
+    internal bool TryEnqueuePush(byte[] encodedFrame)
+    {
+        if (encodedFrame.Length > _maxFrameSize)
+            throw new InvalidOperationException(
+                $"推送帧超过长度上限：帧 {encodedFrame.Length} 字节，上限 {_maxFrameSize} 字节");
+        var queue = _pushQueue;
+        if (queue is null)
+        {
+            // 每条连接一条队列而不是共用：共用队列会让所有玩家的推送互相充当对方的队头。
+            var created = new OutboundQueue(this, _pushQueueCapacity, _pushBatchBytes);
+            queue = Interlocked.CompareExchange(ref _pushQueue, created, null) ?? created;
+            if (!ReferenceEquals(queue, created)) created.Complete();
+        }
+
+        return queue.TryEnqueue(encodedFrame);
     }
 
     /// <summary>
     /// 把字节交给传输，并给「交给」这件事一个自己的截止时间。
     /// 超时不是「这帧慢」而是「这个对端死了」：断开它，而不是让调用方永远等下去。
     /// </summary>
-    private async ValueTask SendBytesAsync(byte[] bytes, CancellationToken ct)
+    private ValueTask SendBytesAsync(byte[] bytes, CancellationToken ct) => SendRawAsync(bytes, ct);
+
+    /// <summary>
+    /// 直发一段字节。可以是一帧，也可以是若干帧拼起来的批（出站队列的合并写）。
+    /// 长度上限由调用方保证：帧级上限是 <see cref="MaxFrameSize"/>，批级上限由队列控制。
+    /// </summary>
+    internal async ValueTask SendRawAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct)
     {
         using var timeout = _sendTimeout > TimeSpan.Zero
             ? CancellationTokenSource.CreateLinkedTokenSource(ct)

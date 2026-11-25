@@ -63,6 +63,10 @@ public static class NexTsTelemetry
         Meter.CreateCounter<long>("nexts.session.slow_consumer", unit: "{session}",
             description: "因发送队列堵塞被断开的连接数");
 
+    public static readonly Counter<long> PushDropped =
+        Meter.CreateCounter<long>("nexts.push.dropped", unit: "{frame}",
+            description: "出站推送队列满而被丢弃的帧数（连接还在，只是跟不上）");
+
     /// <summary>开一条 handler 跟踪。没有监听者时返回 null，调用方必须判空。</summary>
     public static Activity? StartHandler(int msgId, long uid)
     {

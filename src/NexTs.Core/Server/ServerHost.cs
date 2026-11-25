@@ -3,6 +3,7 @@ using NexTs.Actors;
 using NexTs.Diagnostics;
 using NexTs.HotReload;
 using NexTs.Protocol;
+using NexTs.Push;
 using NexTs.Routing;
 using NexTs.Rpc;
 using NexTs.Sessions;
@@ -49,6 +50,23 @@ public sealed class ServerOptions
 
     /// <summary>同时在线连接上限；超过直接拒连。</summary>
     public int MaxConnections { get; init; } = 1024;
+
+    /// <summary>
+    /// 每条连接的出站推送队列容量（帧数）。<see cref="TimeSpan.Zero"/> 无关——这是帧数不是时长。
+    /// <para>
+    /// 256 帧 ≈ 200 人联盟广播频率下几秒的积压量：短时抖动（GC、切网）吸收得下，
+    /// 真正卡死的连接几秒内就会开始丢帧并出现在 <c>nexts.push.dropped</c> 上。
+    /// 调大会把“掉帧”换成“内存”，并不会让卡死的连接恢复。
+    /// </para>
+    /// </summary>
+    public int PushQueueCapacity { get; init; } = 256;
+
+    /// <summary>
+    /// 一次合并写的字节上限。放队列里攒的帧拼进同一段 buffer 再一次 <c>SendAsync</c>。
+    /// 太小（等于单帧）就退化成每帧一次系统调用；太大则小消息的投递延迟变长。
+    /// 16 KB 大约相当于几十条典型状态推送。
+    /// </summary>
+    public int PushBatchBytes { get; init; } = 16 * 1024;
 
     /// <summary>
     /// 连接必须在这么久之内完成认证，否则断开并归还名额。<see cref="TimeSpan.Zero"/> = 关闭。
@@ -236,6 +254,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// <summary>uid -> 当前连接，用于推送与断线重连。</summary>
     public PlayerSessionRegistry Players { get; }
 
+    /// <summary>进程内推送分组的订阅表（guild / alliance / zone / channel）。</summary>
+    public PushGroups Push { get; }
+
+    /// <summary>向推送组广播。编码一次、多连接共享。</summary>
+    public PushBroadcaster Broadcaster { get; }
+
     /// <summary>
     /// 组装期服务表。生成器按 handler / 热更模块的构造参数从这里取依赖，
     /// 所以「这条消息需要什么」写在构造函数签名上，而不是藏在对 <see cref="Session"/> 的调用里。
@@ -281,6 +305,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _transport = transport;
         _options = options ?? new ServerOptions();
         Players = new PlayerSessionRegistry(_options.Clock);
+        Push = new PushGroups();
+        if (_options.PushQueueCapacity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "PushQueueCapacity 必须为正数");
+        if (_options.PushBatchBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "PushBatchBytes 必须为正数");
         if (_options.InboundQueueCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "InboundQueueCapacity 必须为正数");
         if (_options.MaxConnections <= 0)
@@ -305,6 +334,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
             : null;
         Router = new MessageRouter();
+        Broadcaster = new PushBroadcaster(Push, Serializers, _options.MaxFrameSize);
         // 只给 NodeId 时就当单节点集群：否则「配了本节点名却什么都没配」会被静默当成不判归属。
         var cluster = _options.ClusterNodes.Count > 0
             ? _options.ClusterNodes
@@ -498,8 +528,13 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 this, connection, Serializers, _options.Clock, ProcessAsync,
                 _options.MaxFrameSize, _options.RpcTimeout, _options.SendTimeout, _options.InboundQueueCapacity,
                 _options.InboundQueueBytes,
-                _options.MessagesPerSecondPerConnection, _options.MessageBurst);
+                _options.MessagesPerSecondPerConnection, _options.MessageBurst,
+                _options.PushQueueCapacity, _options.PushBatchBytes);
             session.HandlerError += (_, ex) => Error?.Invoke(ex);
+            // 推送抽水失败与业务异常分开报：前者是“连接写不动了”，后者是“代码抛了”。
+            // 两者都上错误通道，但文本不同——告警分得清是网络还是 bug。
+            session.PushError += (s, ex) =>
+                Error?.Invoke(new IOException($"连接 {s.Id} 推送写出失败：{ex.Message}", ex));
             session.Overflow += (s, reason) =>
             {
                 // 必须走 Detach：只从字典里删掉会漏掉 uid 解绑，注册表里留着一个永远不会断的会话
@@ -581,6 +616,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _metrics.ConnectionClosed();
         if (session.UserId != 0)
             Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接
+        // 订阅表存的是连接，所以断连必须把它从所有组里摘掉。漏了的话这个 Session
+        // 会活在组里直到进程重启：广播照常往一排死连接上写，而新登录的同一个人
+        // 收不到——因为组里只有旧连接。
+        Push.RemoveAll(session);
         session.Complete();
     }
 
