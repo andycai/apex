@@ -240,6 +240,10 @@ internal static class Program
             MessagePermissions = new Dictionary<int, string>
             {
                 [MsgIds.BroadcastNotify] = DemoAuth.AdminPermission,
+                // 运维动作：踢人 = 影响别人能不能玩，普通玩家发出来就是越权。
+                // 幂等键与审计都在下面，这两条消息的每一下都会被记下来。
+                [MsgIds.AdminKickUserReq] = DemoAuth.AdminPermission,
+                [MsgIds.AdminKickDeviceReq] = DemoAuth.AdminPermission,
             },
             // 顶号只发给真在服务的那条：主自测里同一个账号会故意在多条连接上并发压同一个
             // actor（[4] 那几条），打开会把它们互相踢掉，判据就变成在测错误的东西。
@@ -307,6 +311,9 @@ internal static class Program
         // ② 宿主自有服务：框架不认识、但 handler / 热更模块构造参数点名的东西。
         //    必须在这里显式给出——生成器按类型 Require，缺一个就在这里抛，不会等到第一条消息。
         server.Services.Add(new HotEcho(increment: 3));
+        // 运维动作的装配点：AdminOps 把「断连接」与「作废票」绑在一起。
+        // 不装它会回 503，而不是静默成功——静默成功会让运维以为人已经踢了。
+        server.Services.Add(new AdminOps(server, DemoAuth.Tokens, SystemClock.Instance));
         // 战斗录像：生产必须落库——录像丢了，将来的申诉就再也还原不出当时的战斗。
         // 演示环境没有 Mongo 时退回内存，并在启动时明说（不说的后果是
         // 「以为有录像、申诉时发现什么都没有」）。

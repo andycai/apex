@@ -67,7 +67,11 @@
     "BattleStartReq": 18015,
     "BattleStartRes": 18016,
     "BattleReportReq": 18017,
-    "BattleReportRes": 18018
+    "BattleReportRes": 18018,
+    "AdminKickUserReq": 18019,
+    "AdminKickUserRes": 18020,
+    "AdminKickDeviceReq": 18021,
+    "AdminKickDeviceRes": 18022
   },
   "kinds": {
     "C2G_LoginRequest": {
@@ -163,6 +167,28 @@
       "resp": "BattleReportRes"
     },
     "BattleReportRes": {
+      "kind": "rpc_resp"
+    },
+    "AdminKickUserReq": {
+      "kind": "rpc_req",
+      "resp": "AdminKickUserRes",
+      "quota": {
+        "perSecond": 1,
+        "burst": 2
+      }
+    },
+    "AdminKickUserRes": {
+      "kind": "rpc_resp"
+    },
+    "AdminKickDeviceReq": {
+      "kind": "rpc_req",
+      "resp": "AdminKickDeviceRes",
+      "quota": {
+        "perSecond": 1,
+        "burst": 2
+      }
+    },
+    "AdminKickDeviceRes": {
       "kind": "rpc_resp"
     }
   },

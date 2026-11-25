@@ -219,3 +219,27 @@ message BattleReportRes {
   uint64 server_hash = 3;   // 不一致时把服务端的答案原样给出，便于定位是数值还是规则漂移
   int64  coins       = 4;   // 权威奖励，只有 accepted 才有
 }
+
+// ── 运营管理（需要 admin 权限；守卫在 ServerHost 的 MessagePermissions 闸门里） ──
+// 为什么走帧协议而不是只留进程内 API：线上出事时运维手上只有游戏服进程，
+// 「停服改配置再起来」不是止血手段。但这类消息一暴露给客户端就在攻击面上，
+// 所以它们必须：① 显式声明所需权限 ② 单独配额 ③ 全部进审计。
+message AdminKickUserReq {
+  int64  target_uid = 1;
+  string reason     = 2;   // 进审计，用来回答「当时为什么踢他」
+}
+
+message AdminKickUserRes {
+  int32 code   = 1;
+  int32 kicked = 2;   // 0 表示此人此刻不在线（不是错误）
+}
+
+message AdminKickDeviceReq {
+  int64  target_uid = 1;
+  string device_id  = 2;   // 客户端自报的标识，所以只能踢「自报是这个值的连接」
+}
+
+message AdminKickDeviceRes {
+  int32 code   = 1;
+  int32 kicked = 2;
+}

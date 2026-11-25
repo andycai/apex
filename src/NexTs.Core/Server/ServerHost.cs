@@ -684,6 +684,36 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     }
 
     /// <summary>
+    /// 把某个账号在线的那条连接断掉（强制下线）。
+    /// </summary>
+    /// <remarks>
+    /// 注意它**不是封号**：断掉之后客户端拿票或密码重新登录就会立刻回来。
+    /// 真正的封禁需要在登录路径上判一个账号级状态（且要落库），这里只负责「现在请他下线」。
+    /// 与 <see cref="KickDeviceAsync"/> 一样，配套要用
+    /// <see cref="Security.TokenRevocations.RevokeIssuedBefore"/> 把存量票作废，否则票没过期就白断。
+    /// </remarks>
+    /// <returns>被断开的连接数（0 表示这人此刻不在线）。</returns>
+    public async Task<int> KickUserAsync(long uid, long operatorUid = 0, string reason = "被运维强制下线",
+        CancellationToken ct = default)
+    {
+        if (uid <= 0) throw new ArgumentOutOfRangeException(nameof(uid), "uid 必须为正数");
+        if (operatorUid < 0) throw new ArgumentOutOfRangeException(nameof(operatorUid), "操作者 uid 不能为负");
+        if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("原因不能为空白", nameof(reason));
+
+        var kicked = 0;
+        foreach (var session in _sessions.Values)
+        {
+            if (session.UserId != uid) continue;
+            await KickSessionAsync(session, uid, reason).ConfigureAwait(false);
+            kicked++;
+        }
+
+        await Audit.WriteAsync("kick.user", operatorUid, uid, null, $"{reason}；断开 {kicked} 条连接", ct)
+            .ConfigureAwait(false);
+        return kicked;
+    }
+
+    /// <summary>
     /// 关掉一条会话并记账。先摘字典再关连接：只关连接不摘的话，
     /// 在下一次 Detach 之前它仍然能通过鉴权、仍然在 Players 里被找到。
     /// </summary>

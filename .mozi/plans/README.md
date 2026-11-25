@@ -96,9 +96,10 @@ Lane B 第 4–6 周排的是 02#6 定时器 → 02#7 推送。**若卡牌部分
 | 04 | 战斗黄金向量（跨平台钉住点） | ✅ 框架侧 | `src/NextBattle.Core/BattleVectors.cs` 6 条固定向量 + `battle-vectors.gold.txt`；`verify.sh` **7/7 步**逐字节 `diff`（规则改动必须升 `BattleSetup.Version` 并同步 gold） |
 | 04 | 跨仓版本边界 #8 | 🟡 框架侧 | 根 `Directory.Build.props` 单一版本源 + 分析器进 `analyzers/dotnet/cs`；`scripts/pack.sh` 出 **13 个包**并只用 nupkg 编临时工程跑通（`AddCoinsReq=18004`、拓扑、战斗摘要全对）。**业务仓未换** |
 | 04 | 战斗录像与回放 | ✅ | `BattleRecording`/`BattleReplay` 在战斗内核（客户端也能读同一份格式）；`MongoBattleRecordingSink` 带 30 天 TTL；`[79]` 37 条，含「不一致的录像同样留存，重算后仍对不上」 |
+| 04 | 运维管理消息 | ✅ | `AdminKickUserReq`/`AdminKickDeviceReq` 带 `admin` 权限闸 + 配额 + 全量审计；`AdminOps` 把「作废票」与「断连接」绑成一个动作；`[83]` 20 条 |
 | 04 | 三平台哈希 / IL2CPP | ⬜ | 未开工（黄金向量已备好，需 Unity 环境） |
 
-提交：`d3cbfcf`（Plan 01）· `a713b4e`（#5）· `12cfce4`（#6）· `aafbc23`（#7）· `15d34e8`（脚本日志行修复）· `e30c4ac`（#11 + 基准测量修复）· `11d63ae`（#12–#14）· `bedc1d7`（#16）· `6bb6d02`（落库失败汇总）· `3bc5588`（Plan 03 #9）· `ea41f25`（#10 `IdemToken`）· `6ed7844`（#15 outbox）· `0bda3ff`（连接标定）· `25cf243`（慢盘注入）· `0f2843c`（战斗内核）· `f268bb6`（战斗上报协议）· `d3ba06e`（跨服战）· `00d7293`（安全补强）· `1a8ad10`（黄金向量 + 跨仓打包）· 本次（战斗录像与回放）。
+提交：`d3cbfcf`（Plan 01）· `a713b4e`（#5）· `12cfce4`（#6）· `aafbc23`（#7）· `15d34e8`（脚本日志行修复）· `e30c4ac`（#11 + 基准测量修复）· `11d63ae`（#12–#14）· `bedc1d7`（#16）· `6bb6d02`（落库失败汇总）· `3bc5588`（Plan 03 #9）· `ea41f25`（#10 `IdemToken`）· `6ed7844`（#15 outbox）· `0bda3ff`（连接标定）· `25cf243`（慢盘注入）· `0f2843c`（战斗内核）· `f268bb6`（战斗上报协议）· `d3ba06e`（跨服战）· `00d7293`（安全补强）· `1a8ad10`（黄金向量 + 跨仓打包）· `a0cca93`（战斗录像与回放）· 本次（运维管理消息）。
 
 > **测量史警告**：`alloc.sh` / `--load` 在本次修好之前，量的一直是**未认证拒绝路径**（`--serve` 打的是 `账号:密码`，`--load` 却当 ticket 用，登录回 `Error=TokenExpired` 而客户端只看 `RequestId` 就当作成功）。历史上所有 `760 B/帧`、`34 万 msg/s` 作废。现在 `alloc.sh` 会把「被限速」「被认证闸门拒掉」都当硬失败退出。
 
