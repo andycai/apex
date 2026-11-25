@@ -51,6 +51,24 @@
   时间源规则的豁免前缀加 `src/Apex.Persistence.MySql/`（适配器要写 `updated_at` / `due_at`，
   那是对外可见的数据而非框架判定）。
 
+## 批量写被中断时的契约（本适配器收紧的那一条）
+
+`IPartitionedStateBatchWriter` 允许部分成功，但没说「写到一半连不上库」算什么。
+Mongo 侧 unordered bulk 在传输中断时整批抛，已经写进去的那几条随之丢失；调用方看到
+「整批失败」会重放，而已落库的那笔重放就是二次扣款。MySQL 侧因此**先记进度再抛**：
+
+- 已完成的 outcome **原样返回**（成功的那几条就是成功）；
+- 当前失败的那条与没跑到的显式标 `Failure`——**绝不留 `default(StateWriteOutcome)`**，
+  它的 `Error` 是 `null`，也就是「成功、版本 0」，留着等于谎报成功；
+- 只有两类中断走这条通道：驱动的 `MySqlException`（连接被踢、socket 关掉）与本适配器
+  自己的操作超时（`LinkedTimeout` 到点抛 `OperationCanceledException`）。**调用方的取消
+  原样冒出**，它不是「这批写不下去」，降级成 `Failure` 会让调用方以为这是可重试的竞争。
+- 为让「我方超时」与「调用方取消」分得清，连接串的命令超时比 `OperationTimeout` 多 1 秒，
+  保证 `LinkedTimeout` 的 CTS 稳定先到；否则两条计时同时到点，抛哪个类型的异常是随机的。
+
+判据是 `MySqlProbe.BatchUnderRowLockAsync`：行锁挡住第二条、第一条必须真的落库。
+**故障注入用行锁不用表锁**——表锁会让第一条就写不进去、进度恒为 0，断言在坏实现下也绿。
+
 ## 已知边界
 
 - **AOT 与 MySQL 同样互斥**：`MySqlAotGuard.Ensure()` 与 `MongoAotGuard` 同位置同语义，构造期直接抛
