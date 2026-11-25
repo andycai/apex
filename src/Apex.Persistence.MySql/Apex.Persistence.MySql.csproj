@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Apex.Persistence.MySql</RootNamespace>
+  </PropertyGroup>
+
+  <!-- 仓储实现必然依赖驱动：MySqlConnector 是纯托管的 ADO.NET 驱动（MIT），
+       不像 Connector/NET 那样拖一整棵 Oracle 依赖树。见 tools/check_arch.py 的
+       PACKAGE_WHITELIST：其余 src/ 工程出现 PackageReference 仍判红。 -->
+  <ItemGroup>
+    <PackageReference Include="MySqlConnector" Version="2.6.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Apex.Core/Apex.Core.csproj" />
+    <!-- 战斗录像适配器要实现 NextBattle.IBattleRecordingSink，与 Mongo 适配器同一取舍。 -->
+    <ProjectReference Include="../NextBattle.Core/NextBattle.Core.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,97 @@
+using MySqlConnector;
+
+namespace Apex.Persistence.MySql;
+
+/// <summary>
+/// MySQL 适配器的连接与表名约定。与 <c>MongoOptions</c> 一一对应，方便两个实现互相替换时只改一处。
+/// </summary>
+public sealed class MySqlOptions
+{
+    /// <summary>连接串。库必须在里面（<c>Database=</c>）：适配器不会自己 <c>USE</c>。</summary>
+    public string ConnectionString { get; init; } = "Server=127.0.0.1;Port=3306;User ID=root;Database=apex";
+
+    /// <summary>
+    /// 表名前缀，最终表名是 <c>{prefix}_state_{type}</c> / <c>{prefix}_partition</c> / …
+    /// 只允许 <c>[A-Za-z0-9_]</c>：表名不能参数化，只能靠白名单挡注入。
+    /// </summary>
+    public string TablePrefix { get; init; } = "apex";
+
+    /// <summary>
+    /// 单次操作超时。没有它，驱动在连不上/等元数据锁时会一直挂着，Actor 的落库永远不返回。
+    /// 同时用作 <c>ConnectionTimeout</c> 与 <c>DefaultCommandTimeout</c>。
+    /// </summary>
+    public TimeSpan OperationTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// 连接池上限。语义与 <c>MongoOptions.MaxConnectionPoolSize</c> 相同：上千个 Actor 同一轮 flush
+    /// 时，真正的解法是跨 Actor 合批，抬池只能缓解。
+    /// </summary>
+    public int MaxPoolSize { get; init; } = 100;
+}
+
+/// <summary>
+/// 连接串的唯一构造点。所有适配器都从这里拿连接串，避免「某个类忘了设超时」这种不对称。
+/// </summary>
+internal static class MySqlSession
+{
+    /// <summary>
+    /// <para>
+    /// <c>UseAffectedRows = true</c> 是本适配器**正确性的一部分**，不是调优项。
+    /// </para>
+    /// <para>
+    /// MySqlConnector 默认 <c>false</c>（等价于 MySQL 的 CLIENT_FOUND_ROWS）：一条没有实际改动数据的
+    /// <c>UPDATE</c> 也会报「1 行受影响」。而分区写入用
+    /// <c>INSERT … ON DUPLICATE KEY UPDATE … IF(version &lt;= @expected, …)</c> 做乐观锁，
+    /// 「版本对不上就一个字段都不改」正是冲突时发生的事——在 found-rows 语义下它会报 1，
+    /// 冲突被当成成功，静默丢写。改成 changed-rows 之后：插入 1、更新 2、什么都没改 0。
+    /// （MySQL 手册原话：<i>1 if the row is inserted as a new row, 2 if an existing row is updated,
+    /// and 0 if an existing row is set to its current values</i>。）
+    /// </para>
+    /// </summary>
+    internal static MySqlConnectionStringBuilder Builder(MySqlOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (string.IsNullOrWhiteSpace(options.ConnectionString))
+            throw new ArgumentException("MySqlOptions.ConnectionString 不能为空", nameof(options));
+
+        var builder = new MySqlConnectionStringBuilder(options.ConnectionString);
+        var seconds = (uint)Math.Max(1, (int)Math.Ceiling(options.OperationTimeout.TotalSeconds));
+        builder.ConnectionTimeout = seconds;
+        builder.DefaultCommandTimeout = seconds;
+        if (options.MaxPoolSize > 0) builder.MaximumPoolSize = (uint)options.MaxPoolSize;
+        builder.UseAffectedRows = true;
+        return builder;
+    }
+
+    internal static string ConnectionString(MySqlOptions options) => Builder(options).ConnectionString;
+
+    /// <summary>
+    /// 写进库的时间一律是 UTC，并且以 <see cref="DateTimeKind.Unspecified"/> 交给驱动：
+    /// MySQL 的 <c>DATETIME</c> 不存时区，驱动对 <c>Local</c> 的处理又随版本变化，
+    /// 显式去掉 Kind 才能保证「读回来的是什么就是什么」。读的时候反过来补上 Utc。
+    /// </summary>
+    internal static DateTime Utc(DateTimeOffset value) => Utc(value.UtcDateTime);
+
+    internal static DateTime Utc(DateTime value) => DateTime.SpecifyKind(
+        value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime(), DateTimeKind.Unspecified);
+
+    internal static DateTime UtcNow() => DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Unspecified);
+
+    /// <summary>
+    /// 读回来补上 Utc。注意返回的是 <see cref="DateTime"/>，而 <c>AuditEntry.AtUtc</c>、
+    /// <c>BattleRecording.RecordedAtUtc</c>、<c>TimerFired</c> 那边是 <see cref="DateTimeOffset"/>——
+    /// 类型边界不一样，调用点要显式包一层 <c>new DateTimeOffset(...)</c>，不能靠隐式转换糊过去。
+    /// </summary>
+    internal static DateTime AsUtc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
+
+    /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>
+    internal static CancellationTokenSource LinkedTimeout(CancellationToken ct, TimeSpan timeout)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        return cts;
+    }
+
+    internal static MySqlParameter Param(string name, MySqlDbType type, object? value)
+        => new(name, type) { Value = value ?? DBNull.Value };
+}

@@ -1,0 +1,188 @@
+using System.Data;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using Apex.Actors;
+using Apex.Persistence;
+using MySqlConnector;
+
+namespace Apex.Persistence.MySql;
+
+/// <summary>
+/// 单份状态的 MySQL 仓储：一个状态类型一张表，主键是 <see cref="StateKey.Value"/>。
+///
+/// <para>
+/// 与 <see cref="MongoStateRepository{TState}"/> 的对应关系逐个字段都对得上：
+/// <c>_id → id</c>、<c>state → body</c>、<c>version → version</c>、<c>updatedAt → updated_at</c>。
+/// 换库时业务代码一行不改，只换构造函数。
+/// </para>
+///
+/// <para>
+/// **快照格式是 UTF-8 JSON 字节，不是 MySQL 的 <c>JSON</c> 列类型**：<c>JSON</c> 列会被服务端
+/// 规范化（重排键、去空白、合并重复键），写进去的字节和读出来的字节不再相同，
+/// 「同一份状态两次序列化摘要一致」这种自测就失去了意义；而规范化还会静默吃掉重复键。
+/// 存 <c>MEDIUMBLOB</c> 则是一个字节都不动的快照，与内存仓储（存 <c>byte[]</c>）语义一致。
+/// </para>
+///
+/// <para>
+/// **状态类型必须是 <c>class, new()</c>**：与接口约束一致；<c>new()</c> 用于读不到行时返回
+/// <c>null</c> 而不是半初始化对象。
+/// </para>
+/// </summary>
+public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
+    where TState : class, new()
+{
+    private readonly string _connectionString;
+    private readonly string _table;
+    private readonly TimeSpan _operationTimeout;
+    private readonly JsonTypeInfo<TState>? _typeInfo;
+
+    /// <summary>表名，便于运维与探针断言。</summary>
+    public string Table => _table;
+
+    /// <summary>
+    /// <paramref name="tableName"/> 只用于「类型名不适合当表名」（泛型、或想和别的实现共表）的场合；
+    /// 传了也照样走 <see cref="MySqlSchema.Identifier"/> 的白名单。
+    /// </summary>
+    /// <param name="typeInfo">
+    /// Native AOT 宿主必须传：反射式 JSON 在 AOT 下被关掉，落库路径会抛
+    /// <c>Reflection-based serialization has been disabled</c>，表现为「所有经济操作提交失败」。
+    /// JIT 宿主可以留 <c>null</c> 走反射。
+    /// </param>
+    public MySqlStateRepository(MySqlOptions options, string? tableName = null,
+        JsonTypeInfo<TState>? typeInfo = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (typeInfo is null) MySqlAotGuard.Ensure();
+        _connectionString = MySqlSession.ConnectionString(options);
+        _table = tableName is null
+            ? MySqlSchema.StateTable(options, typeof(TState).Name)
+            : MySqlSchema.Identifier(tableName);
+        _operationTimeout = options.OperationTimeout;
+        _typeInfo = typeInfo;
+    }
+
+    /// <summary>建表。<b>必须在第一次 <see cref="LoadAsync"/> 之前调</b>：MySQL 不会像 Mongo 那样凭空造表。</summary>
+    public Task CreateSchemaAsync(CancellationToken ct = default)
+        => MySqlSchema.ExecuteAsync(_connectionString, MySqlSchema.StateDdl(_table), ct);
+
+    private byte[] Serialize(TState state)
+        => _typeInfo is null
+            ? JsonSerializer.SerializeToUtf8Bytes(state)
+            : JsonSerializer.SerializeToUtf8Bytes(state, _typeInfo);
+
+    public async Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
+    {
+        using var timeout = MySqlSession.LinkedTimeout(ct, _operationTimeout);
+        await using var conn = new MySqlConnection(_connectionString);
+        await conn.OpenAsync(timeout.Token).ConfigureAwait(false);
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT `body`, `version` FROM {MySqlSchema.Quote(_table)} WHERE `id` = @id";
+        cmd.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
+
+        await using var reader = await cmd.ExecuteReaderAsync(timeout.Token).ConfigureAwait(false);
+        if (!await reader.ReadAsync(timeout.Token).ConfigureAwait(false)) return null;
+
+        var bytes = (byte[])reader.GetValue(0);
+        var version = reader.GetInt64(1);
+        var state = _typeInfo is null
+            ? JsonSerializer.Deserialize<TState>(bytes)
+            : JsonSerializer.Deserialize(bytes, _typeInfo);
+
+        // 空快照（列 NOT NULL 但内容可以是 "null"）与「没有这行」是两件事：前者是坏数据，宁可炸
+        if (state is null)
+            throw new InvalidOperationException($"状态 {key} 在表 {_table} 中的快照是 JSON null，无法反序列化");
+
+        return new StateEnvelope<TState>(state, version);
+    }
+
+    public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        using var timeout = MySqlSession.LinkedTimeout(ct, _operationTimeout);
+        await using var conn = new MySqlConnection(_connectionString);
+        await conn.OpenAsync(timeout.Token).ConfigureAwait(false);
+
+        var next = expectedVersion + 1;
+        var body = Serialize(state);
+        var now = MySqlSession.UtcNow();
+
+        if (expectedVersion == 0)
+        {
+            // 首次写入：INSERT 撞主键就是「别人先建了这一行」，正好是冲突该有的结果。
+            await using var insert = conn.CreateCommand();
+            insert.CommandText = $"""
+                INSERT INTO {MySqlSchema.Quote(_table)} (`id`, `version`, `body`, `updated_at`)
+                VALUES (@id, @version, @body, @updated_at)
+                """;
+            insert.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
+            insert.Parameters.Add(MySqlSession.Param("@version", MySqlDbType.Int64, next));
+            insert.Parameters.Add(MySqlSession.Param("@body", MySqlDbType.MediumBlob, body));
+            insert.Parameters.Add(MySqlSession.Param("@updated_at", MySqlDbType.DateTime, now));
+
+            try
+            {
+                await insert.ExecuteNonQueryAsync(timeout.Token).ConfigureAwait(false);
+                return next;
+            }
+            catch (MySqlException ex) when (ex.Number == DuplicateEntry)
+            {
+                throw new StateConflictException(key, expectedVersion,
+                    await ReadVersionAsync(conn, key, timeout.Token).ConfigureAwait(false));
+            }
+        }
+
+        // 条件写：WHERE 带上版本，别人先写了就一行都不匹配，绝不覆盖。
+        // 连接串开了 UseAffectedRows=true，所以「匹配到但内容完全没变」不会伪装成成功。
+        await using var update = conn.CreateCommand();
+        update.CommandText = $"""
+            UPDATE {MySqlSchema.Quote(_table)}
+               SET `version` = @version, `body` = @body, `updated_at` = @updated_at
+             WHERE `id` = @id AND `version` = @expected
+            """;
+        update.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
+        update.Parameters.Add(MySqlSession.Param("@version", MySqlDbType.Int64, next));
+        update.Parameters.Add(MySqlSession.Param("@expected", MySqlDbType.Int64, expectedVersion));
+        update.Parameters.Add(MySqlSession.Param("@body", MySqlDbType.MediumBlob, body));
+        update.Parameters.Add(MySqlSession.Param("@updated_at", MySqlDbType.DateTime, now));
+
+        var affected = await update.ExecuteNonQueryAsync(timeout.Token).ConfigureAwait(false);
+        if (affected == 0)
+            throw new StateConflictException(key, expectedVersion,
+                await ReadVersionAsync(conn, key, timeout.Token).ConfigureAwait(false));
+
+        return next;
+    }
+
+    public async Task DeleteAsync(StateKey key, CancellationToken ct)
+    {
+        using var timeout = MySqlSession.LinkedTimeout(ct, _operationTimeout);
+        await using var conn = new MySqlConnection(_connectionString);
+        await conn.OpenAsync(timeout.Token).ConfigureAwait(false);
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"DELETE FROM {MySqlSchema.Quote(_table)} WHERE `id` = @id";
+        cmd.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
+        await cmd.ExecuteNonQueryAsync(timeout.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 冲突时回读真实版本，失败就报 -1（与 Mongo 实现同一约定：冲突异常的唯一用途是让上层重读后重试，
+    /// 只报 -1 等于把这条路堵死，报 0 则会和「行不存在」混淆）。
+    /// </summary>
+    private async Task<long> ReadVersionAsync(MySqlConnection conn, StateKey key, CancellationToken ct)
+    {
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT `version` FROM {MySqlSchema.Quote(_table)} WHERE `id` = @id";
+            cmd.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
+            var value = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            return value is null or DBNull ? 0 : Convert.ToInt64(value);
+        }
+        catch (Exception) { return -1; }
+    }
+
+    /// <summary>MySQL 错误码 1062：<c>ER_DUP_ENTRY</c>。</summary>
+    internal const int DuplicateEntry = 1062;
+}
