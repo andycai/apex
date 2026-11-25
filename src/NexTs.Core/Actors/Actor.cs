@@ -30,6 +30,20 @@ public interface IActor
     /// 继续用它服务等于拿一份来历不明的状态扣款。容器同样必须换掉实例。
     /// </summary>
     Exception? CommitError { get; }
+
+    /// <summary>
+    /// 后台落库失败。容器用它做汇总上报——不放进接口的话，容器只能靠反射或强制
+    /// 向下转型才能接上，而漏接的后果是静默丢数据。
+    /// <para>
+    /// 默认实现是空订阅器：<see cref="ActorBase{TState}"/> 会覆盖它，而只实现
+    /// <see cref="IActor"/> 的最小替身（测试里的假 Actor）不必为此多写一行。
+    /// </para>
+    /// </summary>
+    event Action<ActorId, Exception>? PersistError
+    {
+        add { }
+        remove { }
+    }
 }
 
 /// <summary>

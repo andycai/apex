@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using NexTs.Diagnostics;
 using NexTs.Time;
 
 namespace NexTs.Actors;
@@ -27,7 +28,27 @@ public sealed class ActorSystem : IAsyncDisposable
     private bool _disposeComplete;
 
     public event Action<ActorId, Exception>? ActorError;
+
+    /// <summary>
+    /// 汇总每个 Actor 的落库失败。
+    /// <para>
+    /// 以前只有 <see cref="Actor.PersistError"/>，而容器从不订阅：业务方不显式接上就什么也看不到。
+    /// 实测过一次 12,748 条 <c>MongoWaitQueueFullException</c> 被完全吞掉，日志里一个字都没有，
+    /// 唯一的外部症状是「写放大数字忽然变得特别好看」——数据正在丢，指标却最漂亮。
+    /// </para>
+    /// </summary>
+    public event Action<ActorId, Exception>? PersistError;
+
+    /// <summary>落库失败累计次数。与 <see cref="PersistError"/> 两条出口，方便运维取指标而不订阅。</summary>
+    public long PersistFailures => Interlocked.Read(ref _persistFailures);
+
+    /// <summary>最近一次落库失败，没有失败时为 null。</summary>
+    public Exception? LastPersistError => Volatile.Read(ref _lastPersistError);
+
     public int Count => _actors.Count;
+
+    private long _persistFailures;
+    private Exception? _lastPersistError;
 
     public ActorSystem(Func<ActorId, IClock, IActor> factory, TimeSpan? idleTimeout = null, IClock? clock = null)
     {
@@ -35,6 +56,25 @@ public sealed class ActorSystem : IAsyncDisposable
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
         _clock = clock ?? SystemClock.Instance;
         _sweeper = SweepLoopAsync(_stopCts.Token);
+    }
+
+    /// <summary>
+    /// 每个新建的 Actor 都在这里接上落库失败上报。
+    /// 必须在容器层接，而不是让业务自己接：漏接的后果是静默丢数据，
+    /// 而漏接是不会被任何测试发现的（测试里的仓储永远不失败）。
+    /// </summary>
+    private IActor Track(IActor actor)
+    {
+        actor.PersistError += OnPersistError;
+        return actor;
+    }
+
+    private void OnPersistError(ActorId id, Exception error)
+    {
+        Interlocked.Increment(ref _persistFailures);
+        NexTsTelemetry.PersistFailures.Add(1);
+        Volatile.Write(ref _lastPersistError, error);
+        PersistError?.Invoke(id, error);
     }
 
     // ValueTask<bool> 与 ValueTask 是两个 struct，没有隐式转换，所以这里只能包一层。
@@ -67,7 +107,7 @@ public sealed class ActorSystem : IAsyncDisposable
                 // 快路径先 TryGetValue：GetOrAdd(键, 工厂) 即使命中也要造一个闭包 + 委托（实测 ~72B/次）
                 if (!_actors.TryGetValue(id, out slot!))
                 {
-                    var created = new Slot(() => _factory(id, _clock));
+                    var created = new Slot(() => Track(_factory(id, _clock)));
                     slot = _actors.GetOrAdd(id, created);
                 }
             }

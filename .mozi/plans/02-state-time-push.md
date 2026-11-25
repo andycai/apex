@@ -82,7 +82,7 @@
 
 1. `ActorBase.OnActivateAsync` 是 `virtual` 且里面就做状态加载 → 派生类 override 忘调 `base`，State 永远停在新对象，落库照写、读回全空。改成 `private ActivateStateAsync` 包住加载、末尾调 `OnActivatedAsync` 钩子。
 2. **新状态从不标脏**：`OnCreateDefault()` 造好状态后若业务代码没有 `MarkDirty()`，且激活钩子用 `State.Uid == 0` 判别（默认值里已填好 Uid → 判别恒假）→ 只读操作也不标脏 → **actor 全部激活、零个落库、进程毫不知情**。实测 20 个 actor 只落库 2 个。改为「加载返回 null 时框架自己 `MarkDirty()`」+ 暴露 `protected bool IsNewState`。
-3. **`ActorBase.PersistError` 在 `ActorSystem` 层没有汇总出口**，落库失败只发 per-actor 事件、没人订阅就完全静默。基准里手工挂上才看见 12748 条 `MongoWaitQueueFullException`。框架需要一层汇总（`PersistError` 聚合到 `Error` 或 `Notice`）。
+3. **`ActorBase.PersistError` 在 `ActorSystem` 层没有汇总出口**（**已修**：容器创建每个 Actor 时用 `Track()` 订阅，聚合成 `ActorSystem.PersistError` + `PersistFailures` 计数 + `LastPersistError`，并记 `nexts.actor.persist_failures` 计数器；宿主首次立刻打日志、之后每 100 次打一条，`[73]` 5 条断言钉住），落库失败只发 per-actor 事件、没人订阅就完全静默。基准里手工挂上才看见 12748 条 `MongoWaitQueueFullException`。框架需要一层汇总（`PersistError` 聚合到 `Error` 或 `Notice`）。
 
 **仍欠的一项**：`MongoOptions` 加了 `MaxConnectionPoolSize` / `MaxConnectionPoolWaitQueueSize`，但那只是缓解。2000 个 actor 各自 `bulkWrite` 时，Mongo 连接池（默认 100）会被瞬时挤满，超出的写**直接失败而不是排队**。真正的解法是计划原文那条「同一轮 flush 的多个 actor 用 bulkWrite 合并」——需要一个跨 actor 的共享写队列 + 有界并发，属于本项剩余工作。
 

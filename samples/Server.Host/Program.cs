@@ -244,7 +244,20 @@ internal static class Program
 
         server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
         if (server.Actors is not null)
+        {
             server.Actors.ActorError += (id, ex) => Console.WriteLine($"[actor-error] {id}: {ex.Message}");
+            // 落库失败以前是彻底静默的：容器没接上 Actor.PersistError，业务方也没接，
+            // 于是「数据在丢」和「一切正常」在日志上长得一模一样。
+            // 首次立刻打，之后每 100 次打一次——成片失败时逐条打只会把日志打满。
+            long persistFailures = 0;
+            server.Actors.PersistError += (id, ex) =>
+            {
+                long n = Interlocked.Increment(ref persistFailures);
+                if (n == 1 || n % 100 == 0)
+                    Console.Error.WriteLine(
+                        $"[persist-error] 累计 {n} 次，最近一次 {id}: {ex.GetType().Name}: {ex.Message}");
+            };
+        }
 
         // ① protobuf 解析器：生成器产出的全量显式注册表（AOT 侧，无反射）
         server.Serializers.RegisterAll();

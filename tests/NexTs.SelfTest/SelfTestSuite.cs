@@ -753,6 +753,7 @@ public static partial class SelfTestSuite
         await TimersAsync();
         await LanesAsync();
         await QuotasAsync();
+        await PersistFailuresAsync();
         await PushAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
