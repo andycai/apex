@@ -55,6 +55,35 @@
 
 **风险**：`StateDocument<TState>` 的 `Version` 乐观锁现在覆盖整份文档，拆分区后每个分区要有自己的 `Version`，否则 A 分区改了会让 B 分区的并发写误判冲突。
 
+#### 已落地（实测）
+
+契约与实现：`src/NexTs.Core/Persistence/StatePartition.cs`（`StatePartition.Named` / `IPartitionedState` / `IPartitionedStateRepository`）、`src/NexTs.Persistence.Mongo/MongoPartitionedStateRepository.cs`、`src/NexTs.Core/Actors/Actor.cs` 的 `MarkDirty(StatePartition)` 增量脏标记。
+
+**结果（真 Mongo、2000 actor、500 msg/s、稳态 60s）**
+
+| 指标 | 改造前 | 改造后 | 判据 |
+| --- | --- | --- | --- |
+| 每 actor 每 5s 写入 | 270.69 KB | **0.74 KB** | <5 KB ✅ |
+| 落库吞吐 | 109 MB/s | **0.30 MB/s** | <10 MB/s ✅ |
+| 每请求落库字节 | 23.21 KB | **0.65 KB** | — |
+| 分区写/次 | —（整份） | **2.20** | — |
+| p99 | 924 ms | **25.65 ms** | — |
+
+5000 在线外推 **1.5 MB/s**（判据 <10 MB/s）。写放大降了 **366×**。
+
+**与计划原文的两处偏差**
+
+1. **分区按「变更频率」拆，且部队一队一个分区**。计划原文的 4 分区（base/inventory/army/quest）实测只到 14.49 KB/actor/5s——因为改一队兵要重写整个 `army`（20 队约 8 KB）。改成 `troop_{id}` 独立分区后降到 5.79 KB，再把 `timers` 拆出来、并让**干净分区不再每轮推版本**，才到 0.74 KB。关键设计：每个分区文档的 `v` 是「它最后一次被写入时的状态版本」，filter 用 `v <= expectedVersion`，于是「以前写过、现在没改」的分区一个字节都不碰（第一版推全部，占写入条目数 90%）。
+2. **版本号是状态级而非分区级**。Actor 是自身状态的唯一写者，版本防的是「实例被换掉」的分裂脑，不是并发改不同分区。状态级版本让 `ActorBase` 只维护一个 `long`，代价是冲突检测粒度粗一点——但换来了「一个 filter 表达式覆盖所有分区」的简单性。分工区版本要额外维护 N 个计数器，且 N 随部队数变化。
+
+**跑基准挖出的三个框架缺陷（已修，都是「一层都不报错」的类型）**
+
+1. `ActorBase.OnActivateAsync` 是 `virtual` 且里面就做状态加载 → 派生类 override 忘调 `base`，State 永远停在新对象，落库照写、读回全空。改成 `private ActivateStateAsync` 包住加载、末尾调 `OnActivatedAsync` 钩子。
+2. **新状态从不标脏**：`OnCreateDefault()` 造好状态后若业务代码没有 `MarkDirty()`，且激活钩子用 `State.Uid == 0` 判别（默认值里已填好 Uid → 判别恒假）→ 只读操作也不标脏 → **actor 全部激活、零个落库、进程毫不知情**。实测 20 个 actor 只落库 2 个。改为「加载返回 null 时框架自己 `MarkDirty()`」+ 暴露 `protected bool IsNewState`。
+3. **`ActorBase.PersistError` 在 `ActorSystem` 层没有汇总出口**，落库失败只发 per-actor 事件、没人订阅就完全静默。基准里手工挂上才看见 12748 条 `MongoWaitQueueFullException`。框架需要一层汇总（`PersistError` 聚合到 `Error` 或 `Notice`）。
+
+**仍欠的一项**：`MongoOptions` 加了 `MaxConnectionPoolSize` / `MaxConnectionPoolWaitQueueSize`，但那只是缓解。2000 个 actor 各自 `bulkWrite` 时，Mongo 连接池（默认 100）会被瞬时挤满，超出的写**直接失败而不是排队**。真正的解法是计划原文那条「同一轮 flush 的多个 actor 用 bulkWrite 合并」——需要一个跨 actor 的共享写队列 + 有界并发，属于本项剩余工作。
+
 ### 3.2 #6 持久定时器（L，2 周）
 
 **现状**：`src` 内没有任何定时器抽象，只有两处 `PeriodicTimer`（`ServerHost.cs:327` 扫描、`Actor.cs` 落库刷）。

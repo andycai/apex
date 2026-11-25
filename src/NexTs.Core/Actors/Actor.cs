@@ -54,6 +54,25 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private readonly TimeSpan _persistInterval;
     private readonly TimeSpan _askTimeout;
     private bool _dirty;
+
+    /// <summary>
+    /// 本次激活是不是「库里没有、用了 <see cref="OnCreateDefault"/> 的默认值」。
+    /// 业务钩子靠它区分「新号」与「老号」，不必再去猜某个字段是不是 0。
+    /// </summary>
+    private bool _isNewState;
+
+    /// <summary>
+    /// 脏分区清单。只在「状态实现了 <see cref="IPartitionedState"/> 且仓储支持增量写」时有用。
+    /// 用 HashSet 而不是位图：分区集合是业务定义的，框架不该硬编码数量上限。
+    /// 每轮 flush 后清空，所以它的稳态大小等于「这一轮改过的分区数」，不是全部分区数。
+    /// </summary>
+    private readonly HashSet<string> _dirtyPartitions = new(StringComparer.Ordinal);
+
+    /// <summary>真 = 整份状态脏了（默认值，也是没实现分区的状态的唯一形态）。</summary>
+    private bool _dirtyAll = true;
+
+    /// <summary>构造期算一次：运行期热路径上不再做类型判断。</summary>
+    private readonly IPartitionedStateRepository<TState>? _partitioned;
     private Exception? _lastPersistError;
     private long _version;
     private Exception? _activationError;
@@ -67,6 +86,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     /// <summary>只给子类读；写入必须在 HandleAsync 内完成，避免外部并发改状态。</summary>
     protected TState State { get; private set; } = new();
+
+    /// <summary>真 = 本次激活用的是 <see cref="OnCreateDefault"/> 的默认值（库里没有这份状态）。</summary>
+    protected bool IsNewState => _isNewState;
 
     public event Action<ActorId, Exception>? PersistError;
 
@@ -83,6 +105,13 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     {
         Id = id;
         _repository = repository;
+        // 构造期就把「仓储支持增量写、但状态类型没实现分区」这种错配挡住。
+        // 放运行期的话，症状是「配置了增量写却一直没有效果」，没有任何报错。
+        _partitioned = repository as IPartitionedStateRepository<TState>;
+        if (_partitioned is not null && !typeof(IPartitionedState).IsAssignableFrom(typeof(TState)))
+            throw new ArgumentException(
+                $"仓储 {repository.GetType().Name} 要求状态类型实现 {nameof(IPartitionedState)}，但 {typeof(TState).Name} 没实现",
+                nameof(repository));
         // 没有 `?? SystemClock.Instance`：可选参数会把「宿主忘了把时钟传下来」
         // 变成一次静默降级，而静默降级只在手工钟下暴露——那正是没人测的那条路径。
         _clock = clock;
@@ -120,6 +149,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         var loaded = await _repository.LoadAsync(StateKey.Of(Id), ct).ConfigureAwait(false);
         State = loaded?.State ?? OnCreateDefault();
         _version = loaded?.Version ?? 0;
+        // 新状态必须在激活时标脏。历史上这里要求业务代码自己 MarkDirty，
+        // 于是「在 OnCreateDefault 里把 Uid 填好、激活钩子里用 `Uid == 0` 判别」
+        // 这种写法会让状态永远不落库：判别为假 → 不标脏 → 只读操作也不标脏 → 永远不写入。
+        // 实测症状：100 个 actor 全被激活、0 个落库，而且一层都不报错。
+        if (loaded is null)
+        {
+            _isNewState = true;
+            MarkDirty();
+        }
         await OnActivatedAsync(ct).ConfigureAwait(false);
     }
 
@@ -134,7 +172,66 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     /// <summary>返回 null 表示不回包；返回对象即作为 Ask 的结果。</summary>
     protected abstract ValueTask<object?> HandleAsync(object message, CancellationToken ct);
 
-    protected void MarkDirty() => _dirty = true;
+    /// <summary>整份状态脏了（不分区的状态只用这个）。</summary>
+    protected void MarkDirty()
+    {
+        _dirty = true;
+        _dirtyAll = true;
+    }
+
+    /// <summary>
+    /// 只把某个分区标脏。状态实现 <see cref="IPartitionedState"/> 且仓储支持增量写时，
+    /// 下一轮落库只写这几个分区。
+    ///
+    /// <para>
+    /// 忘了标分区的后果只是「多写了一点」，不是「丢数据」：
+    /// 只要调用过无参 <see cref="MarkDirty()"/>，整份都会被写。
+    /// 反过来则不成立：标了分区又调用无参版，增量写退化成整份写（安全方向）。
+    /// </para>
+    ///
+    /// <para>
+    /// 这条是性能契约，不是正确性契约——所以它可以被忘，而 <see cref="CommitAsync"/> 不能被忘。
+    /// 两者的差别就是这条注释存在的理由。
+    /// </para>
+    /// </summary>
+    protected void MarkDirty(StatePartition partition)
+    {
+        _dirty = true;
+        if (_dirtyAll) return;   // 已经是整份脏，再记分区没有意义
+        _dirtyPartitions.Add(partition.Name);
+    }
+
+    /// <summary>
+    /// 把当前脏状态写下去：能增量就只写脏分区，否则整份写。
+    /// 两条路径都在邮箱单 reader 上，所以 State 的读取不会与业务写入并发。
+    /// </summary>
+    private async ValueTask<long> WriteStateAsync(CancellationToken ct)
+    {
+        var key = StateKey.Of(Id);
+        if (_partitioned is not null && !_dirtyAll && _dirtyPartitions.Count > 0
+            && State is IPartitionedState partitioned)
+        {
+            // 按 Partitions 的声明顺序取，不按 HashSet 的枚举顺序：
+            // 落库顺序会影响 bulkWrite 的批次划分，而 HashSet 的顺序不作保证。
+            var dirty = new List<StatePartition>(_dirtyPartitions.Count);
+            foreach (var partition in partitioned.Partitions)
+                if (_dirtyPartitions.Contains(partition.Name)) dirty.Add(partition);
+
+            if (dirty.Count > 0)
+                return await _partitioned
+                    .SavePartitionsAsync(key, State, _version, dirty, ct).ConfigureAwait(false);
+        }
+
+        return await _repository.SaveAsync(key, State, _version, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>写成功之后清脏标记。两条落库路径共用，少一处就会永久重写同一批分区。</summary>
+    private void MarkPersisted()
+    {
+        _dirty = false;
+        _dirtyAll = false;
+        _dirtyPartitions.Clear();
+    }
 
     /// <summary>
     /// 立刻落库，不等下一次定时 flush。**经济类操作必须在回包之前调用它。**
@@ -156,8 +253,8 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         var activity = NexTsTelemetry.StartPersist(typeof(TState).Name, Id.ToString());
         try
         {
-            _version = await _repository.SaveAsync(StateKey.Of(Id), State, _version, ct).ConfigureAwait(false);
-            _dirty = false;
+            _version = await WriteStateAsync(ct).ConfigureAwait(false);
+            MarkPersisted();
             _lastPersistError = null;
             RecordPersist(startedAt, "ok");
         }
@@ -282,8 +379,8 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         var activity = NexTsTelemetry.StartPersist(typeof(TState).Name, Id.ToString());
         try
         {
-            _version = await _repository.SaveAsync(StateKey.Of(Id), State, _version, ct).ConfigureAwait(false);
-            _dirty = false;
+            _version = await WriteStateAsync(ct).ConfigureAwait(false);
+            MarkPersisted();
             _lastPersistError = null;
             RecordPersist(startedAt, "ok");
         }

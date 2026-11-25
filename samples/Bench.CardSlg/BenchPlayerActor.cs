@@ -9,9 +9,15 @@ namespace NexTs.Bench;
 /// 演示仓是「怎么用框架」的说明，基准是「压力下框架表现如何」的尺子，
 /// 两者纠缠在一起时，为了基准好测而改演示代码（或反过来）会让一方失真。
 ///
-/// 关键点：只有写操作 <see cref="ActorBase{TState}.MarkDirty"/>。
+/// 关键点：只有写操作 <see cref="ActorBase{TState}.MarkDirty()"/>。
 /// 读操作（拉主城、拉邮件）标脏会让每一个查询都变成一次 100KB 落库，
 /// 那不是「框架写放大」，那是业务写错了。
+///
+/// <para>
+/// 写操作要标到**分区**上（<c>MarkDirty(BenchPartitions.X)</c>）：
+/// 只写 <c>MarkDirty()</c> 是整份脏，分区仓储会退化成把四个分区都写一遍，
+/// 那正好抹掉这次改造的全部收益。忘标是安全的（只是慢），标错才会写少。
+/// </para>
 /// </summary>
 public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
 {
@@ -38,10 +44,12 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
 
     protected override ValueTask OnActivatedAsync(CancellationToken ct)
     {
-        if (State.Uid == 0)
+        // 用 IsNewState 而不是 `State.Uid == 0` 判别：OnCreateDefault 里已经把 Uid 填好了，
+        // 那样的判别永远为假，于是新号不会标脏、只读操作也不标脏 —— 状态永远不落库。
+        if (IsNewState)
         {
             State.Uid = _uid;
-            MarkDirty();
+            MarkDirty(BenchPartitions.Base);
         }
         return ValueTask.CompletedTask;
     }
@@ -67,15 +75,23 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
                 troop.ToX = order.TargetX;
                 troop.ToY = order.TargetY;
                 troop.ArriveAt = order.ArriveAt;
-                // 行军也排一个定时器：这正是「每人 30 个定时器」的来源
-                State.Timers.Add(new BenchTimer
+                // 行军也排一个定时器：这正是「每人 30 个定时器」的来源。
+                // 同 ID 重排而不是追加：行军可被打断重发，追加会让定时器列表
+                // 随请求数无界增长（实测跑 20 秒就多出几百条，把 army 分区从
+                // 4KB 涨到几十 KB）。真实业务里定时器必须有上界。
+                string timerId = $"march{order.TroopId}";
+                int existing = State.Timers.FindIndex(t => t.Id == timerId);
+                var marchTimer = new BenchTimer
                 {
-                    Id = $"march{order.TroopId}",
+                    Id = timerId,
                     DueAt = order.ArriveAt,
                     Kind = "march",
                     Payload = $"troop={order.TroopId};x={order.TargetX};y={order.TargetY}",
-                });
-                MarkDirty();
+                };
+                if (existing >= 0) State.Timers[existing] = marchTimer;
+                else State.Timers.Add(marchTimer);
+                MarkDirty(BenchPartitions.Troop(order.TroopId));
+                MarkDirty(BenchPartitions.Timers);
                 return new BenchMarchDto(order.TroopId, order.ArriveAt);
             }
 
@@ -86,10 +102,19 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
                 int slot = (int)(settle.MarchId % State.Troops.Count);
                 var troop = State.Troops[slot];
                 troop.State = 0;
+                // 结算即销定时器：真实业务里到期定时器必须被消费掉，
+                // 只加不减的话定时器列表会被历史事件淹没。
+                string timerId = $"march{troop.TroopId}";
+                int timerIndex = State.Timers.FindIndex(t => t.Id == timerId);
+                if (timerIndex >= 0) State.Timers.RemoveAt(timerIndex);
                 int loot = 3 + slot % 5;
                 State.Coins += loot * 100L;
                 State.Power += loot;
-                MarkDirty();
+                // 两个分区都变：金币/战力在 base，这队部队在 troop_N。
+                // 这是分片的真实代价——一次业务操作跨分区，落库就要发两份文档。
+                MarkDirty(BenchPartitions.Base);
+                MarkDirty(BenchPartitions.Troop(troop.TroopId));
+                if (timerIndex >= 0) MarkDirty(BenchPartitions.Timers);
                 await CommitAsync(ct).ConfigureAwait(false);   // 经济入账：回包前必须落库
                 return new BenchSettleDto(loot, State.Coins, _clock.TimestampMs);
             }
@@ -98,7 +123,7 @@ public sealed class BenchPlayerActor : ActorBase<BenchPlayerState>
             case NexTs.Demo.RegisterLogin login:
                 State.Nickname = login.Nickname;
                 State.LoginCount++;
-                MarkDirty();
+                MarkDirty(BenchPartitions.Base);
                 return new NexTs.Demo.ProfileDto(State.Uid, State.Nickname, State.CityLevel, State.Coins, State.LoginCount);
 
             default:

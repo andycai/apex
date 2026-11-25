@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using MongoDB.Driver;
 using NexTs.Actors;
 using NexTs.Demo;
 using NexTs.Demo.Generated;
@@ -45,16 +46,38 @@ internal static class Program
         CountingRepository counting;
         if (cfg.Mongo is { Length: > 0 })
         {
-            var mongo = MongoStateRepository<BenchPlayerState>.Create(new MongoOptions
+            if (cfg.Partitioned)
             {
-                ConnectionString = cfg.Mongo,
-                Database = cfg.Database,
-                CollectionPrefix = "bench_state",
-            });
-            await mongo.EnsureIndexesAsync().ConfigureAwait(false);
-            counting = new CountingRepository(mongo);
-            storage = counting;
-            Console.WriteLine($"[bench] 存储：MongoDB {cfg.Database}");
+                var partitionRepo = MongoPartitionedStateRepository<BenchPlayerState>.Create(new MongoOptions
+                {
+                    ConnectionString = cfg.Mongo,
+                    Database = cfg.Database,
+                    CollectionPrefix = "bench_part",
+                    // 默认池是 100 / 队列 500，在「每个 actor 各自落库」的写法下不够用：
+                    // 实测 2000 actor 时队列溢满、抛 MongoWaitQueueFullException 而那一轮状态没落库。
+                    MaxConnectionPoolSize = cfg.MongoPool,
+                    MaxConnectionPoolWaitQueueSize = cfg.MongoPool * 20,
+                });
+                await partitionRepo.EnsureIndexesAsync("player").ConfigureAwait(false);
+                counting = new CountingRepository(partitionRepo);
+                storage = counting;
+                Console.WriteLine($"[bench] 存储：MongoDB {cfg.Database}（分区写，集合 bench_part_player）");
+            }
+            else
+            {
+                var mongo = MongoStateRepository<BenchPlayerState>.Create(new MongoOptions
+                {
+                    ConnectionString = cfg.Mongo,
+                    Database = cfg.Database,
+                    CollectionPrefix = "bench_state",
+                    MaxConnectionPoolSize = cfg.MongoPool,
+                    MaxConnectionPoolWaitQueueSize = cfg.MongoPool * 20,
+                });
+                await mongo.EnsureIndexesAsync().ConfigureAwait(false);
+                counting = new CountingRepository(mongo);
+                storage = counting;
+                Console.WriteLine($"[bench] 存储：MongoDB {cfg.Database}（整份写）");
+            }
         }
         else
         {
@@ -76,8 +99,16 @@ internal static class Program
             RpcTimeout = TimeSpan.FromSeconds(5),
             // 基准里每条请求都是独立的，去重表只是走过场；窗口调小让它别占内存
             RequestDeduplicationWindow = TimeSpan.FromSeconds(5),
-            // 每个 actor 每 5s 落一次，这是真实业务的默认节奏
-            ActorFactory = (id, clock) => new BenchPlayerActor(id, storage, clock, TimeSpan.FromSeconds(5)),
+            // 每个 actor 每 5s 落一次，这是真实业务的默认节奏。
+            // 落库失败在框架里是静默的（FlushAsync 吞异常、只发 PersistError 事件），
+            // 这里必须自己挂上去：首次实测就是因此发现「100 个 actor 一个都没落库」而进程毫不知情。
+            ActorFactory = (id, clock) =>
+            {
+                var actor = new BenchPlayerActor(id, storage, clock, TimeSpan.FromSeconds(5));
+                actor.PersistError += (failed, ex) =>
+                    Console.WriteLine($"[persist-error] {failed}: {ex.GetType().Name}: {ex.Message}");
+                return actor;
+            },
             ActorIdleTimeout = TimeSpan.FromMinutes(10),
             AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             // 客户端自己控速，别被框架的每连接限速截断
@@ -115,6 +146,35 @@ internal static class Program
             }
             Console.WriteLine($"[bench] {clients.Count} 条连接已登录");
 
+            // 先把每个 actor 都激活一次，别把「首次落库」摊进稳态。
+            // 不预载的话，随机 uid 要到第 3–4 轮请求才把 2000 个 actor 覆盖完，
+            // 而首次落库要写全部分区（4 个固定 + 每队一个），那笔代价会被当成稳态写放大。
+            await PreloadAsync(clients, cfg, counting).ConfigureAwait(false);
+
+            // 等「全部 actor 的首次落库」真正完成，再开始计数。
+            // 新 actor 的第一次落库必然写全部分区（4 个固定 + 每队一个），
+            // 那是初始化代价而不是稳态写放大。不设这道屏障就只能靠猜等待时间，
+            // 实测上会漏掉最后一批首次落库，把「分区写/次」报到 10+ 而不是 1~2。
+            var settle = Stopwatch.StartNew();
+            while (actors.Count < cfg.Actors && settle.Elapsed < TimeSpan.FromSeconds(90))
+                await Task.Delay(250).ConfigureAwait(false);
+            // 再等「全部 actor 的首次落库」写完。
+            // 新 actor 的第一次落库必然写全部分区（4 个固定 + 每队一个），
+            // 那是初始化代价而不是稳态写放大。不设这道屏障就只能靠猜等待时间，
+            // 实测上会漏掉最后一批首次落库，把「分区写/次」报到 10+ 而不是 1~2。
+            // 屏障判据用「已落库的不同状态数」：它跟存储实现无关。
+            settle.Restart();
+            while (counting.DistinctStates < cfg.Actors && settle.Elapsed < TimeSpan.FromSeconds(90))
+            {
+                await Task.Delay(250).ConfigureAwait(false);
+                if ((int)settle.Elapsed.TotalSeconds % 5 == 0 && (int)(settle.Elapsed.TotalMilliseconds % 1000) < 250)
+                    Console.WriteLine($"[bench][diag] t={settle.Elapsed.TotalSeconds:F0}s actors={actors.Count} " +
+                        $"saves={counting.Saves} stores={counting.DistinctStates} loads={counting.Loads} writes={counting.PartitionWrites}");
+            }
+            // 再等一个落库周期，让最后一笔脏标记清干净
+            await Task.Delay(TimeSpan.FromSeconds(6)).ConfigureAwait(false);
+            Console.WriteLine($"[bench] 预载完成：actor {actors.Count} 个，已落库 {counting.DistinctStates} 个（耗时 {settle.Elapsed.TotalSeconds:F1}s）");
+
             var stats = new BenchStats();
             await DriveAsync(clients, cfg, warmup: true, stats).ConfigureAwait(false);
             Console.WriteLine($"[bench] 预热完成：{stats.Count} 条请求，actor {actors.Count} 个");
@@ -123,8 +183,11 @@ internal static class Program
             int gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2);
             long allocStart = GC.GetTotalAllocatedBytes(precise: false);
             long savesStart = counting.Saves, bytesStart = counting.Bytes;
+            long writesStart = counting.PartitionWrites;
             // 计数器是「进程启动至今」的累计值。要算稳态每帧分配，必须取窗口差分：
             // 直接读 Snapshot().BytesPerFrame 会把启动期的 BSON 注册、JIT、Luban 预解析一起摊进去。
+            // 分区写条数同理：预载阶段每个 actor 的首次落库要写 24 个分区，
+            // 那个数字算进去会把「分区写/次」从 1~2 报到 8+。
             var before = server.Snapshot();
             var sw = Stopwatch.StartNew();
 
@@ -134,10 +197,11 @@ internal static class Program
             int gc0End = GC.CollectionCount(0), gc1End = GC.CollectionCount(1), gc2End = GC.CollectionCount(2);
             long allocEnd = GC.GetTotalAllocatedBytes(precise: false);
             long saves = counting.Saves - savesStart, bytes = counting.Bytes - bytesStart;
+            long partitionWrites = counting.PartitionWrites - writesStart;
 
             var after = server.Snapshot();
             Report(cfg, stats, sw.Elapsed, gc0End - gc0, gc1End - gc1, gc2End - gc2,
-                allocEnd - allocStart, saves, bytes, counting, actors.Count, before, after);
+                allocEnd - allocStart, saves, bytes, partitionWrites, counting, actors.Count, before, after);
         }
         finally
         {
@@ -146,6 +210,53 @@ internal static class Program
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// 每个 actor 各发一条只读请求，把它们全部激活。
+    ///
+    /// **必须分波**：激活后的第一轮落库要写全部分区（4 个固定 + 每队一个，共 24 个），
+    /// 2000 个 actor 同时来就是 48000 个文档、约 280 MB，一次打下去会把 Mongo 连接池
+    /// 和 Actor 邮箱一起堵死（实测：12748 条 MongoWaitQueueFullException +
+    /// AskAsync 5s 超时）。分波后每一波等它落完再发下一波，既避免雪崩，
+    /// 又保证「测量开始时已无待写的首笔」。
+    /// </summary>
+    private static async Task PreloadAsync(List<BenchClient> clients, BenchConfig cfg,
+        CountingRepository counting)
+    {
+        if (cfg.Actors <= 0) return;
+        const int WaveSize = 200;
+
+        for (long start = 1; start <= cfg.Actors; start += WaveSize)
+        {
+            long end = Math.Min(start + WaveSize - 1, cfg.Actors);
+            var workers = Task.Run(async () =>
+            {
+                var pending = new List<Task>();
+                for (long uid = start; uid <= end; uid++)
+                {
+                    var client = clients[(int)((uid - start) % clients.Count)];
+                    pending.Add(client.CallAsync<CitySnapshotRes>(MsgIds.CitySnapshotReq,
+                        new CitySnapshotReq { Uid = uid }, CancellationToken.None));
+                }
+                await Task.WhenAll(pending).ConfigureAwait(false);
+            });
+
+            try
+            {
+                await workers.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[bench] 预载 [{start},{end}] 失败：{ex.GetType().Name}: {ex.Message}");
+                return;
+            }
+
+            // 等这一波落库完成再发下一波
+            var wait = Stopwatch.StartNew();
+            while (counting.DistinctStates < end && wait.Elapsed < TimeSpan.FromSeconds(60))
+                await Task.Delay(100).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -226,7 +337,7 @@ internal static class Program
 
     private static void Report(
         BenchConfig cfg, BenchStats stats, TimeSpan elapsed,
-        int gc0, int gc1, int gc2, long allocated, long saves, long bytes,
+        int gc0, int gc1, int gc2, long allocated, long saves, long bytes, long partitionWrites,
         CountingRepository counting, int actorCount, ServerCounters before, ServerCounters after)
     {
         var lat = stats.LatencySnapshot();
@@ -260,6 +371,9 @@ internal static class Program
             : bytes / 1024.0 / counting.DistinctStates / Math.Max(0.001, elapsed.TotalSeconds) * 5;
         Console.WriteLine($"落库/请求     {perRequestKb:F2} KB");
         Console.WriteLine($"落库/actor    {perActorKb5s:F2} KB 每 5s（判据 <5KB 才算过关）");
+        if (saves > 0) Console.WriteLine($"分区写/次     {(double)partitionWrites / saves:F2} 个");
+        foreach (var (partition, average) in counting.PartitionSizes())
+            Console.WriteLine($"  分区 {partition,-10} {average,10:F0} B");
         Console.WriteLine($"连接数        {after.Connections}（接受 {after.Accepted}，拒连 {after.RejectedUnauthenticated + after.RejectedOverflow}，限速 {after.RateLimited}）");
         Console.WriteLine($"慢消费者丢弃  {after.SlowConsumerDropped}");
         Console.WriteLine($"常驻内存      {Environment.WorkingSet / (1024.0 * 1024.0):F0} MB");
@@ -276,6 +390,8 @@ internal sealed class BenchConfig
     public int Warmup { get; private init; } = 10;
     public string? Mongo { get; private init; }
     public string Database { get; private init; } = "nexts_bench";
+    public bool Partitioned { get; private init; }
+    public int MongoPool { get; private init; } = 200;
 
     public static BenchConfig Parse(string[] args)
     {
@@ -292,6 +408,8 @@ internal sealed class BenchConfig
                 case "--warmup": cfg = cfg.With(warmup: int.Parse(Value())); break;
                 case "--mongo": cfg = cfg.With(mongo: Value()); break;
                 case "--database": cfg = cfg.With(database: Value()); break;
+                case "--partitioned": cfg = cfg.With(partitioned: true); break;
+                case "--mongo-pool": cfg = cfg.With(mongoPool: int.Parse(Value())); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -301,7 +419,8 @@ internal sealed class BenchConfig
     }
 
     private BenchConfig With(int? actors = null, int? connections = null, int? rate = null,
-        int? seconds = null, int? warmup = null, string? mongo = null, string? database = null)
+        int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
+        bool? partitioned = null, int? mongoPool = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -311,6 +430,8 @@ internal sealed class BenchConfig
             Warmup = warmup ?? Warmup,
             Mongo = mongo ?? Mongo,
             Database = database ?? Database,
+            Partitioned = partitioned ?? Partitioned,
+            MongoPool = mongoPool ?? MongoPool,
         };
 }
 

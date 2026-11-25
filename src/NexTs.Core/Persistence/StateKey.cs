@@ -53,6 +53,21 @@ public readonly record struct StateKey
     public string Value => _value
         ?? throw new InvalidOperationException("StateKey 未经 StateKey.Of 构造（default 值）");
 
+    /// <summary>
+    /// 键的 kind 段（<c>"player:123"</c> 里的 <c>player</c>）。
+    /// 集合按 Kind 分：同一类型不同 Kind 的 Actor 混在一个集合里会互相挤索引，
+    /// 也让「按玩家归档」这种运维动作变成正则扫描。
+    /// </summary>
+    public string Kind
+    {
+        get
+        {
+            var value = Value;
+            int colon = value.IndexOf(':');
+            return colon <= 0 ? value : value[..colon];
+        }
+    }
+
     /// <summary>日志与异常消息用；对 <c>default</c> 打印占位符而不是再抛一次。</summary>
     public override string ToString() => _value ?? "<default>";
 }

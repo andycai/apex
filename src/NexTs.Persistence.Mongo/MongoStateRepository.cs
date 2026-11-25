@@ -12,6 +12,26 @@ public sealed class MongoOptions
 
     /// <summary>单次操作超时。没有它，驱动等集群选主时会一直挂着，Actor 的落库永远不返回。</summary>
     public TimeSpan OperationTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// 连接池上限。驱动默认 100，而「每个 actor 各自落库」的写法会让
+    /// 上千个 actor 的 bulkWrite 同时挤这 100 条连接——实测 2000 actor 时
+    /// 排队队列直接溢满，抛出 <c>MongoWaitQueueFullException</c>，那一轮状态就没落库。
+    /// 这里只给配置口，不怱着抬默认值：真正的解法是「跨 actor 合批写入」，
+    /// 抬连接数只能缓解。
+    /// </summary>
+    public int MaxConnectionPoolSize { get; init; } = 100;
+
+    /// <summary>等待连接的队列上限。超了就当场失败而不是无限排队（宁可报错也不要隐式堵满内存）。</summary>
+    public int MaxConnectionPoolWaitQueueSize { get; init; } = 500;
+
+    /// <summary>把池参数应用到驱动设置上。两处 <c>Create</c> 都要调，否则两个仓储行为不一致。</summary>
+    internal void ApplyPool(MongoClientSettings settings)
+    {
+        if (MaxConnectionPoolSize > 0) settings.MaxConnectionPoolSize = MaxConnectionPoolSize;
+        if (MaxConnectionPoolWaitQueueSize > 0)
+            settings.WaitQueueSize = MaxConnectionPoolWaitQueueSize;
+    }
 }
 
 /// <summary>
@@ -51,26 +71,8 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
         _operationTimeout = operationTimeout ?? TimeSpan.FromSeconds(5);
     }
 
-    /// <summary>
-    /// Native AOT 下拒绝启动：驱动靠反射构造序列化器、靠反射读 BSON 类映射的成员，两样都会被裁剪掉。
-    ///
-    /// 实测（osx-arm64 / 驱动 3.14.1 / ILC 8.0.27）两种结局都不能接受：
-    /// 不裁剪时启动就炸 <c>MissingMethodException: No suitable constructor found for serializer type:
-    /// 'MongoDB.Bson.Serialization.Serializers.StringSerializer'</c>；
-    /// 把 MongoDB.Bson/MongoDB.Driver 声明成 TrimmerRootAssembly 之后崩得更少、但错得更狠——
-    /// <c>BsonClassMap.AutoMap()</c> 映射到 0 个成员，写入只落一个驱动自动生成的 ObjectId <c>_id</c>，
-    /// <c>state/version/updatedAt</c> 全丢，读回来是 null。那是**静默丢数据**。
-    ///
-    /// 所以这里宁可开不了机：AOT 用内存仓储、MongoDB 用 JIT 发布，两条路各自都验过。
-    /// 判据在 <c>scripts/aot.sh</c>：AOT 发布件带 <c>--mongo-probe</c> 必须打出这句话并以非 0 退出。
-    /// </summary>
-    private static void EnsureReflectionAvailable()
-    {
-        if (System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported) return;
-        throw new PlatformNotSupportedException(
-            "MongoDB 存储在 Native AOT 下不可用：驱动的 BSON 类映射依赖运行时反射，裁剪后会把状态写成空文档（静默丢数据）。" +
-            "请用 JIT 发布跑 MongoDB，或用内存仓储跑 AOT。详见 README「Native AOT 发布件」小节。");
-    }
+    /// <summary>AOT 判定与实测证据见 <see cref="MongoAotGuard"/>；这里只留调用点，两个仓储共用同一处判定。</summary>
+    private static void EnsureReflectionAvailable() => MongoAotGuard.Ensure();
 
     public static MongoStateRepository<TState> Create(MongoOptions options)
     {
@@ -79,6 +81,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
         settings.ConnectTimeout = options.OperationTimeout;
         settings.ServerSelectionTimeout = options.OperationTimeout;
         settings.SocketTimeout = options.OperationTimeout;
+        options.ApplyPool(settings);
 
         var client = new MongoClient(settings);
         var database = client.GetDatabase(options.Database);
