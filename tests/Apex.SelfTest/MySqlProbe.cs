@@ -325,9 +325,14 @@ public static class MySqlProbe
             (await partitioned.LoadAsync(freshKey, ct).ConfigureAwait(false))?.State.Coins, 5L);
 
         // 中途失败必须是返回值而不是异常（契约：异常通道只留给「整批连不上库」），
-        // 并且没跑到的那些不能留成 default(StateWriteOutcome)——那等于「成功、版本 0」。
-        var lockedError = await BatchUnderLockAsync(options, partitioned.Table).ConfigureAwait(false);
-        SelfTestSuite.Check("批量写中途失败不抛异常（改成受影响行数/状态报出）", lockedError is not null);
+        // 并且已成功的那条要照实返回（丢掉了 Actor 就会重放 = 二次扣款），
+        // 没跑到的不能留成 default(StateWriteOutcome)——那等于「成功、版本 0」。
+        var aborted = await BatchUnderRowLockAsync(options, partitioned.Table).ConfigureAwait(false);
+        SelfTestSuite.Check("批量写被行锁挡住时仍走返回值而不是抛异常", aborted is not null);
+        SelfTestSuite.Check("中断时已成功的那条 outcome 被保留（不是整批失败）", aborted?.completedKept == true);
+        SelfTestSuite.Check("中断时没跑的与失败的那条都标成失败（没有 default 漏网）",
+            aborted?.restFailed == true);
+        SelfTestSuite.Check("中断前已落库的那条确实在库里", aborted?.landed == true);
 
         // 取消是调用方的意图，必须原样冒出去，不能被降级成「失败结果」
         using (var canceled = new CancellationTokenSource())
@@ -389,7 +394,9 @@ public static class MySqlProbe
         const ulong seed = 0xFEDC_BA98_7654_3210UL;
         const ulong hash = 0x0123_4567_89AB_CDEFUL;
         var old = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var fresh = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        // 带 123 微秒：DATETIME(6) 之外的精度（DATETIME 秒级）会把它抹平，
+        // 这条断言就是用来抓「列精度写错」的
+        var fresh = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero).AddTicks(1230);
 
         recordings.Record(new BattleRecording(7001, 42, seed, 3,
             new byte[] { 1, 2 }, new byte[] { 3, 4, 5 }, hash, 120, 8, 1, true, old));
@@ -420,26 +427,45 @@ public static class MySqlProbe
             await CountRowsAsync(options, recordings.Table).ConfigureAwait(false), 1L);
 
         // 清理：只删 cutoff 之前的，新的一条留着。
-        // 注意 7001 刚被重传成 fresh 时间戳了，所以这里要再造一条「旧」的当被删对象。
+        // 注意 7001 刚被重传成 fresh 时间戳了，所以这里要另造「旧」的当被删对象。
         recordings.Record(new BattleRecording(7002, 43, seed, 3,
             new byte[] { 1 }, new byte[] { 2 }, hash, 10, 1, 0, true, fresh));
-        recordings.Record(new BattleRecording(7003, 44, seed, 3,
-            new byte[] { 1 }, new byte[] { 2 }, hash, 10, 1, 0, true, old));
-        SelfTestSuite.CheckEq("Prune 只删掉过期的那一场",
-            await recordings.PruneAsync(new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero), 100)
-                .ConfigureAwait(false), 1);
+        var cutoff = new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
+        foreach (var staleId in new long[] { 7003, 7004, 7005 })
+            recordings.Record(new BattleRecording(staleId, 44, seed, 3,
+                new byte[] { 1 }, new byte[] { 2 }, hash, 10, 1, 0, true, old));
+
+        // 一批只删 batch 条：这是 PruneAsync 在「表大到一次删不完」时的核心语义，
+        // 断言必须同时看「删掉几条」和「还剩几条旧行」，否则删光也算绿。
+        SelfTestSuite.CheckEq("Prune 一次只删 batch 条（删 2 条）",
+            await recordings.PruneAsync(cutoff, 2).ConfigureAwait(false), 2);
+        SelfTestSuite.CheckEq("删完一批后旧行还剩 1 条（没被一次删光）",
+            await CountRowsAsync(options, recordings.Table,
+                $"`recorded_at` < '{cutoff.DateTime:yyyy-MM-dd HH:mm:ss}'").ConfigureAwait(false), 1L);
+        SelfTestSuite.CheckEq("再删一批把剩下的旧行删掉",
+            await recordings.PruneAsync(cutoff, 100).ConfigureAwait(false), 1);
+        SelfTestSuite.CheckEq("旧行已清空",
+            await CountRowsAsync(options, recordings.Table,
+                $"`recorded_at` < '{cutoff.DateTime:yyyy-MM-dd HH:mm:ss}'").ConfigureAwait(false), 0L);
         SelfTestSuite.Check("过期的那场被删掉了", recordings.Find(7003) is null);
         SelfTestSuite.Check("没过期的那场还在", recordings.Find(7002) is not null);
         SelfTestSuite.Check("被重传过的那场（时间戳已是新的）也还在", recordings.Find(7001) is not null);
+        SelfTestSuite.CheckEq("微秒精度没被抹平（DATETIME(6) 而不是 DATETIME）",
+            recordings.Find(7002)?.RecordedAtUtc, fresh);
 
         await DropTableAsync(options, recordings.Table).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// 用另一条会话把表锁住，让批量写在 1 秒命令超时后失败——验证它走「返回值」而不是抛异常。
-    /// 返回 null 表示复现不出来（那这条检查就是无效的，判失败而不是静默放过）。
+    /// 让批量写「第二条」被行锁挡住超时，用来验证中断时**已完成的 outcome 被保留**。
+    /// <para>
+    /// 这里必须是行级锁而不是表级锁：表锁会让第一条就写不进去，<c>done</c> 恒等于 0，
+    /// 那样即使代码把已完成的 outcome 全丢掉、甚至回退成「整批异常冒出」，断言也照样绿——
+    /// 检查会变成永远为真的摆设。行锁 + 一条正常写入才真正压到 <c>done == 1</c> 那条路径。
+    /// </para>
     /// </summary>
-    private static async Task<Exception?> BatchUnderLockAsync(MySqlOptions options, string table)
+    private static async Task<(bool completedKept, bool restFailed, bool landed, Exception? error)?>
+        BatchUnderRowLockAsync(MySqlOptions options, string table)
     {
         var tight = new MySqlOptions
         {
@@ -448,19 +474,38 @@ public static class MySqlProbe
             OperationTimeout = TimeSpan.FromSeconds(1),
         };
         var repo = new MySqlPartitionedStateRepository<ProbePartitionedState>(tight, null, table);
+
+        // 让 9702 已存在（版本 1），才有行可锁
+        var lockedKey = StateKey.Of(ActorId.Player(9702));
+        await repo.SavePartitionsAsync(lockedKey, new ProbePartitionedState { Coins = 10, Wins = 1 }, 0,
+            new[] { ProbePartitionedState.Wallet }, CancellationToken.None).ConfigureAwait(false);
+
+        var fastKey = StateKey.Of(ActorId.Player(9701));
         var writes = new[]
         {
-            new StateWrite<ProbePartitionedState>(StateKey.Of(ActorId.Player(9701)),
+            // 这条必须真的成功落库：它是「已完成的 outcome 不能丢」的实证
+            new StateWrite<ProbePartitionedState>(fastKey,
                 new ProbePartitionedState { Coins = 1, Wins = 1 }, 0, new[] { ProbePartitionedState.Wallet }),
-            new StateWrite<ProbePartitionedState>(StateKey.Of(ActorId.Player(9702)),
-                new ProbePartitionedState { Coins = 2, Wins = 2 }, 0, new[] { ProbePartitionedState.Wallet }),
+            // 这条会被行锁挡住，1 秒后超时
+            new StateWrite<ProbePartitionedState>(lockedKey,
+                new ProbePartitionedState { Coins = 2, Wins = 2 }, 1, new[] { ProbePartitionedState.Wallet }),
         };
 
         await using var blocker = new MySqlConnection(options.ConnectionString);
         await blocker.OpenAsync().ConfigureAwait(false);
+        await using var tx = blocker.BeginTransaction();
         await using var lockCmd = blocker.CreateCommand();
-        lockCmd.CommandText = $"LOCK TABLES `{table}` WRITE";
-        await lockCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        lockCmd.Transaction = tx;
+        lockCmd.CommandText =
+            $"SELECT `id` FROM `{table}` WHERE `id` = @id FOR UPDATE";
+        lockCmd.Parameters.Add(new MySqlParameter("@id", MySqlDbType.VarChar)
+        {
+            Value = $"{lockedKey.Value}#{ProbePartitionedState.Wallet.Name}",
+        });
+        await using (var reader = await lockCmd.ExecuteReaderAsync().ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync().ConfigureAwait(false)) return null; // 没锁上，检查无效
+        }
 
         StateWriteOutcome[]? outcomes = null;
         Exception? thrown = null;
@@ -474,26 +519,33 @@ public static class MySqlProbe
         }
         finally
         {
-            lockCmd.CommandText = "UNLOCK TABLES";
-            await lockCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+            await tx.RollbackAsync().ConfigureAwait(false);
         }
 
-        // 抛出去了 = 没走返回值通道，这条检查失败
-        if (thrown is not null) return null;
-        if (outcomes is null || outcomes.Length != writes.Length) return null;
-        // 每条都得是显式失败，且带上原因；default 项会表现为「成功、版本 0」
-        foreach (var outcome in outcomes)
-            if (outcome.Succeeded || outcome.Error is null) return null;
-        return outcomes[0].Error;
+        if (thrown is not null || outcomes is null || outcomes.Length != writes.Length) return null;
+
+        // 第一条：真的成功，版本推进到 1；它在库里必须能读到——这正是会被重放毁掉的那笔
+        var landed = await repo.LoadAsync(fastKey, CancellationToken.None).ConfigureAwait(false);
+        var completedKept = outcomes[0].Succeeded && outcomes[0].Version == 1 && landed?.State.Coins == 1;
+        // 第二条与被中断后没跑到的：必须显式失败且带原因，绝不能是 default（= 成功、版本 0）
+        var restFailed = true;
+        for (int i = 1; i < outcomes.Length; i++)
+            if (outcomes[i].Succeeded || outcomes[i].Error is null) restFailed = false;
+
+        await repo.DeleteAsync(fastKey, CancellationToken.None).ConfigureAwait(false);
+        await repo.DeleteAsync(lockedKey, CancellationToken.None).ConfigureAwait(false);
+        return (completedKept, restFailed, landed is not null, outcomes[1].Error);
     }
 
     /// <summary>直接数行数：断言「重传没有新增行」只能看行数，不能看单条内容。</summary>
-    private static async Task<long> CountRowsAsync(MySqlOptions options, string table)
+    private static async Task<long> CountRowsAsync(MySqlOptions options, string table, string? where = null)
     {
         await using var conn = new MySqlConnection(options.ConnectionString);
         await conn.OpenAsync().ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = $"SELECT COUNT(*) FROM `{table}`";
+        cmd.CommandText = where is null
+            ? $"SELECT COUNT(*) FROM `{table}`"
+            : $"SELECT COUNT(*) FROM `{table}` WHERE {where}";
         return Convert.ToInt64(await cmd.ExecuteScalarAsync().ConfigureAwait(false));
     }
 
