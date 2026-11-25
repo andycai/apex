@@ -64,12 +64,44 @@ IRemoteSettlement        // 跨服结算：只写"结果"，不写对方状态
            {"kind":"room","zone":"z1","node":"node-1"}]}
 ```
 
-生成器（`src/NexTs.SourceGenerator/TopologySpec.cs`）已经能读它并产出 `Topology.g.cs`（`next/Server/Host/obj/generated/Topology.g.cs` 已存在）。本计划把 `IActorOwnership` 接到这份生成物上，并加一条 NXT 诊断：**同一个 kind 出现在两个 owner 里就是编译错误**（现在 NXT013 只报歧义警告）。
+生成器（`src/NexTs.SourceGenerator/TopologySpec.cs`）已经能读它并产出 `Topology.g.cs`（`next/Server/Host/obj/generated/Topology.g.cs` 已存在）。本计划把 `IActorOwnership` 接到这份生成物上，并加一条 NXT 诊断：**同一个 kind 出现在两个 owner 里就是编译错误**。
+
+> **计划修正（实测）**：原稿写「现在 NXT013 只报歧义警告」，读 `src/NexTs.SourceGenerator/TopologySpec.cs:84-92` 后发现它已经是 `DiagnosticSeverity.Error`，即「同 kind 归两个 node」早已是编译错误。这一条**无需再改**，计划里的对应工作量删掉。
 
 **关键原则（写进文档与架构测试）**：
 - **单一写入者**：一份玩家数据同一时刻只能有一个写入者。跨服线上事故九成根因是这条被破坏（道具复制、等级回退、结算丢包）。
 - **跨服优先结果回源**：跨服战由跨服服算，把**结果**（胜负、奖励列表）回写给各逻辑服，逻辑服自己落库。不要"跨服服直接写 A 服玩家的道具"。
 - **不做**：服务发现、Control Center、K8s 编排、租约式跨服写、分布式事务框架。
+
+#### 实施记录（已完成 2026-11-25）
+
+**落在 `src/NexTs.Core/Distribution/CrossServer.cs`**（单文件，零依赖，`using` 只有 BCL）：
+
+| 类型 | 作用 |
+| --- | --- |
+| `IActorOwnership` | `IsOwnedLocally(kind)` / `ZoneOfKind(kind)` / `NodeOfKind(kind)` |
+| `LocalOwnership` | 单服默认：恒 `true`，`ZoneOfKind`/`NodeOfKind` 返回 `null` |
+| `TopologyOwnership` | 收两个 `Func<string,string?>` 委托（Core 不能引用业务命名空间的生成物） |
+| `EndpointAddress` | `readonly record struct (Host, Port)`，`IsValid` 卡端口 1..65535 |
+| `IEndpointResolver` / `NoRemoteEndpoints` | 单服解不出任何远端地址 |
+| `CrossServerRequest` / `CrossServerReply` | 带 `IdemToken`，`IsSuccess => Error is null` |
+| `ICrossServerCall` / `UnavailableCrossServerCall` | 无通道时抛 `NotSupportedException` |
+| `RemoteSettlement` / `IRemoteSettlement` / `RejectingRemoteSettlement` | 结果回源，无入口时抛 |
+
+**四个「默认实现必须失败」的决定**（比功能本身更值得钉住，跨服事故的根因都是这三件事之一：悄悄当成本地、悄悄返回空、悄悄丢掉结果）：
+1. `TopologyOwnership` 对**未登记种类返回 `false`**，不是报错也不是 `true`。返回 `true` 会让两台机器同时以为自己是主人，症状是「偶发数据回退」，排查成本高一个数量级。
+2. `NoRemoteEndpoints` 解不出就 `false`，**绝不退回连本机**——否则配错的跨服调用会打到本地，拿本地另一份状态给远端玩家结算。
+3. `UnavailableCrossServerCall` / `RejectingRemoteSettlement` **抛异常**而非返回空应答。静默空应答会让业务把「跨服没配」当成「对端返回了空数据」，那是一次无声的数据丢失。
+4. `EndpointAddress` 端口越界当场判无效，不等连接超时。
+
+**架构规则第 7 条**（`tools/check_arch.py`）：`new\s+(?:TcpClient|UdpClient|Socket)\s*\(`，豁免 `src/NexTs.Transport.`、`src/NexTs.Core/Distribution/`、`tests/`（测传输行为时测试必须自己造裸连接，用 `ICrossServerCall` 就变成测自己）。理由：自己 new 连接等于绕过超时、幂等与归属判定，而这三样正是跨服事故的全部来源。**注入式验证**：往 `samples/Demo.Server/` 塞一行 `new TcpClient()` → 规则红；删除后 10 项通过。
+
+**自测 `[74]` 13 条**（`tests/NexTs.SelfTest/SelfTestDistribution.cs`，已进 `SelfTestSuite` 序列）：
+单服任何种类归本机 / 单服查询返回 `null` 而不是编节点名 / 本 zone 算本地 / 别 zone 不算 / **未登记不算本地** / 未登记 zone 为 `null` / `topology.json` 里的 kind 归属与 `Topology.IsLocalKind` 一致（2 条）/ 解不出远端地址 / 没通道时调用抛 `NotSupportedException` / 没结算入口时抛 / 端口 0 判无效 / 正常地址 `10.0.0.1:9000` 可打印。
+
+**判据进度**：✅ 7（架构规则）；⬜ 1–6（1 需 #10 的 `IdemToken`，3–4 需真正的双进程，6 需 #17 压测）。
+
+---
 
 ### 3.2 #10 跨实例状态表（L，1.5–2 周，条件性）
 

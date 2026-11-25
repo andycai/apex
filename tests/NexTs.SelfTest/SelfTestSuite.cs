@@ -755,6 +755,7 @@ public static partial class SelfTestSuite
         await QuotasAsync();
         await PersistFailuresAsync();
         await PushAsync();
+        await DistributionAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         return _failures;
