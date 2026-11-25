@@ -703,6 +703,20 @@ public static partial class SelfTestSuite
             Check("[50] 腾出可淘汰的条目后，新请求才重新登记",
                 full.TryBegin(KeyOf(4), out _) && full.Count == 2);
 
+            // ①'' 两种静默失效必须可数：它们是运维唯一能看见「幂等保护已经不如配置」的通道。
+            // 只断言行为不够——行为对、但数字没出来，等于下一次偶发双扣时仍然无从查起。
+            CheckEq("[50] 放弃登记计入 Dropped", full.Dropped, 1L);
+            CheckEq("[50] 容量上限可从实例读到（Dropped/Evicted 是否异常要对着它看）", full.Capacity, 2);
+            var evicting = new RequestDeduplicator(capacity: 2, window: TimeSpan.FromSeconds(30), clock: clock);
+            Check("[50] 两条已完成条目占满表",
+                evicting.TryBegin(KeyOf(1), out _) && evicting.TryBegin(KeyOf(2), out _));
+            evicting.Complete(KeyOf(1), new byte[] { 1 });
+            evicting.Complete(KeyOf(2), new byte[] { 2 });
+            Check("[50] 表满时挤掉最旧的已完成条目而不是拒绝新请求",
+                evicting.TryBegin(KeyOf(3), out _) && evicting.Count == 2);
+            CheckEq("[50] 挤掉已完成条目计入 Evicted（重放窗口被容量压缩）", evicting.Evicted, 1L);
+            CheckEq("[50] 挤掉不是丢弃：Dropped 仍为 0", evicting.Dropped, 0L);
+
             // ② 令牌：过期后仍有 clockSkew 宽限，超过宽限才失效
             var token = new SignedToken(new byte[32], clockSkew: TimeSpan.FromSeconds(10), clock: clock);
             var issued = token.Issue(42, clock.UtcNow.AddSeconds(30));

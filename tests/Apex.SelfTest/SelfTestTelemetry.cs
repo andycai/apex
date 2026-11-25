@@ -19,6 +19,8 @@ using Apex.Hosting;
 using Apex.Persistence;
 using Apex.Protocol;
 using Apex.Server;
+using Apex.Sessions;
+using Apex.Time;
 using Apex.Transport.Tcp;
 
 namespace Apex.Demo;
@@ -157,6 +159,35 @@ public static partial class SelfTestSuite
         finally
         {
             await probeServer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        // ⑤ 去重表的两种静默失效必须能从标准快照里读到。
+        // 为什么单独测：它们不发日志、不发事件，只有指标这一个出口；
+        // 出口没接上的话，代码里数得再对，运维看到的仍然是「什么都没发生」。
+        using (var dedupeMetrics = new MetricsCollector())
+        {
+            var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+            var dedupe = new RequestDeduplicator(capacity: 1, window: TimeSpan.FromSeconds(30), clock: clock);
+            RequestDeduplicator.Key KeyOf(int requestId) => RequestDeduplicator.Key.OfRequest(
+                uid: 1, connectionId: 1, msgId: MsgIds.GetProfileReq, requestId: requestId);
+
+            dedupe.TryBegin(KeyOf(1), out _);   // 登记一条，占满
+            dedupe.TryBegin(KeyOf(2), out _);   // 在飞占满 → 放弃登记 → dropped
+            dedupe.Complete(KeyOf(1), new byte[] { 1 });
+            dedupe.TryBegin(KeyOf(3), out _);   // 挤掉已完成的那条 → evicted
+
+            var dedupeReport = dedupeMetrics.Snapshot();
+            CheckEq("[68] 去重丢弃进入指标快照（非 0 = 有请求没有重放保护）", dedupeReport.DedupeDropped, 1L);
+            CheckEq("[68] 去重挤掉进入指标快照（非 0 = 窗口被容量压缩）", dedupeReport.DedupeEvicted, 1L);
+            Check("[68] 去重表条目数峰值进入指标快照",
+                dedupeReport.MaxDedupeEntries == 1, $"(max={dedupeReport.MaxDedupeEntries})");
+
+            string dedupeJson = HealthProbe.MetricsJson(dedupeReport);
+            Check("[68] /metrics 的 JSON 含三个去重字段",
+                dedupeJson.Contains("\"dedupeDropped\":1", StringComparison.Ordinal)
+                && dedupeJson.Contains("\"dedupeEvicted\":1", StringComparison.Ordinal)
+                && dedupeJson.Contains("\"maxDedupeEntries\":1", StringComparison.Ordinal),
+                $"({dedupeJson})");
         }
     }
 

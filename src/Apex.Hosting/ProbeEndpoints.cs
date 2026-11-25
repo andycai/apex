@@ -130,6 +130,11 @@ public static class HealthProbe
         sb.Append(",\"rateLimited\":").Append(report.RateLimited);
         sb.Append(",\"kicked\":").Append(report.Kicked);
         sb.Append(",\"slowConsumerDropped\":").Append(report.SlowConsumerDropped);
+        // 去重表的三种数放一处：dropped 非 0 是缺陷（无重放保护），
+        // evicted 非 0 只是窗口被压缩，maxEntries 对着容量看余量。
+        sb.Append(",\"dedupeDropped\":").Append(report.DedupeDropped);
+        sb.Append(",\"dedupeEvicted\":").Append(report.DedupeEvicted);
+        sb.Append(",\"maxDedupeEntries\":").Append(report.MaxDedupeEntries);
         sb.Append(",\"handlers\":[");
         for (int i = 0; i < report.Handlers.Count; i++)
         {

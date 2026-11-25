@@ -27,6 +27,9 @@ public sealed class MetricsCollector : IDisposable
     private long _rateLimited;
     private long _kicked;
     private long _slowConsumer;
+    private long _dedupeDropped;
+    private long _dedupeEvicted;
+    private int _maxDedupeEntries;
     private int _maxMailboxDepth;
     private long _mailboxSamples;
     private long _mailboxDepthSum;
@@ -73,12 +76,22 @@ public sealed class MetricsCollector : IDisposable
 
     private void OnInt(Instrument instrument, int value, ReadOnlySpan<KeyValuePair<string, object?>> tags, object? state)
     {
-        if (instrument != ApexTelemetry.MailboxDepth) return;
-        lock (_gate)
+        if (instrument == ApexTelemetry.MailboxDepth)
         {
-            _mailboxSamples++;
-            _mailboxDepthSum += value;
-            if (value > _maxMailboxDepth) _maxMailboxDepth = value;
+            lock (_gate)
+            {
+                _mailboxSamples++;
+                _mailboxDepthSum += value;
+                if (value > _maxMailboxDepth) _maxMailboxDepth = value;
+            }
+        }
+        else if (instrument == ApexTelemetry.DedupeEntries)
+        {
+            // 只要峰值：运维要回答的是「离容量上限还有多远」，均值没有意义。
+            lock (_gate)
+            {
+                if (value > _maxDedupeEntries) _maxDedupeEntries = value;
+            }
         }
     }
 
@@ -88,6 +101,8 @@ public sealed class MetricsCollector : IDisposable
         else if (instrument == ApexTelemetry.RateLimited) Interlocked.Add(ref _rateLimited, value);
         else if (instrument == ApexTelemetry.Kicked) Interlocked.Add(ref _kicked, value);
         else if (instrument == ApexTelemetry.SlowConsumerDropped) Interlocked.Add(ref _slowConsumer, value);
+        else if (instrument == ApexTelemetry.DedupeDropped) Interlocked.Add(ref _dedupeDropped, value);
+        else if (instrument == ApexTelemetry.DedupeEvicted) Interlocked.Add(ref _dedupeEvicted, value);
     }
 
     /// <summary>取一份快照。调用方拿到的是一份拷贝，可以安全地跨线程读。</summary>
@@ -122,7 +137,10 @@ public sealed class MetricsCollector : IDisposable
                 Interlocked.Read(ref _inFlightRpc),
                 Interlocked.Read(ref _rateLimited),
                 Interlocked.Read(ref _kicked),
-                Interlocked.Read(ref _slowConsumer));
+                Interlocked.Read(ref _slowConsumer),
+                Interlocked.Read(ref _dedupeDropped),
+                Interlocked.Read(ref _dedupeEvicted),
+                _maxDedupeEntries);
         }
     }
 
@@ -195,7 +213,14 @@ public readonly record struct HandlerLatency(int MsgId, long Count, double P50Ms
 
 public readonly record struct PersistLatency(string Kind, long Count, double P50Ms, double P99Ms, double MaxMs, int Conflicts);
 
-/// <summary>一份指标快照。<see cref="Handlers"/> 与 <see cref="Persists"/> 已按 p99 降序。</summary>
+/// <summary>
+/// 一份指标快照。<see cref="Handlers"/> 与 <see cref="Persists"/> 已按 p99 降序。
+/// <para>
+/// <see cref="DedupeDropped"/> 非 0 = 有请求完全没获重放保护（缺陷信号）；
+/// <see cref="DedupeEvicted"/> 非 0 = 重放窗口被容量压缩过（正常，但有效窗口不再是配置值）；
+/// <see cref="MaxDedupeEntries"/> 与去重表容量对比，就知道还剩多少余量。
+/// </para>
+/// </summary>
 public readonly record struct MetricsReport(
     IReadOnlyList<HandlerLatency> Handlers,
     IReadOnlyList<PersistLatency> Persists,
@@ -204,4 +229,7 @@ public readonly record struct MetricsReport(
     long InFlightRpc,
     long RateLimited,
     long Kicked,
-    long SlowConsumerDropped);
+    long SlowConsumerDropped,
+    long DedupeDropped,
+    long DedupeEvicted,
+    int MaxDedupeEntries);
