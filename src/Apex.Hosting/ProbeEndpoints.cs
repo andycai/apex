@@ -249,10 +249,13 @@ public static class StatsReporter
         {
             log(build());
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            // 带上类型与消息：只写「采样失败」的话，采样器真坏了（而不是日志管道断了）时，
+            // 运维看到的是一行无限重复的中文，无法定位。栈不在这里打：它是固定的一条调用链，
+            // 每次周期都完整打一遍只会把日志尾部变成噪声。
             // 写日志本身失败（管道断了、控制台关了）也只能放弃：再试一次没有意义。
-            try { log("[stats] 采样失败（下一轮继续）"); } catch (Exception) { }
+            try { log($"[stats] 采样失败（下一轮继续）：{ex.GetType().Name}: {ex.Message}"); } catch (Exception) { }
         }
     }
 

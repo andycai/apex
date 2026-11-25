@@ -210,8 +210,10 @@ public static partial class SelfTestSuite
             Check("[68] 采样抛异常只丢一行，循环不受影响",
                 statsLines.Count == 3 && statsLines[0] == "[stats] ok" && statsLines[2] == "[stats] 下一轮",
                 $"(count={statsLines.Count})");
-            Check("[68] 采样失败留下一条可见的失败行",
-                statsLines[1].Contains("采样失败", StringComparison.Ordinal), $"({statsLines[1]})");
+            Check("[68] 采样失败留下一条可定位的失败行",
+                statsLines[1].Contains("采样失败", StringComparison.Ordinal)
+                && statsLines[1].Contains("InvalidOperationException", StringComparison.Ordinal)
+                && statsLines[1].Contains("snapshot 炸了", StringComparison.Ordinal), $"({statsLines[1]})");
             StatsReporter.TryEmit(_ => throw new IOException("控制台关了"), () => "[stats] 无人接收");
             StatsReporter.TryEmit(statsLines.Add, () => "[stats] 还在");
             Check("[68] 连日志都写不出去也不向外抛，下一次照样打",
