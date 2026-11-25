@@ -2,8 +2,10 @@ using Apex.Actors;
 using Apex.Demo.Generated;
 using Apex.Persistence;
 using Apex.Persistence.MySql;
+using Apex.Security;
 using Apex.Timers;
 using MySqlConnector;
+using NextBattle;
 
 namespace Apex.Demo;
 
@@ -254,6 +256,12 @@ public static class MySqlProbe
         // 而这条路径在单份状态仓储上测不出来（那边的冲突是 WHERE 不匹配，两种语义都报 0 行）。
         await PartitionedAsync(options).ConfigureAwait(false);
 
+        // ── 审计与录像：两条只被宿主「建表」用到的实现 ──
+        // 这两个适配器在 --mysql 主自测里一行业务都不写（审计/录像用例都跑内存实现），
+        // 所以它们的列类型往返（TINYINT→bool、ulong→hex、DATETIME）只能在这里验。
+        await AuditAsync(options).ConfigureAwait(false);
+        await RecordingAsync(options).ConfigureAwait(false);
+
         // 探针表保持干净，下一轮从零开始
         await DropTableAsync(options, repo.Table).ConfigureAwait(false);
         await DropTableAsync(options, outbox.Table).ConfigureAwait(false);
@@ -316,11 +324,177 @@ public static class MySqlProbe
         SelfTestSuite.CheckEq("批量写成功后新键真的落库",
             (await partitioned.LoadAsync(freshKey, ct).ConfigureAwait(false))?.State.Coins, 5L);
 
+        // 中途失败必须是返回值而不是异常（契约：异常通道只留给「整批连不上库」），
+        // 并且没跑到的那些不能留成 default(StateWriteOutcome)——那等于「成功、版本 0」。
+        var lockedError = await BatchUnderLockAsync(options, partitioned.Table).ConfigureAwait(false);
+        SelfTestSuite.Check("批量写中途失败不抛异常（改成受影响行数/状态报出）", lockedError is not null);
+
+        // 取消是调用方的意图，必须原样冒出去，不能被降级成「失败结果」
+        using (var canceled = new CancellationTokenSource())
+        {
+            canceled.Cancel();
+            var cancelError = await ExpectAnyErrorAsync(
+                () => partitioned.SaveBatchAsync(writes, canceled.Token)).ConfigureAwait(false);
+            SelfTestSuite.Check("批量写取消时原样抛 OperationCanceledException",
+                cancelError is OperationCanceledException);
+        }
+
         await partitioned.DeleteAsync(key, ct).ConfigureAwait(false);
         SelfTestSuite.Check("分区删除后读回 null",
             await partitioned.LoadAsync(key, ct).ConfigureAwait(false) is null);
 
         await DropTableAsync(options, partitioned.Table).ConfigureAwait(false);
+    }
+
+    /// <summary>审计端：只追加、按目标倒序读、可空字段往返。</summary>
+    private static async Task AuditAsync(MySqlOptions options)
+    {
+        var ct = CancellationToken.None;
+        var audit = new MySqlAuditSink(options);
+        await DropTableAsync(options, audit.Table).ConfigureAwait(false);
+        await audit.CreateSchemaAsync().ConfigureAwait(false);
+
+        var at1 = new DateTimeOffset(2026, 3, 4, 5, 6, 7, TimeSpan.Zero);
+        await audit.WriteAsync(new AuditEntry(at1, 11, "grant", 42, "dev-1", "note-1"), ct)
+            .ConfigureAwait(false);
+        await audit.WriteAsync(new AuditEntry(at1.AddMinutes(5), 12, "revoke", 42, null, null), ct)
+            .ConfigureAwait(false);
+        await audit.WriteAsync(new AuditEntry(at1.AddMinutes(10), 13, "grant", 99, "dev-3", "other"), ct)
+            .ConfigureAwait(false);
+
+        var forTarget = await audit.RecentForTargetAsync(42, 10, ct).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("审计按目标过滤后剩 2 条", forTarget.Count, 2);
+        SelfTestSuite.CheckEq("审计按时间倒序（最新在前）", forTarget[0].Action, "revoke");
+        SelfTestSuite.CheckEq("审计时间戳往返无损", forTarget[1].AtUtc, at1);
+        SelfTestSuite.CheckEq("审计可空设备号往返无损", forTarget[1].DeviceId, "dev-1");
+        SelfTestSuite.CheckEq("审计可空详情往返无损", forTarget[1].Detail, "note-1");
+        SelfTestSuite.Check("审计写空设备号读回 null", forTarget[0].DeviceId is null);
+        SelfTestSuite.CheckEq("审计 limit 生效（取 1 条）",
+            (await audit.RecentForTargetAsync(42, 1, ct).ConfigureAwait(false)).Count, 1);
+        SelfTestSuite.CheckEq("审计对没被操作过的账号读回 0 条",
+            (await audit.RecentForTargetAsync(4242, 10, ct).ConfigureAwait(false)).Count, 0);
+
+        await DropTableAsync(options, audit.Table).ConfigureAwait(false);
+    }
+
+    /// <summary>录像端：upsert 同一场、列类型往返、显式清理只删过期的。</summary>
+    private static async Task RecordingAsync(MySqlOptions options)
+    {
+        // 录像接口本身是同步的（IBattleRecordingSink），但探针是异步方法：建的删表的等待走 await。
+        var recordings = new MySqlBattleRecordingSink(options);
+        await DropTableAsync(options, recordings.Table).ConfigureAwait(false);
+        await recordings.CreateSchemaAsync().ConfigureAwait(false);
+
+        // 故意用超过 int32 的值：seed 是 ulong，MySQL 没有无符号 64 位，存的是 16 进制字符串
+        const ulong seed = 0xFEDC_BA98_7654_3210UL;
+        const ulong hash = 0x0123_4567_89AB_CDEFUL;
+        var old = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var fresh = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+
+        recordings.Record(new BattleRecording(7001, 42, seed, 3,
+            new byte[] { 1, 2 }, new byte[] { 3, 4, 5 }, hash, 120, 8, 1, true, old));
+
+        SelfTestSuite.Check("录像不存在的场次找回来是 null", recordings.Find(9999) is null);
+
+        var found = recordings.Find(7001);
+        SelfTestSuite.CheckEq("录像种子（ulong）往返无损", found?.Seed, seed);
+        SelfTestSuite.CheckEq("录像摘要（ulong）往返无损", found?.ResultHash, hash);
+        SelfTestSuite.CheckEq("录像规则版本往返无损", found?.RuleVersion, 3);
+        // byte[] 必须按内容比：CheckEq 用的是 EqualityComparer<T>.Default，对数组就是引用相等
+        SelfTestSuite.Check("录像 setup 字节往返无损", found is not null && found.Setup.SequenceEqual(new byte[] { 1, 2 }));
+        SelfTestSuite.Check("录像 commands 字节往返无损",
+            found is not null && found.Commands.SequenceEqual(new byte[] { 3, 4, 5 }));
+        SelfTestSuite.CheckEq("录像 ticks 往返无损", found?.Ticks, 120);
+        SelfTestSuite.CheckEq("录像 actions 往返无损", found?.Actions, 8);
+        SelfTestSuite.CheckEq("录像胜方往返无损", found?.WinnerSide, 1);
+        SelfTestSuite.Check("录像 matched（TINYINT→bool）往返无损", found?.Matched == true);
+        SelfTestSuite.CheckEq("录像时间戳往返无损", found?.RecordedAtUtc, old);
+
+        // 重传同一场：覆盖而不是撞主键（客户端的重试不该变成报错）
+        recordings.Record(new BattleRecording(7001, 42, seed, 3,
+            new byte[] { 9 }, new byte[] { 8 }, hash, 130, 9, 2, false, fresh));
+        var replaced = recordings.Find(7001);
+        SelfTestSuite.CheckEq("重传同一场覆盖 ticks", replaced?.Ticks, 130);
+        SelfTestSuite.Check("重传同一场覆盖 matched", replaced?.Matched == false);
+        SelfTestSuite.CheckEq("重传没有新增行（battle_id 是主键）",
+            await CountRowsAsync(options, recordings.Table).ConfigureAwait(false), 1L);
+
+        // 清理：只删 cutoff 之前的，新的一条留着。
+        // 注意 7001 刚被重传成 fresh 时间戳了，所以这里要再造一条「旧」的当被删对象。
+        recordings.Record(new BattleRecording(7002, 43, seed, 3,
+            new byte[] { 1 }, new byte[] { 2 }, hash, 10, 1, 0, true, fresh));
+        recordings.Record(new BattleRecording(7003, 44, seed, 3,
+            new byte[] { 1 }, new byte[] { 2 }, hash, 10, 1, 0, true, old));
+        SelfTestSuite.CheckEq("Prune 只删掉过期的那一场",
+            await recordings.PruneAsync(new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero), 100)
+                .ConfigureAwait(false), 1);
+        SelfTestSuite.Check("过期的那场被删掉了", recordings.Find(7003) is null);
+        SelfTestSuite.Check("没过期的那场还在", recordings.Find(7002) is not null);
+        SelfTestSuite.Check("被重传过的那场（时间戳已是新的）也还在", recordings.Find(7001) is not null);
+
+        await DropTableAsync(options, recordings.Table).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 用另一条会话把表锁住，让批量写在 1 秒命令超时后失败——验证它走「返回值」而不是抛异常。
+    /// 返回 null 表示复现不出来（那这条检查就是无效的，判失败而不是静默放过）。
+    /// </summary>
+    private static async Task<Exception?> BatchUnderLockAsync(MySqlOptions options, string table)
+    {
+        var tight = new MySqlOptions
+        {
+            ConnectionString = options.ConnectionString,
+            TablePrefix = options.TablePrefix,
+            OperationTimeout = TimeSpan.FromSeconds(1),
+        };
+        var repo = new MySqlPartitionedStateRepository<ProbePartitionedState>(tight, null, table);
+        var writes = new[]
+        {
+            new StateWrite<ProbePartitionedState>(StateKey.Of(ActorId.Player(9701)),
+                new ProbePartitionedState { Coins = 1, Wins = 1 }, 0, new[] { ProbePartitionedState.Wallet }),
+            new StateWrite<ProbePartitionedState>(StateKey.Of(ActorId.Player(9702)),
+                new ProbePartitionedState { Coins = 2, Wins = 2 }, 0, new[] { ProbePartitionedState.Wallet }),
+        };
+
+        await using var blocker = new MySqlConnection(options.ConnectionString);
+        await blocker.OpenAsync().ConfigureAwait(false);
+        await using var lockCmd = blocker.CreateCommand();
+        lockCmd.CommandText = $"LOCK TABLES `{table}` WRITE";
+        await lockCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+
+        StateWriteOutcome[]? outcomes = null;
+        Exception? thrown = null;
+        try
+        {
+            outcomes = await repo.SaveBatchAsync(writes, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            thrown = ex;
+        }
+        finally
+        {
+            lockCmd.CommandText = "UNLOCK TABLES";
+            await lockCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+
+        // 抛出去了 = 没走返回值通道，这条检查失败
+        if (thrown is not null) return null;
+        if (outcomes is null || outcomes.Length != writes.Length) return null;
+        // 每条都得是显式失败，且带上原因；default 项会表现为「成功、版本 0」
+        foreach (var outcome in outcomes)
+            if (outcome.Succeeded || outcome.Error is null) return null;
+        return outcomes[0].Error;
+    }
+
+    /// <summary>直接数行数：断言「重传没有新增行」只能看行数，不能看单条内容。</summary>
+    private static async Task<long> CountRowsAsync(MySqlOptions options, string table)
+    {
+        await using var conn = new MySqlConnection(options.ConnectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT COUNT(*) FROM `{table}`";
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync().ConfigureAwait(false));
     }
 
     /// <summary>探针自己的分区状态：两份大小一致的快照，用来验「只写脏分区」。</summary>

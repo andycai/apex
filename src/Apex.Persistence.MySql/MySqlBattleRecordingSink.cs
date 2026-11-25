@@ -29,6 +29,7 @@ public sealed class MySqlBattleRecordingSink : IBattleRecordingSink
     private readonly string _connectionString;
     private readonly string _table;
     private readonly TimeSpan _operationTimeout;
+    private readonly int CommandTimeoutSeconds;
 
     public string Table => _table;
 
@@ -39,6 +40,8 @@ public sealed class MySqlBattleRecordingSink : IBattleRecordingSink
         _connectionString = MySqlSession.ConnectionString(options);
         _table = tableName is null ? MySqlSchema.RecordingTable(options) : MySqlSchema.Identifier(tableName);
         _operationTimeout = options.OperationTimeout;
+        // MySqlConnector 把 0 当「无限」，所以下限留 1 秒
+        CommandTimeoutSeconds = Math.Max(1, (int)Math.Ceiling(_operationTimeout.TotalSeconds));
     }
 
     /// <summary>建表。必须在第一场战斗之前调——表不存在时 <c>Record</c> 会抛异常，而它在战斗提交路径上。</summary>
@@ -48,11 +51,14 @@ public sealed class MySqlBattleRecordingSink : IBattleRecordingSink
     public void Record(BattleRecording recording)
     {
         ArgumentNullException.ThrowIfNull(recording);
-        using var timeout = MySqlSession.LinkedTimeout(CancellationToken.None, _operationTimeout);
 
         using var conn = new MySqlConnection(_connectionString);
         conn.Open();
         using var cmd = conn.CreateCommand();
+        // 同步接口，没法把 CancellationToken 交给驱动，所以超时只能靠 CommandTimeout 表达。
+        // 这里曾经写的是 `using var timeout = LinkedTimeout(...)`——那个 CTS 没人观察，
+        // 读起来像有守卫、其实到点只是自己取消一次。
+        cmd.CommandTimeout = CommandTimeoutSeconds;
         // upsert 而不是 insert：客户端重传同一场战斗（同一 battleId）应该覆盖而不是把「重传」变成报错。
         // 与 Mongo 的 ReplaceOne(IsUpsert) 同语义。
         cmd.CommandText = $"""
@@ -97,11 +103,10 @@ public sealed class MySqlBattleRecordingSink : IBattleRecordingSink
     /// <summary>取一场录像；不存在返回 <c>null</c>（接口约定：不抛）。</summary>
     public BattleRecording? Find(long battleId)
     {
-        using var timeout = MySqlSession.LinkedTimeout(CancellationToken.None, _operationTimeout);
-
         using var conn = new MySqlConnection(_connectionString);
         conn.Open();
         using var cmd = conn.CreateCommand();
+        cmd.CommandTimeout = CommandTimeoutSeconds;
         cmd.CommandText = $"""
             SELECT `uid`, `seed`, `rule_version`, `setup`, `commands`, `result_hash`,
                    `ticks`, `actions`, `winner_side`, `matched`, `recorded_at`
