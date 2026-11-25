@@ -82,9 +82,13 @@ internal static class Program
             if (args[i] == "--load-tokens") loadTokens = args[i + 1];
         }
 
-        // AOT：内存仓储的状态快照必须走 source-gen 元数据。反射式 JSON 在 Native AOT 下被关掉，
+        // AOT：仓储的状态快照必须走 source-gen 元数据。反射式 JSON 在 Native AOT 下被关掉，
         // 而它是在 Actor 提交路径上抛的——表现为「所有经济操作提交失败」而不是一句启动错误。
+        // 每条持久化路径共用这份元数据：内存仓储、MySQL。MySQL 分区仓储的分区体类型是运行时才知道的，
+        // 要的是带 resolver 的 Options 而不是单个 JsonTypeInfo；这个演示的 PlayerState 不分片，
+        // 所以宿主不设它，用了分区仓储的宿主（见 Bench.CardSlg）才需要。
         InMemoryStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
+        MySqlStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
 
         // 纯客户端压测：不建服务端，连已经在跑的 --serve 进程。
         // 凭据从服务端日志里抄，文件每行 account:password（票由服务进程内的随机密钥签出，跨进程造不出来）。
@@ -140,7 +144,8 @@ internal static class Program
         MySqlOptions? mysqlOptions = mysql is null ? null : new MySqlOptions { ConnectionString = mysql };
         IStateRepository<PlayerState> repository =
             mongo is not null ? MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo })
-            : mysqlOptions is not null ? new MySqlStateRepository<PlayerState>(mysqlOptions)
+            : mysqlOptions is not null
+                ? new MySqlStateRepository<PlayerState>(mysqlOptions, typeInfo: DemoJson.Default.PlayerState)
             : new InMemoryStateRepository<PlayerState>();
         // MySQL 不会像 Mongo 那样「第一笔写凭空造出集合」：表不存在时报 Table 'xxx' doesn't exist，
         // 而它在 Actor 提交路径上，表现成「所有经济操作提交失败」。所以建表在装配期做完。

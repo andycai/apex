@@ -34,6 +34,11 @@ public static class MySqlProbe
     {
         Console.WriteLine($"== MySQL 仓储实测（{connectionString} / 表前缀 {ProbePrefix}）==");
 
+        // 探针本身也要能在 AOT 发布件下跑（scripts/aot.sh 用它当「AOT 下 MySQL 必须可用」的判据），
+        // 所以元数据在这里就地登记。JIT 下这两行是空操作：有元数据就走 source-gen，没有才走反射。
+        MySqlStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
+        MySqlPartitionedStateRepository<ProbePartitionedState>.DefaultJsonOptions = MySqlProbeJson.Default.Options;
+
         // 1s 超时：探针的意义之一是证明「连不上会快速失败」而不是挂死
         var options = new MySqlOptions
         {
@@ -575,7 +580,7 @@ public static class MySqlProbe
         public Type BodyTypeOf(StatePartition partition) => typeof(ProbePartitionBody);
     }
 
-    private sealed class ProbePartitionBody
+    internal sealed class ProbePartitionBody
     {
         public long Value { get; set; }
     }
@@ -628,4 +633,14 @@ public static class MySqlProbe
             return ex;
         }
     }
+}
+
+/// <summary>
+/// 探针的分区体快照的 source-gen 元数据。只登记 <see cref="MySqlProbe.ProbePartitionBody"/>：
+/// 分区仓储是按 <c>BodyTypeOf</c> 给出的类型逐个序列化的，需要的是这一个；<c>JsonSerializerOptions</c>
+/// 从上下文取，resolver 只认登记过的类型，AOT 下就不会退到反射。
+/// </summary>
+[System.Text.Json.Serialization.JsonSerializable(typeof(MySqlProbe.ProbePartitionBody))]
+internal partial class MySqlProbeJson : System.Text.Json.Serialization.JsonSerializerContext
+{
 }
