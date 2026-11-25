@@ -67,6 +67,32 @@ public static class ApexTelemetry
         Meter.CreateCounter<long>("apex.push.dropped", unit: "{frame}",
             description: "出站推送队列满而被丢弃的帧数（连接还在，只是跟不上）");
 
+    /// <summary>
+    /// 登记瞬间去重表里的条目数。<see cref="Histogram{T}"/> 而不是 gauge：
+    /// 这里没有后台采样循环（见 RequestDeduplicator 的容量闸门），
+    /// 数字就是在「一次请求被记下来」那一刻量的。峰值接近容量上限，就是该调容量的时机。
+    /// </summary>
+    public static readonly Histogram<int> DedupeEntries =
+        Meter.CreateHistogram<int>("apex.dedupe.entries", unit: "{item}",
+            description: "登记一条新请求时去重表里的条目数（峰值反映离容量上限还有多远）");
+
+    /// <summary>
+    /// 因表满被挤掉的**已完成**条目。非 0 不是错误：它只说明配置的重放窗口
+    /// 在实际吞吐下退化成「最近 N 条」，有效窗口 = Capacity / 每秒请求数。
+    /// </summary>
+    public static readonly Counter<long> DedupeEvicted =
+        Meter.CreateCounter<long>("apex.dedupe.evicted", unit: "{request}",
+            description: "去重表满而挤掉的已完成响应数（重放窗口被容量压缩，不是错误）");
+
+    /// <summary>
+    /// 因表里全是在执行的条目而放弃登记的请求数。**非 0 就是缺陷信号**：
+    /// 这些请求没有任何重放保护，客户端重发会真的再执行一次。
+    /// 两个成因：并发在飞超过容量，或者大量 handler 挂住不返回。
+    /// </summary>
+    public static readonly Counter<long> DedupeDropped =
+        Meter.CreateCounter<long>("apex.dedupe.dropped", unit: "{request}",
+            description: "未获重放保护的请求数（并发在飞超过去重容量或 handler 挂住，非 0 即缺陷）");
+
     public static readonly Counter<long> OutboxApplied = Meter.CreateCounter<long>(
         "apex.outbox.applied", unit: "{op}", description: "外部副作用投递成功并删掉记录的笔数");
 
