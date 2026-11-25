@@ -2,6 +2,7 @@ using System.Threading.Channels;
 using NexTs.Diagnostics;
 using NexTs.Persistence;
 using NexTs.Time;
+using NexTs.Timers;
 
 namespace NexTs.Actors;
 
@@ -73,6 +74,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     /// <summary>构造期算一次：运行期热路径上不再做类型判断。</summary>
     private readonly IPartitionedStateRepository<TState>? _partitioned;
+
+    /// <summary>定时器入口；null = 宿主没配定时器服务，业务调用会拿到明确报错而不是静默不排。</summary>
+    private readonly ITimerScheduler? _timers;
     private Exception? _lastPersistError;
     private long _version;
     private Exception? _activationError;
@@ -101,10 +105,12 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         IClock clock,
         TimeSpan? persistInterval = null,
         TimeSpan? askTimeout = null,
-        int mailboxCapacity = DefaultMailboxCapacity)
+        int mailboxCapacity = DefaultMailboxCapacity,
+        ITimerScheduler? timers = null)
     {
         Id = id;
         _repository = repository;
+        _timers = timers;
         // 构造期就把「仓储支持增量写、但状态类型没实现分区」这种错配挡住。
         // 放运行期的话，症状是「配置了增量写却一直没有效果」，没有任何报错。
         _partitioned = repository as IPartitionedStateRepository<TState>;
@@ -171,6 +177,54 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     /// <summary>返回 null 表示不回包；返回对象即作为 Ask 的结果。</summary>
     protected abstract ValueTask<object?> HandleAsync(object message, CancellationToken ct);
+
+    /// <summary>
+    /// 定时器到点的钩子。**在邮箱单 reader 上执行**，所以与业务消息严格串行——
+    /// 不需要在自己的实现里加锁，也不会与 <see cref="HandleAsync"/> 并发读同一份 State。
+    ///
+    /// <para>
+    /// 默认实现直接返回：宿主给 actor 排了定时器、而类型忘了 override，症状是
+    /// 「时间到了但什么都没发生」，所以 <see cref="ScheduleTimerAsync"/> 的文档里
+    /// 写明必须先实现这个钩子。
+    /// </para>
+    ///
+    /// <para>
+    /// <b>投递是 at-least-once</b>：框架不在这里删定时器，删除由业务在结算成功后
+    /// 调 <see cref="CancelTimerAsync"/> 完成。因此实现必须幂等——重启后同一条事件会再来一次。
+    /// </para>
+    /// </summary>
+    protected virtual ValueTask OnTimerAsync(TimerFired fired, CancellationToken ct) => ValueTask.CompletedTask;
+
+    /// <summary>
+    /// 排一条定时器，同名覆盖。**返回即已持久化**，所以成功返回后可以回包给客户端。
+    ///
+    /// 只能在 <see cref="HandleAsync"/> / <see cref="OnTimerAsync"/> 里调用：
+    /// 它要读当前状态来决定 payload。
+    /// </summary>
+    protected ValueTask ScheduleTimerAsync(
+        string timerId, DateTimeOffset dueAt, string payload, CancellationToken ct)
+    {
+        EnsureTimers();
+        return _timers!.ScheduleAsync(Id, timerId, dueAt, payload, ct);
+    }
+
+    /// <summary>取消一条定时器。不存在也算成功。**必须在结算成功之后调**，顺序反了会丢事件。</summary>
+    protected ValueTask CancelTimerAsync(string timerId, CancellationToken ct)
+    {
+        EnsureTimers();
+        return _timers!.CancelAsync(Id, timerId, ct);
+    }
+
+    /// <summary>
+    /// 宿主要么全配、要么全不配。半个配置的症状是「排了定时器但从来不触发」——
+    /// 那种要等到玩家投诉才被发现，所以这里当场报。
+    /// </summary>
+    private void EnsureTimers()
+    {
+        if (_timers is null)
+            throw new InvalidOperationException(
+                $"Actor {Id} 没有定时器服务：宿主构造 ActorBase 时必须传入 ITimerScheduler");
+    }
 
     /// <summary>整份状态脏了（不分区的状态只用这个）。</summary>
     protected void MarkDirty()
@@ -318,6 +372,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 LastActiveUtc = _clock.UtcNow.UtcDateTime;
                 try
                 {
+                    // 定时器走独立钩子而不是塞进 HandleAsync：业务的 switch 分支里
+                    // 混进一个框架类型，会让每个 actor 都要写一条自己不该关心的 case，
+                    // 而漏写的 symptom 是运行期抛「未知 Actor 消息」。
+                    if (item is TellItem { Message: TimerFired fired })
+                    {
+                        await OnTimerAsync(fired, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
                     var result = await HandleAsync(GetMessage(item), ct).ConfigureAwait(false);
                     if (item is AskItem ask) ask.Tcs.TrySetResult(result ?? null!);
                 }

@@ -750,6 +750,7 @@ public static partial class SelfTestSuite
         await CompositeTransportAsync();
         await LoginCredentialPathsAsync();
         await TelemetryAsync();
+        await TimersAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         return _failures;

@@ -17,20 +17,33 @@ public sealed class MongoOptions
     /// 连接池上限。驱动默认 100，而「每个 actor 各自落库」的写法会让
     /// 上千个 actor 的 bulkWrite 同时挤这 100 条连接——实测 2000 actor 时
     /// 排队队列直接溢满，抛出 <c>MongoWaitQueueFullException</c>，那一轮状态就没落库。
-    /// 这里只给配置口，不怱着抬默认值：真正的解法是「跨 actor 合批写入」，
+    /// 这里只给配置口，不急着抬默认值：真正的解法是「跨 actor 合批写入」，
     /// 抬连接数只能缓解。
     /// </summary>
     public int MaxConnectionPoolSize { get; init; } = 100;
 
-    /// <summary>等待连接的队列上限。超了就当场失败而不是无限排队（宁可报错也不要隐式堵满内存）。</summary>
-    public int MaxConnectionPoolWaitQueueSize { get; init; } = 500;
+    /// <summary>
+    /// 并发建连上限（驱动 3.x 的 <c>MaxConnecting</c>，默认 2）。
+    ///
+    /// <para>
+    /// 抬这个值而不是抬池大小：2000 个 Actor 在同一轮 flush 里各发一个 bulkWrite 时，
+    /// 池里还没连接，于是所有请求一起去建连，而驱动默认只允许 2 条同时在建立——
+    /// 其余的在队里等，等到 ServerSelectionTimeout 就变成
+    /// <c>MongoWaitQueueFullException</c>。实测 2000 Actor 时抛过 12748 次。
+    /// </para>
+    ///
+    /// <para>
+    /// 旧的 <c>WaitQueueSize</c> 在驱动 3.x 已废弃（改成无界队列 + MaxConnecting 限流），
+    /// 所以能配的只有这里。
+    /// </para>
+    /// </summary>
+    public int MaxConnecting { get; init; } = 64;
 
     /// <summary>把池参数应用到驱动设置上。两处 <c>Create</c> 都要调，否则两个仓储行为不一致。</summary>
     internal void ApplyPool(MongoClientSettings settings)
     {
         if (MaxConnectionPoolSize > 0) settings.MaxConnectionPoolSize = MaxConnectionPoolSize;
-        if (MaxConnectionPoolWaitQueueSize > 0)
-            settings.WaitQueueSize = MaxConnectionPoolWaitQueueSize;
+        if (MaxConnecting > 0) settings.MaxConnecting = MaxConnecting;
     }
 }
 

@@ -19,6 +19,7 @@ using NexTs.Rpc;
 using NexTs.Server;
 using NexTs.Sessions;
 using NexTs.Time;
+using NexTs.Timers;
 using NexTs.Transport;
 using NexTs.Transport.Kcp;
 using NexTs.Transport.Tcp;
@@ -167,11 +168,23 @@ internal static class Program
         int maxUnauthenticated = int.TryParse(Environment.GetEnvironmentVariable("MAX_UNAUTH"), out int mu) && mu > 0
             ? mu
             : 0;
+        // 定时器与状态分开存：两者写频率差两个数量级（排一条定时器几十字节，状态 143KB），
+        // 合在一张文档里就是 #5 花两周修掉的写放大。
+        ITimerStore timerStore = mongo is null
+            ? new InMemoryTimerStore()
+            : MongoTimerStore.Create(new MongoOptions { ConnectionString = mongo });
+        if (timerStore is MongoTimerStore mongoTimers)
+            await mongoTimers.EnsureIndexesAsync().ConfigureAwait(false);
+
+        // 声明在前、赋值在后：Actor 工厂要 scheduler，scheduler 要能往 Actor 投递，直接依赖成环。
+        // 闭包捕获的是变量不是值，而工厂只在第一条消息到达时才读它——那时下面已经赋好值了。
+        TimerService? timers = null;
+
         var options = new ServerOptions
         {
             MaxUnauthenticatedConnections = maxUnauthenticated,
             RpcTimeout = TimeSpan.FromSeconds(2),
-            ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200)),
+            ActorFactory = (id, clock) => new PlayerActor(id, repository, clock, TimeSpan.FromMilliseconds(200), timers: timers),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
             // 广播影响所有在线玩家，属于管理侧操作：只有 admin 能发
@@ -186,6 +199,19 @@ internal static class Program
                 new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         };
         var server = new ServerHost(transport, options);
+
+        // 恢复必须在 StartAsync 之前：先让重启前排下的定时器回到时间轮，
+        // 再开门接客。反过来的话，连接已经能登录了而老定时器还没装载，
+        // 客户端会先看到一个"家里什么都没有"的状态。
+        timers = new TimerService(
+            (owner, message, ct) => server.Actors!.TellAsync(owner, message, ct).AsTask(),
+            timerStore,
+            options.Clock);
+        timers.Error += ex => Console.WriteLine($"[timer-error] {ex.GetType().Name}: {ex.Message}");
+        await timers.RecoverAsync().ConfigureAwait(false);
+        Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {(mongo is null ? "InMemory" : "MongoDB")}");
+        _ = timers.RunAsync();
+
         // 两条凭据路径都由宿主注入：handler 只认校验出来的 uid，不认客户端自报的账号。
         // 密码路径算 21 万轮 PBKDF2；票路径只验签，为的就是省掉那次哈希。
         LoginHandler.VerifyPassword = DemoAccounts.Verify;

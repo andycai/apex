@@ -20,6 +20,7 @@
     <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
     <ProjectReference Include="../../src/NexTs.Transport.Tcp/NexTs.Transport.Tcp.csproj" />
     <ProjectReference Include="../Demo.Server/Demo.Server.csproj" />
+    <ProjectReference Include="../../src/NexTs.Timers/NexTs.Timers.csproj" />
   </ItemGroup>
 
   <!--

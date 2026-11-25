@@ -1,6 +1,7 @@
 using NexTs.Actors;
 using NexTs.Persistence;
 using NexTs.Time;
+using NexTs.Timers;
 
 namespace NexTs.Demo;
 
@@ -14,8 +15,9 @@ public sealed class PlayerActor : ActorBase<PlayerState>
         IStateRepository<PlayerState> repository,
         IClock clock,
         TimeSpan? persistInterval = null,
-        int mailboxCapacity = DefaultMailboxCapacity)
-        : base(id, repository, clock, persistInterval, mailboxCapacity: mailboxCapacity)
+        int mailboxCapacity = DefaultMailboxCapacity,
+        ITimerScheduler? timers = null)
+        : base(id, repository, clock, persistInterval, mailboxCapacity: mailboxCapacity, timers: timers)
     {
         _uid = long.Parse(id.Key);
         _clock = clock;

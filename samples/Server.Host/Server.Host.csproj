@@ -22,5 +22,6 @@
     <ProjectReference Include="../../src/NexTs.Transport.Composite/NexTs.Transport.Composite.csproj" />
     <ProjectReference Include="../../src/NexTs.Protobuf/NexTs.Protobuf.csproj" />
     <ProjectReference Include="../../src/NexTs.Persistence.Mongo/NexTs.Persistence.Mongo.csproj" />
+    <ProjectReference Include="../../src/NexTs.Timers/NexTs.Timers.csproj" />
   </ItemGroup>
 </Project>

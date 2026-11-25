@@ -38,6 +38,9 @@ internal static class Program
     {
         var cfg = BenchConfig.Parse(args);
 
+        if (cfg.TimerBench > 0)
+            return await TimerBench.RunAsync(cfg.TimerBench, cfg.TimerSpread).ConfigureAwait(false) ? 0 : 1;
+
         Console.WriteLine("== NexTs 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
         Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
@@ -56,7 +59,7 @@ internal static class Program
                     // 默认池是 100 / 队列 500，在「每个 actor 各自落库」的写法下不够用：
                     // 实测 2000 actor 时队列溢满、抛 MongoWaitQueueFullException 而那一轮状态没落库。
                     MaxConnectionPoolSize = cfg.MongoPool,
-                    MaxConnectionPoolWaitQueueSize = cfg.MongoPool * 20,
+                    MaxConnecting = cfg.MongoPool,
                 });
                 await partitionRepo.EnsureIndexesAsync("player").ConfigureAwait(false);
                 counting = new CountingRepository(partitionRepo);
@@ -71,7 +74,7 @@ internal static class Program
                     Database = cfg.Database,
                     CollectionPrefix = "bench_state",
                     MaxConnectionPoolSize = cfg.MongoPool,
-                    MaxConnectionPoolWaitQueueSize = cfg.MongoPool * 20,
+                    MaxConnecting = cfg.MongoPool,
                 });
                 await mongo.EnsureIndexesAsync().ConfigureAwait(false);
                 counting = new CountingRepository(mongo);
@@ -393,6 +396,11 @@ internal sealed class BenchConfig
     public bool Partitioned { get; private init; }
     public int MongoPool { get; private init; } = 200;
 
+    /// <summary>大于 0 时只跑时间轮基准，不建服务端。容量判据（10 万条抖动 &lt;100ms）走这条。</summary>
+    public int TimerBench { get; private init; }
+
+    public int TimerSpread { get; private init; } = 10;
+
     public static BenchConfig Parse(string[] args)
     {
         var cfg = new BenchConfig();
@@ -410,6 +418,8 @@ internal sealed class BenchConfig
                 case "--database": cfg = cfg.With(database: Value()); break;
                 case "--partitioned": cfg = cfg.With(partitioned: true); break;
                 case "--mongo-pool": cfg = cfg.With(mongoPool: int.Parse(Value())); break;
+                case "--timer-bench": cfg = cfg.With(timerBench: int.Parse(Value())); break;
+                case "--timer-spread": cfg = cfg.With(timerSpread: int.Parse(Value())); break;
                 default:
                     Console.WriteLine($"未知参数：{args[i]}");
                     break;
@@ -420,7 +430,7 @@ internal sealed class BenchConfig
 
     private BenchConfig With(int? actors = null, int? connections = null, int? rate = null,
         int? seconds = null, int? warmup = null, string? mongo = null, string? database = null,
-        bool? partitioned = null, int? mongoPool = null)
+        bool? partitioned = null, int? mongoPool = null, int? timerBench = null, int? timerSpread = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -432,6 +442,8 @@ internal sealed class BenchConfig
             Database = database ?? Database,
             Partitioned = partitioned ?? Partitioned,
             MongoPool = mongoPool ?? MongoPool,
+            TimerBench = timerBench ?? TimerBench,
+            TimerSpread = timerSpread ?? TimerSpread,
         };
 }
 
