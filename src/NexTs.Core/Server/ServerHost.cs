@@ -178,6 +178,17 @@ public sealed class ServerOptions
     public int MaxLaneConcurrency { get; init; } = 4;
 
     /// <summary>
+    /// 按用途配额：MsgId → 令牌桶。默认空 = 不受配额限制。
+    /// <para>
+    /// 与 <see cref="MessagesPerSecondPerConnection"/> 互补：那个防「一条连接刷屏」，
+    /// 这个防「一个玩法被刷」。值来自契约（<c>msg_id.json</c> 的 <c>quota</c>），
+    /// 不写死在业务代码里——改配额该被评审。
+    /// </para>
+    /// </summary>
+    public IReadOnlyDictionary<int, MessageQuota> MessageQuotas { get; init; }
+        = new Dictionary<int, MessageQuota>();
+
+    /// <summary>
     /// 消息 → 必需权限。空 = 不做权限判断（旧行为）。
     ///
     /// 存在的理由：认证只回答「你是谁」，不回答「你能干什么」。没有这一层，
@@ -251,6 +262,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
     private readonly HashSet<int>? _concurrentLaneMsgIds;
+    private readonly Dictionary<int, MessageQuota> _quotas;
     private readonly RequestDeduplicator? _dedupe;
     private readonly PlayerRouter? _ownership;
 
@@ -348,6 +360,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _concurrentLaneMsgIds = _options.ConcurrentLaneMsgIds.Count == 0
             ? null
             : new HashSet<int>(_options.ConcurrentLaneMsgIds);
+        _quotas = new Dictionary<int, MessageQuota>(_options.MessageQuotas);
         _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
             ? new RequestDeduplicator(
                 _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
@@ -710,6 +723,22 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.RateLimited, "请求过于频繁").ConfigureAwait(false);
+                return;
+            }
+
+            // 按用途配额：在认证/归属/去重之前，和连接级限速同一层。
+            // 放在去重之前是对的——被配额拒掉的请求根本不该占用幂等键，
+            // 否则「先被拒、再合法重试」会被当成重放而拿回 429。
+            if (_quotas.Count > 0
+                && _quotas.TryGetValue(inbound.MsgId, out var quota)
+                && !session.TryConsumeQuota(inbound.MsgId, quota))
+            {
+                _metrics.RateLimited();
+                NexTsTelemetry.RateLimited.Add(1);
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.RateLimited, "该操作过于频繁，请稍后再试")
+                        .ConfigureAwait(false);
                 return;
             }
 

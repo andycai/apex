@@ -24,21 +24,32 @@ public static partial class SelfTestSuite
 
     private static async Task LanesAsync()
     {
-        double serial = await LaneElapsedAsync(declare: false, laneCap: 4, count: 4).ConfigureAwait(false);
-        double parallel = await LaneElapsedAsync(declare: true, laneCap: 4, count: 4).ConfigureAwait(false);
-        double capped = await LaneElapsedAsync(declare: true, laneCap: 2, count: 4).ConfigureAwait(false);
+        var serialRun = await LaneElapsedAsync(declare: false, laneCap: 4, count: 4).ConfigureAwait(false);
+        var parallelRun = await LaneElapsedAsync(declare: true, laneCap: 4, count: 4).ConfigureAwait(false);
+        var cappedRun = await LaneElapsedAsync(declare: true, laneCap: 2, count: 4).ConfigureAwait(false);
+        double serial = serialRun.Elapsed, parallel = parallelRun.Elapsed, capped = cappedRun.Elapsed;
 
         // 串行基线：4 个 60ms 的请求必须接近 240ms。这条同时是下面两条的标尺，
         // 它自己错了（比如 handler 没真的慢）会让「并行更快」变成无意义的比较。
         Check($"[71] 未声明并发时只读请求确实是串行（4×{LaneDelayMs}ms，实测 {serial:0}ms）",
             serial > LaneDelayMs * 2.5, $"({serial:0}ms)");
 
+        // 下面三条用「同时有几个 handler 在跑」而不是耗时才下结论：耗时里混着
+        // 线程池唤醒延迟，同一台机器上会差出 80ms，而并发数是被信号量直接决定的。
+        Check($"[71] 未声明并发时同时最多 1 个 handler（实测峰值 {serialRun.Peak}）",
+            serialRun.Peak == 1, $"(峰值 {serialRun.Peak})");
+        Check($"[71] 声明并发后 4 个 handler 同时在跑（实测峰值 {parallelRun.Peak}）",
+            parallelRun.Peak == 4, $"(峰值 {parallelRun.Peak})");
+        Check($"[71] 上限 2 时同时最多 2 个 handler（实测峰值 {cappedRun.Peak}）",
+            cappedRun.Peak == 2, $"(峰值 {cappedRun.Peak})");
+
         Check($"[71] 声明并发后同样 4 个请求明显更快（{serial:0}ms → {parallel:0}ms）",
             parallel < serial * 0.6, $"(串行 {serial:0}ms，并行 {parallel:0}ms)");
 
-        // 上限生效：cap=2 时要跑两轮。若上限没生效，它应该和 parallel 一样快。
-        Check($"[71] 并发上限 {2} 生效（{parallel:0}ms → {capped:0}ms）",
-            capped > parallel * 1.4 && capped < serial * 0.8,
+        // 耗时只做粗判：上限生效时它必然明显慢于并行。上界不设「必须比串行快 20%」——
+        // 两轮 60ms 加上唤醒延迟足够贴到串行附近，那种判据量的是机器而不是代码。
+        Check($"[71] 并发上限 2 后总耗时明显长于并行（{parallel:0}ms → {capped:0}ms）",
+            capped > parallel * 1.4,
             $"(并行 {parallel:0}ms，上限 2 时 {capped:0}ms，串行 {serial:0}ms)");
 
         await LaneBarrierAsync().ConfigureAwait(false);
@@ -49,7 +60,7 @@ public static partial class SelfTestSuite
     /// <see cref="ServerOptions.ConcurrentLaneMsgIds"/>——同一份代码、同一个 handler，
     /// 唯一的差别就是契约里那一行声明。
     /// </summary>
-    private static async Task<double> LaneElapsedAsync(bool declare, int laneCap, int count)
+    private static async Task<(double Elapsed, int Peak)> LaneElapsedAsync(bool declare, int laneCap, int count)
     {
         var transport = new TcpServerTransport(IPAddress.Loopback, 0);
         var host = new ServerHost(transport, new ServerOptions
@@ -60,7 +71,8 @@ public static partial class SelfTestSuite
         });
         host.Error += ex => Console.WriteLine($"   (server error) {ex.Message}");
         host.Serializers.RegisterAll();
-        host.Router.Register(MsgIds.GetProfileReq, new SlowReadHandler(), MsgIds.GetProfileRes);
+        var slow = new SlowReadHandler();
+        host.Router.Register(MsgIds.GetProfileReq, slow, MsgIds.GetProfileRes);
         host.Router.Register(MsgIds.AddCoinsReq, new RecordingWriteHandler(null), MsgIds.AddCoinsRes);
         await host.StartAsync().ConfigureAwait(false);
 
@@ -86,7 +98,7 @@ public static partial class SelfTestSuite
                 if (frame.MsgId == MsgIds.GetProfileRes && frame.RequestId > 0 && frame.RequestId <= count)
                     seen.Add(frame.RequestId);
             }
-            return sw.Elapsed.TotalMilliseconds;
+            return (sw.Elapsed.TotalMilliseconds, Volatile.Read(ref slow.PeakConcurrency));
         }
         finally
         {
@@ -146,10 +158,21 @@ public static partial class SelfTestSuite
     private sealed class SlowReadHandler : MessageHandlerBase<GetProfileReq>
     {
         public int Finished;
+        /// <summary>同时进入 handler 的最大个数。这是「并发上限」唯一不被调度延迟污染的证词。</summary>
+        public int PeakConcurrency;
+        private int _concurrent;
 
         public override async ValueTask<object?> HandleAsync(Session session, GetProfileReq message, CancellationToken ct)
         {
+            int now = Interlocked.Increment(ref _concurrent);
+            int peak;
+            while (now > (peak = Volatile.Read(ref PeakConcurrency))
+                   && Interlocked.CompareExchange(ref PeakConcurrency, now, peak) != peak)
+            {
+            }
+
             await Task.Delay(LaneDelayMs, ct).ConfigureAwait(false);
+            Interlocked.Decrement(ref _concurrent);
             Interlocked.Increment(ref Finished);
             return new GetProfileRes();
         }

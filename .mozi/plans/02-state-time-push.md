@@ -33,7 +33,7 @@
 | 8 | **框架侧**每帧分配 < 200 B（业务序列化单列，不计入） | `--alloc-attr` 归因表 + `scripts/alloc.sh` 端到端；后者现在会硬拒「被限速/被认证闸门拒掉」的跑次 |
 | 9 | `FrameFlags.Compressed` 要么真实现、要么删掉 | 代码里不存在"预留但未实现"的位 |
 
-**判据进度（截至 #7 完成）**：✅ 1、2（`0.74 KB/actor/5s`、`0.30 MB/s`）· ✅ 3（10 万条零丢失、p99 19.8ms）· ✅ 4（`[69]` "重启后从存储恢复定时器"；把计划里的 `state.timers` 读作 `actor_timers` 集合）· ✅ 5（`[69]` "定时器走 OnTimerAsync 而不是业务的未知消息分支"——投递进邮箱即与业务消息串行）· ✅ 6（`--push-bench 20 --push-members 200 --push-rate 50`：10,000 帧/s、p99 1.59ms、零掉帧；慢连接隔离由 `[70]` 断言）· ✅ 7（`[71]` 4 条：串行 241ms → 并行 62ms、上限 2 时 182ms、写屏障生效）· ✅ 8a（测量不再骗人；8b「框架侧 < 200 B」需池化等待原语，与 Plan 03 一起设计）· ✅ 9（`Compressed` 位已删）。
+**判据进度（全部达成，#16 完成）**：✅ 1、2（`0.74 KB/actor/5s`、`0.30 MB/s`）· ✅ 3（10 万条零丢失、p99 19.8ms）· ✅ 4（`[69]` "重启后从存储恢复定时器"；把计划里的 `state.timers` 读作 `actor_timers` 集合）· ✅ 5（`[69]` "定时器走 OnTimerAsync 而不是业务的未知消息分支"——投递进邮箱即与业务消息串行）· ✅ 6（`--push-bench 20 --push-members 200 --push-rate 50`：10,000 帧/s、p99 1.59ms、零掉帧；慢连接隔离由 `[70]` 断言）· ✅ 7（`[71]` 4 条：串行 241ms → 并行 62ms、上限 2 时 182ms、写屏障生效）· ✅ 8a（测量不再骗人；8b「框架侧 < 200 B」需池化等待原语，与 Plan 03 一起设计）· ✅ 9（`Compressed` 位已删）。
 
 ---
 
@@ -251,6 +251,22 @@ CancelAsync(string timerId)
 
 `proto/msg_id.json` 的 `ranges` 已有号段，缺按用途的限速配额表。给 `kinds` 旁边加可选 `quota` 字段（如 `{"perSecond": 5, "burst": 10}`），生成器产到 `MsgMeta`。现在是连接级令牌桶（`Session.TryConsumeMessage`），只能防洪水，防不住"某个玩法刷接口"。
 
+**实施记录（已完成）**
+
+| 决定 | 计划原文 | 实际做法与理由 |
+| --- | --- | --- |
+| 配额值住哪 | 只写「生成器产到 `MsgMeta`」 | 生成 `IReadOnlyDictionary<int, MessageQuota> MsgMeta.Quotas`，**只含有配额的条目**：热路径上「没有配额」必须是最便宜的路径（`_quotas.Count == 0` 一个分支就跳过）。宿主 `MessageQuotas = MsgMeta.Quotas`，业务代码里不出现任何数字。 |
+| 非法配额 | 未提 | `quota` 写了但缺字段 / 非正数 → 生成器报 `NXT` 诊断并归零，**不静默当「不限速」**。手误把防护关掉，症状只会是「某个接口被刷爆」。 |
+| 闸门位置 | 未提 | 插在**连接级限速之后、心跳之前**，且**在去重之前**。放在去重之前是关键：否则「先被配额拒、再合法重试」会被当成重放而拿回 429，用户看到的是「重试也没用」。 |
+| 桶按谁记 | 未提 | 按 `(Session, MsgId)` 记，懒创建 `Dictionary<int, QuotaBucket>`。按 `(uid, MsgId)` 要多一层 uid→桶的间接与清理，而「一个号刷接口」在单连接上就已经成立。 |
+| 回填 | 未提 | 按注入的 `IClock.TimestampMs` 回填（`_quotaGate` 内），满桶起步——否则开服第一秒的合法突发会被判成刷接口。用 `IClock` 而非墙钟，`[72]` 才能用 `ManualClock` 推进时间断言语义。 |
+
+落点：`src/NexTs.Core/Protocol/MessageQuota.cs`、`src/NexTs.SourceGenerator/{ContractSpec,CodeEmitter}.cs`、`proto/msg_id.json`（`CitySnapshotReq` 1/3、`MailPullReq` 2/5、`MarchOrderReq` 1/2）、`src/NexTs.Core/Sessions/Session.cs`（`TryConsumeQuota` + `QuotaRejected`）、`src/NexTs.Core/Server/ServerHost.cs`（`ServerOptions.MessageQuotas` + 闸门）、`tests/NexTs.SelfTest/SelfTestQuotas.cs`（`[72]` 9 条）。
+
+`[72]` 踩到两个坑，都记在这里免得下次重犯：① 错误帧的 `MsgId` 是 **0**（`Session.BuildError` 用 `RpcResponse|Error`、msgId 0），按「响应 MsgId」去匹配 429 永远匹配不上，只能按 `RequestId + IsError` 认；② 本组必须 `MessagesPerSecondPerConnection = 0`，否则量到的是连接级限速与按用途配额里更严的那一层，「第一笔就被拒」会伪装成配额生效。
+
+**`[71]` 同步改判据**：原来的「上限 2 时耗时 < 串行 × 0.8」在负载抖动下会假红（实测 201ms vs 246ms）。改成量**handler 内峰值并发数**（`Interlocked` 记最大同时进入数）：未声明并发时峰值恒 1、声明后恒 4、上限 2 时恒 2——这是被信号量直接决定的，不受线程池唤醒延迟影响；耗时只保留粗判（`capped > parallel × 1.4`）。
+
 ---
 
 ## 4. 规模与风险
@@ -261,6 +277,6 @@ CancelAsync(string timerId)
 | #6 定时器 | L / 2 周 | 邮箱竞争、50 万同秒到期削峰、`Settle()` 双实现 |
 | #7 推送分组 | M / 1 周 | 共享 buffer 生命周期；慢订阅者隔离要靠已验证的踢除路径 |
 | #11–14 热路径 | M / 1 周 | `ArrayPool` use-after-return 是最容易引入的内存安全 bug |
-| #16 配额 | S / 2–3 天 | 配额值需要策划给，框架只提供机制 |
+| #16 配额 | S / 2–3 天（实际 0.5 天） | 配额值需要策划给，框架只提供机制；**非法配额必须报错而不是归零静默放行** |
 
 **出口判断**：判据 1–9 全绿。特别地，判据 4（杀进程重启定时器不丢）是 Plan 03 多进程的前置——单进程都恢复不了，多进程只会更糟。

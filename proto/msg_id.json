@@ -105,14 +105,16 @@
     },
     "CitySnapshotReq": {
       "kind": "rpc_req",
-      "resp": "CitySnapshotRes"
+      "resp": "CitySnapshotRes",
+      "quota": { "perSecond": 1, "burst": 3 }
     },
     "CitySnapshotRes": {
       "kind": "rpc_resp"
     },
     "MarchOrderReq": {
       "kind": "rpc_req",
-      "resp": "MarchOrderRes"
+      "resp": "MarchOrderRes",
+      "quota": { "perSecond": 1, "burst": 2 }
     },
     "MarchOrderRes": {
       "kind": "rpc_resp"
@@ -126,7 +128,8 @@
     },
     "MailPullReq": {
       "kind": "rpc_req",
-      "resp": "MailPullRes"
+      "resp": "MailPullRes",
+      "quota": { "perSecond": 2, "burst": 5 }
     },
     "MailPullRes": {
       "kind": "rpc_resp"

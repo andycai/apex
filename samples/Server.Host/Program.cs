@@ -200,6 +200,8 @@ internal static class Program
             {
                 MsgIds.GetProfileReq, MsgIds.CitySnapshotReq, MsgIds.MailPullReq,
             },
+            // 按用途配额同样来自契约，不在这里写死数字。
+            MessageQuotas = MsgMeta.Quotas,
             // 广播影响所有在线玩家，属于管理侧操作：只有 admin 能发
             MessagePermissions = new Dictionary<int, string>
             {

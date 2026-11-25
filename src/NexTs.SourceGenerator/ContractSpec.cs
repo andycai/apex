@@ -33,6 +33,10 @@ internal sealed class MsgEntry
     public string Kind = "";      // rpc_req / rpc_resp / notify / push / internal
     public string? Resp;
     public bool IsExtra;
+
+    /// <summary>按用途配额（msg_id.json 的可选 quota）；0 = 不受配额限制。</summary>
+    public double QuotaPerSecond;
+    public int QuotaBurst;
 }
 
 /// <summary>
@@ -138,6 +142,8 @@ internal sealed class ContractSpec
                 Id = id,
                 Kind = kindSpec.Kind,
                 Resp = kindSpec.Resp,
+                QuotaPerSecond = kindSpec.QuotaPerSecond,
+                QuotaBurst = kindSpec.QuotaBurst,
                 IsExtra = !inProto,
             };
             spec.Messages.Add(entry);
@@ -212,6 +218,8 @@ internal sealed class ContractSpec
     {
         public string Kind = "";
         public string? Resp;
+        public double QuotaPerSecond;
+        public int QuotaBurst;
     }
 
     /// <summary>
@@ -347,10 +355,33 @@ internal sealed class ContractSpec
         {
             var kind = Regex.Match(body, @"""kind""\s*:\s*""(\w+)""");
             var resp = Regex.Match(body, @"""resp""\s*:\s*""(\w+)""");
+            // 按用途配额：可选。写错了（缺字段 / 非正数）不能静默当「不限速」——
+            // 那等于让一个手误把防护关掉，而症状只会是「某个接口被刷爆」。
+            double perSecond = 0;
+            int burst = 0;
+            var quota = Regex.Match(body, @"""quota""\s*:\s*\{([^}]*)\}");
+            if (quota.Success)
+            {
+                var ps = Regex.Match(quota.Groups[1].Value, @"""perSecond""\s*:\s*([0-9.]+)");
+                var bs = Regex.Match(quota.Groups[1].Value, @"""burst""\s*:\s*([0-9]+)");
+                if (!ps.Success || !bs.Success
+                    || !double.TryParse(ps.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out perSecond)
+                    || !int.TryParse(bs.Groups[1].Value, out burst)
+                    || perSecond <= 0 || burst <= 0)
+                {
+                    spec.Diagnostics.Add(new DiagItem(Diag.ProtoMissingKind, Location.None,
+                        name + "（quota 必须同时给 perSecond>0 与 burst>0）"));
+                    perSecond = 0;
+                    burst = 0;
+                }
+            }
+
             spec.KindsRaw[name] = new KindSpec
             {
                 Kind = kind.Success ? kind.Groups[1].Value : "",
                 Resp = resp.Success ? resp.Groups[1].Value : null,
+                QuotaPerSecond = perSecond,
+                QuotaBurst = burst,
             };
         }
 

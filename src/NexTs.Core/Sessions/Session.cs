@@ -130,6 +130,11 @@ public sealed class Session
     private readonly int _maxLaneConcurrency;
     private readonly IReadOnlySet<int>? _concurrentLaneMsgIds;
 
+    // 按用途配额：每个受影响的消息一条独立令牌桶，懒创建（没配额的消息一分钱不花）。
+    private Dictionary<int, QuotaBucket>? _quotaBucketsField;
+    private readonly object _quotaGate = new();
+    private long _quotaRejected;
+
     /// <summary>
     /// 宿主引用，只给框架内部用（RPC 响应回填等）。
     /// 故意不放出去：handler 要什么写在构造参数上，由 <see cref="Server.ServerServices"/> 注入；
@@ -461,6 +466,52 @@ public sealed class Session
             _throttledCount++;
             return false;
         }
+    }
+
+    /// <summary>
+    /// 按用途配额（单个消息的令牌桶）。与 <see cref="TryConsumeMessage"/> 互补：
+    /// 后者是「这条连接总共能说多快」，前者是「这个玩法能被刷多快」——
+    /// 小号每秒几十次完全在连接额度之内，连接级限速对它是透明的。
+    /// </summary>
+    internal bool TryConsumeQuota(int msgId, in MessageQuota quota)
+    {
+        if (!quota.IsValid) return true;
+        lock (_quotaGate)
+        {
+            var buckets = _quotaBucketsField ??= new();
+            if (!buckets.TryGetValue(msgId, out var bucket))
+            {
+                // 满桶起步：否则打开游戏第一秒的合法突发会被判成刷接口。
+                bucket = new QuotaBucket(quota.Burst, _clock.TimestampMs);
+                buckets[msgId] = bucket;
+            }
+
+            long now = _clock.TimestampMs;
+            double elapsedSeconds = (now - bucket.LastRefillMs) / 1000.0;
+            if (elapsedSeconds > 0)
+            {
+                bucket.Tokens = Math.Min(quota.Burst, bucket.Tokens + elapsedSeconds * quota.PerSecond);
+                bucket.LastRefillMs = now;
+            }
+            if (bucket.Tokens >= 1)
+            {
+                bucket.Tokens -= 1;
+                return true;
+            }
+            _quotaRejected++;
+            return false;
+        }
+    }
+
+    /// <summary>因按用途配额被拒的请求数。运维要能区分「整体限速」与「某个玩法被刷」。</summary>
+    public long QuotaRejected => Interlocked.Read(ref _quotaRejected);
+
+    private sealed class QuotaBucket
+    {
+        public double Tokens;
+        public long LastRefillMs;
+
+        public QuotaBucket(int tokens, long nowMs) { Tokens = tokens; LastRefillMs = nowMs; }
     }
 
     /// <summary>

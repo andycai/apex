@@ -116,7 +116,22 @@ internal static class CodeEmitter
         }
         b.AppendLine("        _ => 0,");
         b.AppendLine("    };\n");
-        b.AppendLine("    public static bool IsRpcRequest(int msgId) => KindOf(msgId) == MessageKind.RpcRequest;");
+        b.AppendLine("    public static bool IsRpcRequest(int msgId) => KindOf(msgId) == MessageKind.RpcRequest;\n");
+
+        // 按用途配额：只发有配额的条目。空表 = 全部不受配额限制，
+        // 宿主据此可以完全跳过这条判断（热路径上「没有配额」必须是最便宜的路径）。
+        b.AppendLine("    /// <summary>由 msg_id.json 的 quota 推导：有配额的消息在这里，其余不受限。</summary>");
+        b.AppendLine("    public static readonly System.Collections.Generic.IReadOnlyDictionary<int, MessageQuota> Quotas =");
+        b.AppendLine("        new System.Collections.Generic.Dictionary<int, MessageQuota>");
+        b.AppendLine("        {");
+        foreach (var m in spec.Messages)
+        {
+            if (m.QuotaPerSecond <= 0 || m.QuotaBurst <= 0) continue;
+            b.Append("            { MsgIds.").Append(m.Name).Append(", new MessageQuota(")
+                .Append(m.QuotaPerSecond.ToString("0.###", CultureInfo.InvariantCulture))
+                .Append(", ").Append(m.QuotaBurst.ToString(CultureInfo.InvariantCulture)).AppendLine(") },");
+        }
+        b.AppendLine("        };");
         b.AppendLine("}\n");
         return b.ToString();
     }
