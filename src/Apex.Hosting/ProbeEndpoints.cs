@@ -197,7 +197,8 @@ public static class HealthProbe
 public static class StatsReporter
 {
     /// <summary>按 <paramref name="period"/> 打一行计数快照；传 <see cref="TimeSpan.Zero"/> 或者不调用本方法都可以关掉。</summary>
-    public static IDisposable Start(ServerHost host, Action<string> log, TimeSpan period)
+    /// <param name="metrics">可选：/metrics 已经收着的指标。传了就把去重表的两个失效计数挂到同一行。</param>
+    public static IDisposable Start(ServerHost host, Action<string> log, TimeSpan period, Func<MetricsReport>? metrics = null)
     {
         if (period <= TimeSpan.Zero) return new Noop();
         var cts = new CancellationTokenSource();
@@ -214,14 +215,27 @@ public static class StatsReporter
                     return;
                 }
 
-                var c = host.Snapshot();
-                log($"[stats] conn={c.Connections} accepted={c.Accepted} overflow={c.RejectedOverflow} " +
-                    $"unauth={c.RejectedUnauthenticated} rateLimited={c.RateLimited} slow={c.SlowConsumerDropped} " +
-                    $"frames={c.Frames} bytesPerFrame={(long)c.BytesPerFrame}");
+                log(FormatLine(host.Snapshot(), metrics?.Invoke()));
             }
         });
 
         return new Stopper(cts, loop);
+    }
+
+    /// <summary>
+    /// 一行趋势的格式。拆出来是为了能直接断言，不必为了一行日志起一个服务器。
+    /// 去重表的两个失效计数（放弃登记 = 没进表，挤掉 = 窗口被压短）默认不出现在任何日志里，
+    /// 只挂在 /metrics 上的话，没人 curl 的部署里「偶发双扣」就永远没有前兆可看。
+    /// </summary>
+    public static string FormatLine(ServerCounters c, MetricsReport? metrics = null)
+    {
+        string line = $"[stats] conn={c.Connections} accepted={c.Accepted} overflow={c.RejectedOverflow} " +
+                      $"unauth={c.RejectedUnauthenticated} rateLimited={c.RateLimited} slow={c.SlowConsumerDropped} " +
+                      $"frames={c.Frames} bytesPerFrame={(long)c.BytesPerFrame}";
+        // 不传指标就不加字段：老调用方看到的行与以前逐字相同。
+        return metrics is { } m
+            ? line + $" dedupeDropped={m.DedupeDropped} dedupeEvicted={m.DedupeEvicted} maxDedupeEntries={m.MaxDedupeEntries}"
+            : line;
     }
 
     private sealed class Noop : IDisposable

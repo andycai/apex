@@ -188,6 +188,18 @@ public static partial class SelfTestSuite
                 && dedupeJson.Contains("\"dedupeEvicted\":1", StringComparison.Ordinal)
                 && dedupeJson.Contains("\"maxDedupeEntries\":1", StringComparison.Ordinal),
                 $"({dedupeJson})");
+
+            // 日志尾部是没人 curl /metrics 时唯一的出口；默认部署就该带上，不是可选装饰。
+            string statsLine = StatsReporter.FormatLine(ServerCounters.Empty, dedupeReport);
+            Check("[68] 周期统计行带上去重失效计数",
+                statsLine.Contains("dedupeDropped=1", StringComparison.Ordinal)
+                && statsLine.Contains("dedupeEvicted=1", StringComparison.Ordinal)
+                && statsLine.Contains("maxDedupeEntries=1", StringComparison.Ordinal)
+                && statsLine.StartsWith("[stats] conn=", StringComparison.Ordinal),
+                $"({statsLine})");
+            Check("[68] 不给指标时统计行与旧格式逐字相同",
+                StatsReporter.FormatLine(ServerCounters.Empty) ==
+                "[stats] conn=0 accepted=0 overflow=0 unauth=0 rateLimited=0 slow=0 frames=0 bytesPerFrame=0");
         }
     }
 

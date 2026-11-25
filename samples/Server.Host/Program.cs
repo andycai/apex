@@ -413,7 +413,9 @@ internal static class Program
             using var metrics = new MetricsCollector();
             using var health = HealthProbe.Start(server, boundPort,
                 new HealthOptions { Port = healthPort, Log = Console.WriteLine, Metrics = metrics });
-            using var stats = StatsReporter.Start(server, Console.WriteLine, TimeSpan.FromSeconds(10));
+            // 去重表的两个失效计数也挂到这行：它们是「偶发双扣」唯一的前兆，
+            // 而没人 curl 的部署只有日志尾部能看出趋势。
+            using var stats = StatsReporter.Start(server, Console.WriteLine, TimeSpan.FromSeconds(10), metrics.Snapshot);
             // 停机编排交给 Hosting：等信号 → 摘流 → 观察窗 → 排空 → 退出码。
             // 放在这里而不是内联，是为了让「支持优雅停机」只有一份实现。
             var gameHost = new GameHost(server, new HostOptions
