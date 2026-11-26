@@ -337,6 +337,12 @@ public static class MongoBackup
                 if (!doc["collection"].IsString)
                     throw new InvalidDataException($"第 {lineNumber} 行的 collection 不是字符串");
                 var declared = doc["collection"].AsString;
+                // 索引形状也要在 drop 之前判：第三遍直接 doc["indexes"].AsBsonArray，
+                // 缺字段会抛 KeyNotFoundException、不是数组会抛 InvalidCastException，
+                // 两个都不在 Main 的 catch 里——那时目标库已经被清空并重写了一半。
+                if (!doc.TryGetValue("indexes", out var ix) || !ix.IsBsonArray)
+                    throw new InvalidDataException(
+                        $"第 {lineNumber} 行的索引列表缺失或不是数组：备份文件被改坏了（{path}）");
                 plan[declared] = 0;
                 current = declared;
                 continue;
@@ -359,8 +365,11 @@ public static class MongoBackup
         if (!summary.TryGetValue("collections", out var counts) || !counts.IsBsonDocument)
             throw new InvalidDataException($"结尾 summary 缺少 collections 字段：{path}");
 
-        // 集合级别的漏报：某集合的声明行被删掉，而 summary 里那条也被删掉时，
-        // 逐集合的条数比对发现不了（两边都没有它），但总数对不上。
+        // 集合级别的漏报：「声明行还在、summary 里没有它」由上面的 ContainsKey 抓，
+        // 「summary 里有、声明行被删」由下面这条抓。
+        // 注意它抓不到什么：整块集合（声明行 + summary 条目）一起被删时两个数字同源变化，
+        // 文件内部没有任何东西能证明它曾经存在过——那是备份文件格式的天花板，
+        // 需要外部记账（见 README「备份与恢复」里的保留策略一条）。
         if (counts.AsBsonDocument.ElementCount != plan.Count)
             throw new InvalidDataException(
                 $"summary 声明了 {counts.AsBsonDocument.ElementCount} 个集合，文件里只有 {plan.Count} 个：{path}");

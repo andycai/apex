@@ -48,7 +48,9 @@ internal static class Program
         }
         // 只接自己抛的：参数解析失败用 (message, "args") 抛，程序缺陷抛的 ArgumentException
         // （ParamName 不是 "args"）必须原样带栈冒出去，不能被降级成一句用法提示。
-        catch (ArgumentException ex) when (ex.ParamName == "args")
+        // 配置写错也走这条：ServerOptions/拓扑校验用 nameof(options) 抛，
+        // 那是「你配的东西不对」，不是程序缺陷——带栈冒出去会让人去查代码。
+        catch (ArgumentException ex) when (ex.ParamName is "args" or "options")
         {
             Console.Error.WriteLine($"[args] {ex.Message}");
             return 2;
@@ -462,10 +464,13 @@ internal static class Program
             // 「那类东西的定时器永远不触发」，而那要等到有人问「我的邮件怎么没到」才被发现。
             // 用 placement 而不是 topology 分类：topology 只比 zone，同 zone 的另一个节点
             // 在它眼里也是「我的」；而走环的 kind 完全不能用 kind 层分类。
-            var (mine, others, uidRouted) = placement.ClassifyKinds(Topology.Kinds);
+            var (mine, others, uidRouted, unregistered) = placement.ClassifyKinds(Topology.Kinds);
             Console.WriteLine($"[placement] node={Topology.LocalNode}，整体归本机的 kind：{(mine.Length > 0 ? string.Join("、", mine) : "（无）")}"
                               + (others.Length > 0 ? $"；归别的节点：{string.Join("、", others)}" : string.Empty)
-                              + (uidRouted.Length > 0 ? $"；按 uid 环分：{string.Join("、", uidRouted)}" : string.Empty));
+                              + (uidRouted.Length > 0 ? $"；按 uid 环分：{string.Join("、", uidRouted)}" : string.Empty)
+                              + (unregistered.Length > 0
+                                  ? $"；未登记（谁都不会恢复）：{string.Join("、", unregistered)}——补 proto/topology.json"
+                                  : string.Empty));
         }
 
         timers = new TimerService(

@@ -177,6 +177,69 @@ public static class MongoBackupProbe
                     allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false);
             SelfTestSuite.Check("未知格式版本的备份被拒绝（不做最佳猜测）", unknownFormat);
 
+            // 形状问题必须在「删完目标库之前」判完——这几条坏文件的断言就是那句话的执行者。
+            // 去掉 ScanAsync 里的任一预检，这里的对应用例都会变红（异常类型也不对，会从
+            // InvalidDataException 变成 KeyNotFoundException / InvalidCastException）。
+            var shapeDir = dir;
+            async Task<bool> BadShapeAsync(string name, Func<string[], string[]> mutate)
+            {
+                var path = Path.Combine(shapeDir, name + ".jsonl");
+                await File.WriteAllLinesAsync(path, mutate(lines), ct).ConfigureAwait(false);
+                return await ThrowsAsync<InvalidDataException>(() =>
+                    MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_trunc"), path,
+                        allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false);
+            }
+
+            // 逐行改 BsonDocument 再写回去：整行字符串替换会连集合名一起改掉，
+            // 那样触发的就不是这条校验而是「summary 里有、文件里没有」那条了
+            // （踩过：第一版这么写，去掉预检照样绿）。
+            static string[] MutateCollections(string[] lines, Action<BsonDocument> mutate)
+                => lines.Select(x =>
+                {
+                    var doc = BsonDocument.Parse(x);
+                    if (!doc.Contains("collection")) return x;
+                    mutate(doc);
+                    return doc.ToJson();
+                }).ToArray();
+
+            // 集合头里的 indexes 字段被删掉
+            SelfTestSuite.Check("集合头缺 indexes 时在读文件阶段就被拒（不是删库后才炸）",
+                await BadShapeAsync("no_indexes", l => MutateCollections(l, d => d.Remove("indexes")))
+                    .ConfigureAwait(false));
+
+            // indexes 不是数组
+            SelfTestSuite.Check("indexes 不是数组时被拒",
+                await BadShapeAsync("bad_indexes", l => MutateCollections(l, d => d["indexes"] = 42))
+                    .ConfigureAwait(false));
+
+            // summary 里有一条，文件里没有对应的集合声明行
+            SelfTestSuite.Check("summary 声明了文件里没有的集合时被拒",
+                await BadShapeAsync("ghost_collection",
+                    l => l.Select(x => x.Contains("\"collections\"", StringComparison.Ordinal)
+                        ? x.Replace("}", ",\"ghost\":1}", StringComparison.Ordinal)
+                        : x).ToArray()).ConfigureAwait(false));
+
+            // 整块集合（声明行 + summary 条目）一起被删：文件内部没有任何东西能证明它存在过。
+            // 这不是缺陷，是格式的天花板；README 的保留策略一条要求外部记账。
+            // 这里只断言「它确实装得进去」——把「静默少一个集合」写成期望行为，
+            // 免得下一个人以为那是 bug 又去加一条猜出来的校验。
+            // 注意：summary 是**一整行**，整行过滤会把 summary 一起删掉，那种情况上面已经测过
+            // （没有 summary 一律拒绝）。这里要模拟的是「集合整个消失」，所以只从 summary 里
+            // 摘掉那个键，再删掉它的声明行。
+            var dropWhole = Path.Combine(shapeDir, "drop_whole.jsonl");
+            await File.WriteAllLinesAsync(dropWhole,
+                lines.Where(x => !(x.Contains("\"collection\":\"empty_marker\"", StringComparison.Ordinal)))
+                    .Select(x => x.Contains("\"summary\"", StringComparison.Ordinal)
+                        ? x.Replace(",\"empty_marker\":0", string.Empty, StringComparison.Ordinal)
+                            .Replace("\"empty_marker\":0,", string.Empty, StringComparison.Ordinal)
+                        : x)
+                    .ToArray(), ct).ConfigureAwait(false);
+            var wholeDropped = await ThrowsAsync<InvalidDataException>(() =>
+                MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_other"), dropWhole,
+                    allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false);
+            SelfTestSuite.Check("整块集合被删时文件自检发现不了（格式的天花板，需外部记账）",
+                !wholeDropped, "（居然被拒了——那说明有新校验，把这条注释一起改）");
+
             // 恢复耗时要看得见：RTO 不是一个可以猜的数字。
             Console.WriteLine($"   备份 {backup.Documents} 条 / {backup.Bytes} 字节，耗时 {backup.Elapsed.TotalMilliseconds:F0}ms；" +
                               $"恢复 {restore.Documents} 条 / {restore.Indexes} 个索引，耗时 {restore.Elapsed.TotalMilliseconds:F0}ms");

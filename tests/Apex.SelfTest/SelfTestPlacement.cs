@@ -100,6 +100,30 @@ internal static class SelfTestPlacement
         Check($"[87] 同一张表下环说归别人的 uid 仍否（uid={theirs}）",
             !playerOnOther.IsLocal(ActorId.Player(theirs)));
 
+        // 环自己的节点名与拓扑给的本地节点名不一致 = 宿主把两份配置各读了一半。
+        // 那个组合下的行为无法解释（环说归我、拓扑说归别人），必须构造时就炸。
+        var disagreed = false;
+        try
+        {
+            _ = new ActorPlacement(topology,
+                new PlayerRouter(new[] { "node-1", "node-2" }, "node-2"), localNode: "node-1");
+        }
+        catch (ArgumentException ex)
+        {
+            disagreed = ex.ParamName == "localNode" && ex.Message.Contains("node-2", StringComparison.Ordinal);
+        }
+        Check("[87] 环的本节点名与拓扑不一致时构造即失败（否则行为无法解释）", disagreed);
+
+        // 未登记的 kind 谁都不会恢复，不能跟「归别的节点」混成一栏——
+        // 混了以后运维会去另一台机器上找，而答案是「谁都没有」。
+        var withUnknown = twoNodes.ClassifyKinds(new[] { "player", "room", "guild" });
+        Check("[87] 未登记的 kind 单列一栏（不混进「归别的节点」）",
+            withUnknown.Unregistered.SequenceEqual(new[] { "guild" })
+                && withUnknown.Local.SequenceEqual(new[] { "room" })
+                && withUnknown.UidRouted.SequenceEqual(new[] { "player" }),
+            $"（本地 {string.Join(",", withUnknown.Local)}；别的节点 {string.Join(",", withUnknown.Remote)}；"
+            + $"未登记 {string.Join(",", withUnknown.Unregistered)}）");
+
         // 分类给日志用：走环的 kind 不进「本地/别的节点」两栏，否则日志会在说谎。
         var classified = playerOnOther.ClassifyKinds(new[] { "player", "room" });
         Check("[87] ClassifyKinds 把走环的 kind 单列（player 不进本地栏）",

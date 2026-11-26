@@ -92,19 +92,26 @@ public sealed class ActorPlacement
     /// 它就是在用错的判据描述系统的行为，比不打印更误导。
     /// </para>
     /// </summary>
-    public (string[] Local, string[] Remote, string[] UidRouted) ClassifyKinds(IEnumerable<string> kinds)
+    public (string[] Local, string[] Remote, string[] UidRouted, string[] Unregistered) ClassifyKinds(
+        IEnumerable<string> kinds)
     {
         ArgumentNullException.ThrowIfNull(kinds);
         var local = new List<string>();
         var remote = new List<string>();
         var routed = new List<string>();
+        var unregistered = new List<string>();
         foreach (var kind in kinds)
         {
-            if (IsUidRouted(kind)) routed.Add(kind);
+            // 「拓扑里没登记」与「登记在别的节点」是两件不同的事，后果也不同：
+            // 前者谁都不会恢复它（没有任何节点认领），后者去那台机器上找就有。
+            // 混成一栏会让运维去错的地方找，而这行日志存在的全部理由就是让人找对地方。
+            if (_ownership is not null && _localNode is not null && _ownership.ZoneOfKind(kind) is null)
+                unregistered.Add(kind);
+            else if (IsUidRouted(kind)) routed.Add(kind);
             else if (KindLevelOwned(kind)) local.Add(kind);
             else remote.Add(kind);
         }
-        return (local.ToArray(), remote.ToArray(), routed.ToArray());
+        return (local.ToArray(), remote.ToArray(), routed.ToArray(), unregistered.ToArray());
     }
 
     /// <summary>
