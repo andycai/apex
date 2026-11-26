@@ -12,6 +12,22 @@ public sealed class HealthOptions
     /// <summary>探针监听端口。0 = 不开。</summary>
     public int Port { get; init; }
 
+    /// <summary>
+    /// 探针监听的地址，默认回环。
+    ///
+    /// <para>
+    /// 默认回环是因为 <c>/metrics</c> 与 <c>/debug/*</c> 会透露「哪台机器上有几个 Actor、
+    /// 谁在忙」这类情报，不该默认对整个网段开放。
+    /// </para>
+    /// <para>
+    /// 但**容器里必须改成 <see cref="IPAddress.Any"/>**：k8s 的 httpGet 探针从节点侧
+    /// 连 Pod IP，而回环只有 Pod 自己连得到。默认值直接搬进集群的表现是
+    /// 「Pod 起来了、日志说 healthz 在监听、探针一直失败、然后被反复重启」——
+    /// 日志里的地址是 127.0.0.1，看起来完全正常。
+    /// </para>
+    /// </summary>
+    public IPAddress Address { get; init; } = IPAddress.Loopback;
+
     /// <summary>日志出口，通常跟 <see cref="HostOptions.Log"/> 是同一个。</summary>
     public Action<string> Log { get; init; } = Console.WriteLine;
 
@@ -93,7 +109,9 @@ public static class HealthProbe
         int port = opts.Port;
         Action<string> log = opts.Log;
         var listener = new HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        // 通配前缀在 .NET 的 HttpListener 里写 "+"：写 0.0.0.0 只在部分平台成立。
+        var hostPart = Equals(opts.Address, IPAddress.Any) ? "+" : opts.Address.ToString();
+        listener.Prefixes.Add($"http://{hostPart}:{port}/");
         try
         {
             listener.Start();
@@ -105,7 +123,7 @@ public static class HealthProbe
             return new Noop();
         }
 
-        log($"[healthz] http://127.0.0.1:{port}/healthz");
+        log($"[healthz] http://{hostPart}:{port}/healthz");
         var cts = new CancellationTokenSource();
         var loop = Task.Run(async () =>
         {

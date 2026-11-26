@@ -728,6 +728,13 @@ internal static class Program
             int healthPort = int.TryParse(Environment.GetEnvironmentVariable("HEALTHZ_PORT"), out int hp) && hp > 0
                 ? hp
                 : 18080;
+            // 探针监听地址：默认回环（诊断端点不默认对外开放）。
+            // 容器/集群里必须设 HEALTHZ_ADDR=any，否则 kubelet 从节点连 Pod IP 连不上——
+            // 现象是「Pod 起来了、探针一直失败、反复重启」，而日志里的地址看起来毫无问题。
+            var healthAddr = string.Equals(Environment.GetEnvironmentVariable("HEALTHZ_ADDR"), "any",
+                StringComparison.OrdinalIgnoreCase)
+                ? System.Net.IPAddress.Any
+                : System.Net.IPAddress.Loopback;
             // 默认只发一组账号密码（联调装置用）。跨进程压测需要多条连接，每条一个账号——
             // 同一 uid 再登录会把上一条连接踢掉，所以账号数必须 >= 连接数。
             //
@@ -808,6 +815,7 @@ internal static class Program
             using var health = HealthProbe.Start(server, boundPort, new HealthOptions
             {
                 Port = healthPort,
+                Address = healthAddr,
                 Log = Console.WriteLine,
                 Metrics = metrics,
                 // 跨节点健康并进同一个探针：运维只该有一个「这台机器还好吗」的地址。
