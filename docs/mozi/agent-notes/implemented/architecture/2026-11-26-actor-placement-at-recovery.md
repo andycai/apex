@@ -10,9 +10,18 @@ Status: implemented
 
 ## 决策
 
-`ActorPlacement` 把两个来源合成一个判定：先按 kind 过 `IActorOwnership.IsOwnedLocally`（粗，只认拓扑），再对能解析成 `long` 的 key 过 `PlayerRouter.IsOwnedHere`（细，一致性哈希）。非数字 key 停在 kind 层——为它编一个数字哈希等于凭空发明路由规则，而规则一旦被发明出来就再没人知道它是怎么来的。
+`ActorPlacement` 把两个来源合成一个判定，分三层：
 
-- 宿主从生成物取节点身份：`NodeId = Topology.LocalNode`、`ClusterNodes = Topology.Nodes`。配置写错在编译期红，不是一个运行时开关。
+1. **kind 层**：`IActorOwnership.IsOwnedLocally`（只比 zone）。
+2. **节点层**：`NodeOfKind(kind)` 与本节点名比较。这一层不能省——`TopologyOwnership.IsOwnedLocally` 只比 zone，同 zone 内的两个节点会得到同一个答案，而 room 这类不走环的 kind 就会两台机器都写。
+3. **uid 层**：只有 `player` 这类「身份就是玩家 uid」的 kind 才过 `PlayerRouter.IsOwnedHere`。
+
+第三层有个容易写错的边界：`ActorId` 的 key 大多数字，`room:7` 也解析得成 `long`，拿 7 去问「这个玩家归谁」会得到一个看起来很像答案的错误答案——房间和 id 相同的玩家被绑定到同一台机器，于是 kind 层刚说的「room 归本节点」被 uid 层悄悄推翻。所以走环的 kind 是个显式白名单（`DefaultUidRoutedKinds = { "player" }`），而不是「key 能解析成数字就走环」。
+
+反向的边界同样明确：**走环的 kind 而 key 解析不出 uid，判否**（没人认领，放行一次就是两台机器同时写它），且 uid 解析用 `NumberStyles.None`——整数样式会放过前导空格与正号，于是 `" 42"`、`"+42"`、`"42"` 是三个字符串却被哈希成同一个玩家，三份状态互相覆盖。
+
+- 宿主从生成物取节点身份：`NodeId = Topology.LocalNode`、`ClusterNodes = Topology.Nodes`（**仅当 `Topology.Nodes.Length > 1`**）。单节点时刻意不填：填了会让「未登记的 kind」从「单机不用管」变成「一律不归本地」，一个漏登记的新 kind 的定时器就永远不被装回来。同理单节点直接取 `ActorPlacement.Local`，不走「构造出来反正恒真」的两层。
+- 启动日志打一行 `[placement]`：整体归本机的 kind、归别的节点的 kind、哪些 kind 还要过 uid 环。用 `IsKindOwned` 而不是拿空 key 问 `IsLocal`——后者会把 player 报成「归别的节点」（空 key 解析不出 uid），比不打印更误导。
 - `TimerOptions.Placement`（`Func<ActorId, bool>?`，null = 全部本地）让 `RecoverAsync` 跳过不归本节点的定时器，`RecoveredSkipped` 把这个数字打进启动日志。
 - `OutboxRecovery.ReplayAsync` 增加 `isLocal` 并返回 `OutboxReplayResult(Owners, Skipped)`。**跳过的不删**：定时器可以按 due 时间重放，副作用删掉就是永久丢一次发奖。
 - 单节点部署下两个来源都给不出别的答案，默认行为不变。
@@ -28,6 +37,10 @@ Status: implemented
 ## 后果
 
 多节点部署下每台机器只装自己那份，定时器与 outbox 不再扇出；代价是跳过的记录依赖它的主人启动才会被装上，所以「某台机器长期不起」会表现为那部分定时器堆在库里——`RecoveredSkipped` 与 `[outbox] N 笔不归本节点` 两行日志是这个状态唯一的观测面。
+
+## 观测面的边界
+
+`[placement]` 只说「这门手艺配成什么样」，不说「实际跳过了多少」——那是 `RecoveredSkipped` 与 `[outbox] N 笔不归本节点` 两行。单节点部署下这两行恒为 0 且不打印，所以**这两行缺失不等于过滤生效**：判断依据是节点数，不是日志有没有出现。
 
 ## 未解决
 

@@ -39,6 +39,22 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        // 参数读错必须是「一句话 + 退出码 2」，不是一串栈：脚本判错时只拿得到非 0，
+        // 而人看到栈会以为是程序缺陷，去查代码而不是查自己那条命令。
+        // 参数解析抛的都是 ArgumentException（含 PositiveLimit 与 --addr），在这一层收口。
+        try
+        {
+            return await RunAsync(args).ConfigureAwait(false);
+        }
+        catch (ArgumentException ex)
+        {
+            Console.Error.WriteLine($"[args] {ex.Message}");
+            return 2;
+        }
+    }
+
+    private static async Task<int> RunAsync(string[] args)
+    {
         // 单用例入口：CI 按片重跑时用。断言在套件里，这里只负责挑一个跑、按失败数退出。
         if (Array.IndexOf(args, "--mongo-cancellation-only") >= 0)
             return await OnlyAsync(SelfTestSuite.MongoCancellationOnlyAsync).ConfigureAwait(false);
@@ -396,8 +412,9 @@ internal static class Program
             // 归属判定以前只存在于测试里：PlayerRouter 建得出来，但没有一个真宿主给它传过节点名，
             // 于是「同一个玩家可能被两台机器写」这条硬约束在实际部署中从来没有被这道闸拦住。
             // 现在名字来自 proto/topology.json 的生成物——配置写错在编译期就红，不是一个运行时开关。
-            NodeId = Topology.LocalNode,
-            ClusterNodes = Topology.Nodes,
+            // 单节点不填：填了会让「未登记的 kind」从「不用管」变成「一律不归本地」。
+            NodeId = Topology.Nodes.Length > 1 ? Topology.LocalNode : null,
+            ClusterNodes = Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>(),
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
             // 串行时一个慢查询会把后面全堵住，而它们之间没有顺序依赖。
             ConcurrentLaneMsgIds = new[]
@@ -428,10 +445,28 @@ internal static class Program
         // 再开门接客。反过来的话，连接已经能登录了而老定时器还没装载，
         // 客户端会先看到一个"家里什么都没有"的状态。
         // 两个维度合起来才是「这个 Actor 归不归我」：kind 归属来自拓扑（粗），uid 归属来自一致性哈希（细）。
-        // 单机部署时两个源都给不出别的答案，所以这条路径的默认行为不变。
-        var placement = new ActorPlacement(
-            new TopologyOwnership(Topology.LocalZone, Topology.ZoneOfKind, Topology.NodeOfKind),
-            server.Ownership);
+        // 单节点时必须用 Local 而不是「构造出来反正恒真」的两层：拓扑表对未登记的 kind 返回 false，
+        // 单机下那会让一个漏登记的 kind（比如新加的 mail）的定时器与 outbox 永远堆在库里没人装。
+        ActorPlacement placement;
+        if (server.Ownership is null)
+        {
+            placement = ActorPlacement.Local;
+        }
+        else
+        {
+            var topology = new TopologyOwnership(Topology.LocalZone, Topology.ZoneOfKind, Topology.NodeOfKind);
+            placement = new ActorPlacement(topology, server.Ownership, localNode: Topology.LocalNode);
+            // 把「本机负责哪些 kind」打出来。不打的话，漏登记一个 kind 的唯一症状是
+            // 「那类东西的定时器永远不触发」，而那要等到有人问「我的邮件怎么没到」才被发现。
+            // 用 placement 而不是 topology 判：topology 只比 zone，同 zone 的另一个节点
+            // 在它眼里也是「我的」。日志要用真正会决定恢复行为的那个判据。
+            var mine = Topology.Kinds.Where(placement.IsKindOwned).ToArray();
+            var uidRouted = Topology.Kinds.Where(placement.IsUidRouted).ToArray();
+            var others = Topology.Kinds.Where(k => !placement.IsKindOwned(k)).ToArray();
+            Console.WriteLine($"[placement] node={Topology.LocalNode}，整体归本机的 kind：{(mine.Length > 0 ? string.Join("、", mine) : "（无）")}"
+                              + (others.Length > 0 ? $"；归别的节点：{string.Join("、", others)}" : string.Empty)
+                              + (uidRouted.Length > 0 ? $"；{string.Join("、", uidRouted)} 还要过 uid 环" : string.Empty));
+        }
 
         timers = new TimerService(
             (owner, message, ct) => server.Actors!.TellAsync(owner, message, ct).AsTask(),

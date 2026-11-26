@@ -198,11 +198,15 @@ public static class MongoBackup
         // 先完整扫一遍：格式、summary，以及每个集合的条数。扫描前不碰目标库。
         var plan = await ScanAsync(reader, path, ct).ConfigureAwait(false);
 
-        var existing = await NonEmptyAsync(database, plan.Keys, ct).ConfigureAwait(false);
+        // 看目标库的全部集合，不只看本次要写的那几个：目标库里留着备份没有的集合
+        // （比如更早版本的 schema）时，恢复完就是「新数据 + 旧残留」的混合体，
+        // 而按「本次要写的集合空不空」去判会把它当成空库放行。
+        var existing = await NonEmptyAsync(database, ct).ConfigureAwait(false);
         if (existing.Count > 0 && !replace)
             throw new InvalidOperationException(
                 $"目标库「{targetDb}」已有数据的集合：{string.Join("、", existing)}。" +
-                "恢复会覆盖它们；确认要覆盖就传 replace: true（这个默认值是故意的：误恢复一次就可能把在线数据退回到一周前）。");
+                "恢复会覆盖备份里有的集合、保留备份里没有的；确认这是你要的结果就传 replace: true" +
+                "（这个默认值是故意的：误恢复一次就可能把在线数据退回到一周前）。");
 
         foreach (var name in plan.Keys)
             await database.DropCollectionAsync(name, ct).ConfigureAwait(false);
@@ -288,9 +292,13 @@ public static class MongoBackup
     private static async Task<Dictionary<string, long>> ScanAsync(
         StreamReader reader, string path, CancellationToken ct)
     {
+        string? current = null;
         var plan = new Dictionary<string, long>(StringComparer.Ordinal);
+        // 第一遍就数文档，而不是只在第二遍数：第二遍数出来的数字如果只跟 summary 比，
+        // 那么「summary 少写了一条、文件里也确实少了一条」这种损坏会通过——
+        // 两个数字来自同一份坏文件，比对只是在确认它和自己一致。
+        var counted = new Dictionary<string, long>(StringComparer.Ordinal);
         BsonDocument? summary = null;
-        var seenDocs = new HashSet<string>(StringComparer.Ordinal);
         var lineNumber = 1; // 首行 header 在外面已经读掉并校验过
 
         while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
@@ -304,7 +312,9 @@ public static class MongoBackup
             {
                 if (!doc["collection"].IsString)
                     throw new InvalidDataException($"第 {lineNumber} 行的 collection 不是字符串");
-                plan[doc["collection"].AsString] = 0;
+                var declared = doc["collection"].AsString;
+                plan[declared] = 0;
+                current = declared;
                 continue;
             }
 
@@ -315,7 +325,7 @@ public static class MongoBackup
                     $"第 {lineNumber} 行既不是集合声明，也没有 doc 文档：备份文件被改坏了（{path}）");
             if (plan.Count == 0)
                 throw new InvalidDataException($"第 {lineNumber} 行的文档出现在任何集合声明之前（{path}）");
-            seenDocs.Add(plan.Keys.Last());
+            counted[current!] = counted.GetValueOrDefault(current!) + 1;
         }
 
         if (summary is null)
@@ -331,16 +341,23 @@ public static class MongoBackup
             if (!plan.ContainsKey(pair.Name))
                 throw new InvalidDataException(
                     $"summary 声明了集合「{pair.Name}」，但文件里没有它的声明行：{path}");
-            plan[pair.Name] = pair.Value.ToInt64();
+            var declared = pair.Value.ToInt64();
+            // 文件里实际出现的条数与 summary 声明的不一致：这份文件在写完 summary 之后
+            // 又被改过（或写入时丢了一段）。此时按哪个数字恢复都是猜。
+            if (counted.GetValueOrDefault(pair.Name) != declared)
+                throw new InvalidDataException(
+                    $"集合「{pair.Name}」在文件里有 {counted.GetValueOrDefault(pair.Name)} 条，summary 声明 {declared} 条：{path}");
+            plan[pair.Name] = declared;
         }
 
         return plan;
     }
 
-    private static async Task<List<string>> NonEmptyAsync(
-        IMongoDatabase database, IEnumerable<string> names, CancellationToken ct)
+    private static async Task<List<string>> NonEmptyAsync(IMongoDatabase database, CancellationToken ct)
     {
         var found = new List<string>();
+        var names = (await database.ListCollectionNamesAsync(cancellationToken: ct).ConfigureAwait(false))
+            .ToList(ct).Where(n => !n.StartsWith("system.", StringComparison.Ordinal)).OrderBy(n => n, StringComparer.Ordinal);
         foreach (var name in names)
         {
             var count = await database.GetCollection<BsonDocument>(name)

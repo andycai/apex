@@ -61,9 +61,43 @@ internal static class SelfTestPlacement
         Check($"[87] uid 归别的节点时 player 不可写（uid={theirs}）", !both.IsLocal(ActorId.Player(theirs)));
         Check("[87] 未登记 kind 即使 key 是数字也不归本地", !both.IsLocal(new ActorId("guild", mine.ToString())));
 
-        // 非数字 key 只有 kind 这一层可判：不许为它凭空发明一条哈希规则
-        Check("[87] 非数字 key 停在 kind 层（room:alpha-1 归本地）",
+        // room 的 key 也是数字，但它不是 uid：拿 7 去问「这个玩家归谁」会得到一个
+        // 看起来很像答案的错误答案——房间与 uid=7 的玩家被绑到同一台机器，
+        // 于是 kind 层刚说的「room 归本节点」被 uid 层悄悄推翻。
+        var roomTheirs = Enumerable.Range(1, 2000).Select(i => (long)i)
+            .First(u => !router.IsOwnedHere(u));
+        Check($"[87] room 的 key 即使是数字也不过 uid 环（room:{roomTheirs} 归本地）",
+            both.IsLocal(new ActorId("room", roomTheirs.ToString())));
+        Check("[87] 非数字 key 的 room 仍然归本地（停在 kind 层）",
             both.IsLocal(new ActorId("room", "alpha-1")));
+
+        // 要走环的 kind 而 key 解析不出 uid：没人认领。
+        // 放行一次的后果是两台机器同时写同一个玩家。
+        Check("[87] player 的 key 不是 uid 时不算本地（没人认领就别写）",
+            !both.IsLocal(new ActorId("player", "abc")));
+
+        // 整数样式会放过前导空格与正号，于是 " 42"、"+42"、"42" 是三个不同字符串、
+        // 却被哈希成同一个玩家：三份状态互相覆盖。
+        var u = mine;
+        Check("[87] player:带空格的 uid 不算本地（不认不是数字的写法）",
+            !both.IsLocal(new ActorId("player", $" {u}")));
+        Check("[87] player:+号前缀的 uid 不算本地",
+            !both.IsLocal(new ActorId("player", $"+{u}")));
+
+        // 节点层：同 zone 内的另一个节点，zone 判定会说「归我」，节点判定必须说「不归我」。
+        // 少了这一层，room 这类不走环的 kind 会被同 zone 的两台机器同时写。
+        var twoNodes = new ActorPlacement(topology, router, localNode: "node-1");
+        Check("[87] 节点名与拓扑一致时 room 整体归本地（节点层放行）", twoNodes.IsKindOwned("room"));
+        var wrongNode = new ActorPlacement(new TopologyOwnership("z1", _ => "z1", _ => "node-2"), null,
+            localNode: "node-1");
+        Check("[87] 节点不同即判否，即使 zone 相同", !wrongNode.IsLocal(ActorId.Room(7)));
+        Check("[87] 没有本地节点名时退回只判 zone（单节点）",
+            new ActorPlacement(new TopologyOwnership("z1", _ => "z1", _ => "node-2"), null)
+                .IsLocal(ActorId.Room(7)));
+
+        // 空集合 = 只判 kind。
+        var kindOnlyAfter = new ActorPlacement(topology, router, new HashSet<string>());
+        Check("[87] 显式给空集合时 uid 环完全不参与", kindOnlyAfter.IsLocal(ActorId.Player(theirs)));
     }
 
     // ── 定时器恢复 ────────────────────────────────────────────
