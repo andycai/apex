@@ -801,6 +801,21 @@ internal static class Program
                 // 投影写成这里而不是让 Hosting 依赖集群层——探针只认「通不通」。
                 // 诊断端点只在服务真跑起来之后有用；Actors 为 null 时它连 404 都不开。
                 Actors = limit => server.Actors?.Describe(limit) ?? Array.Empty<ActorSnapshot>(),
+                // 生效配置：只放「排障时真正要看的」那几个。库名、端口、拓扑、节点角色——
+                // 而密钥类的键名会被框架的 Redact 打成 ***，哪怕有人手滑放进来也不会泄。
+                Config = () =>
+                [
+                    new("node", Topology.LocalNode is { } local ? local : "(standalone)"),
+                    new("gamePort", boundPort.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    new("healthPort", healthPort.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    new("transport", ws ? "ws" : kcp ? "kcp" : "tcp"),
+                    new("persistence", storeName),
+                    new("clusterNodes", Topology.Nodes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    // 连接串键名里带 conn，会被 ConfigProbe.Redact 打成 ***：
+                    // 它能证明「连的是哪个库」，但不该把凭据留在任何人的截图里。
+                    new("mongoConnection", mongo),
+                    new("mysqlConnection", mysqlOptions?.ConnectionString),
+                ],
                 Mesh = meshClient is null
                     ? null
                     : () => meshClient.Health()

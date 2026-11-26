@@ -778,6 +778,7 @@ public static partial class SelfTestSuite
         await DebugActorsAsync();
         await StateBytesAsync();
         await TimerChunkedRecoveryAsync();
+        await ConfigProbeAsync();
         await StoreResilienceAsync();
         await CrossBackoffAsync();
         NodeTableAsync();

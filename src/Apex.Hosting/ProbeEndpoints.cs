@@ -23,6 +23,17 @@ public sealed class HealthOptions
     public MetricsCollector? Metrics { get; init; }
 
     /// <summary>
+    /// 生效配置的投影，给了就开 <c>/debug/config</c>。
+    ///
+    /// <para>
+    /// 框架不知道宿主的配置长什么样，也不该知道：这里收的是宿主自己算好的键值对
+    /// （端口、拓扑、节点名、连的是哪个库……）。**值会被过一遍 <see cref="ConfigProbe.Redact"/>**，
+    /// 因为「随手把配置打印出来」最常见的后果是把密码打进日志系统的历史里。
+    /// </para>
+    /// </summary>
+    public Func<IReadOnlyList<KeyValuePair<string, string>>>? Config { get; init; }
+
+    /// <summary>
     /// 跨节点健康快照，给了就把 <c>mesh</c> 段并进 <c>/healthz</c>。
     /// <para>
     /// 典型实现是 <c>() =&gt; client.Health().Select(p =&gt; new MeshPeer(p.Node, p.Connected, p.BackoffRemainingMs)).ToArray()</c>
@@ -117,7 +128,8 @@ public static class HealthProbe
                 bool healthPath = ctx.Request.Url?.AbsolutePath == "/healthz";
                 bool actorsPath = opts.Actors is not null && ctx.Request.Url?.AbsolutePath == "/debug/actors";
                 bool metricsPath = opts.Metrics is not null && ctx.Request.Url?.AbsolutePath == "/metrics";
-                bool found = healthPath || metricsPath || actorsPath;
+                bool configPath = opts.Config is not null && ctx.Request.Url?.AbsolutePath == "/debug/config";
+                bool found = healthPath || metricsPath || actorsPath || configPath;
                 // 摘流中必须在响应上看得见：负载均衡看的是状态码，人看的是 draining 字段。
                 // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
                 bool draining = host.IsDraining;
@@ -125,7 +137,9 @@ public static class HealthProbe
                 // 用内容协商而不是两个路径——两个路径就是两份真相，加一个字段要改两处。
                 bool prometheus = metricsPath && WantsPrometheus(
                     ctx.Request.Url?.Query, ctx.Request.Headers["Accept"]);
-                var body = actorsPath
+                var body = configPath
+                    ? ConfigProbe.Json(opts.Config!())
+                    : actorsPath
                     ? ActorsJson(opts.Actors!(Limit(ctx.Request.Url?.Query)))
                     : healthPath
                     ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke())
