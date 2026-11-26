@@ -220,6 +220,9 @@ public sealed class ActorSystem : IAsyncDisposable
     private async ValueTask<TResult> RunAsync<TResult>(
         ActorId id, object message, TimeSpan? timeout, bool isAsk, CancellationToken ct)
     {
+        // 调用方自己也是一个 Actor 时（handler 里问另一个 Actor），这条边要记下来：
+        // 成环时双方会一直等到 Ask 超时，5s 内两边都停摆，而日志里只有两条超时。
+        var caller = ActorCallContext.Current;
         while (true)
         {
             Slot slot;
@@ -276,10 +279,13 @@ public sealed class ActorSystem : IAsyncDisposable
                     await actor.TellAsync(message, ct).ConfigureAwait(false);
                     return default!;
                 }
+
+                if (caller is { } self && self != id) EnterWait(self, id);
                 return await actor.AskAsync<TResult>(message, timeout, ct).ConfigureAwait(false);
             }
             finally
             {
+                if (caller is { } self && self != id) ExitWait(self, id);
                 if (Interlocked.Decrement(ref slot.Users) == 0)
                 {
                     // 提交失败的实例同样必须换掉：它的内存状态可能落后于库，
@@ -304,6 +310,32 @@ public sealed class ActorSystem : IAsyncDisposable
             }
         }
     }
+
+    /// <summary>Actor 之间「谁在等谁」的当前边。一个 Actor 单线程处理消息，所以每个源点最多一条边。</summary>
+    private readonly ConcurrentDictionary<ActorId, ActorId> _waitingOn = new();
+
+    /// <summary>成环检测的最大跳数：超过它就不是「环」而是「很长的链」，那种链该拆，不该在这里判。</summary>
+    private const int MaxWaitHops = 16;
+
+    private void EnterWait(ActorId from, ActorId to)
+    {
+        // 沿 to 的等待链往上走，撞到 from 就是环：再等下去双方都要等到超时，
+        // 而超时的表现（INVALID_REQUEST 还是 500）跟「死锁」长得完全不一样。
+        var cursor = to;
+        for (int hop = 0; hop < MaxWaitHops; hop++)
+        {
+            if (cursor == from)
+                throw new InvalidOperationException(
+                    $"Actor 等待成环：{from} 正在等 {to}，而 {to} 的等待链已经绕回 {from}。"
+                    + "把其中一个调用改成 TellAsync（单向），或者把互相依赖的那部分状态合并到一个 Actor 里");
+            if (!_waitingOn.TryGetValue(cursor, out var next)) break;
+            cursor = next;
+        }
+        _waitingOn[from] = to;
+    }
+
+    private void ExitWait(ActorId from, ActorId to)
+        => _waitingOn.TryRemove(new KeyValuePair<ActorId, ActorId>(from, to));
 
     private async Task SweepLoopAsync(CancellationToken ct)
     {

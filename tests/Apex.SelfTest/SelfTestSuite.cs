@@ -770,6 +770,7 @@ public static partial class SelfTestSuite
         await QuotasAsync();
         await PersistFailuresAsync();
         await PersistenceResilienceAsync();
+        await WaitCycleAsync();
         await PushAsync();
         await DistributionAsync();
         await IdemTokenAsync();

@@ -54,6 +54,16 @@ public sealed class ServerOptions
     /// </summary>
     public TimeSpan ActorStuckThreshold { get; init; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// 节点级在途 handler 上限（0 = 不限，默认 0）。超限的请求直接回 503，<b>不排队</b>。
+    /// <para>
+    /// 为什么需要它：单连接有 lane 上限、整机有连接上限，但「所有连接加起来有多少个 handler 在跑」
+    /// 没有任何闸门。一次慢查询就能让线程池与 Actor 邮箱一起被填满，症状是「全服都在超时」，
+    /// 而不是「某个接口慢」。这里拒绝的那部分请求是可重试的，代价远小于整体雪崩。
+    /// </para>
+    /// </summary>
+    public int MaxConcurrentHandlers { get; init; }
+
     /// <summary>每轮停服等待原消费链的上限；超时抛错并保留 Actor，调用方可重试。</summary>
     public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
@@ -275,6 +285,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
 {
     private readonly ITransport _transport;
     private readonly ServerOptions _options;
+    private readonly InFlightGate _inFlight;
     private readonly ConcurrentDictionary<long, Session> _sessions = new();
     private readonly ServerMetrics _metrics = new();
     private readonly object _stopGate = new();
@@ -367,6 +378,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     {
         _transport = transport;
         _options = options ?? new ServerOptions();
+        _inFlight = new InFlightGate(_options.MaxConcurrentHandlers);
         Players = new PlayerSessionRegistry(_options.Clock);
         Push = new PushGroups();
         BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
@@ -997,6 +1009,15 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 只量管线执行，不含上面的闸门与反序列化：运维问「哪个 handler 慢」时，
             // 把限速/鉴权/去重的开销摊进 handler 耗时只会让数字无法归因。
             // 没有监听者时 activity 为 null、histogram 的 Record 是一次空委托调用。
+            // 节点级在途上限：拒绝比排队好——排队的请求最后一样超时，还占着连接与内存。
+            if (!_inFlight.TryEnter())
+            {
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(inbound.RequestId, ErrorCodes.Unavailable,
+                        $"本节点在途请求已达上限 {_options.MaxConcurrentHandlers}，请退避后重试").ConfigureAwait(false);
+                return;
+            }
+
             long startedAt = MonotonicTimer.GetTimestamp();
             var activity = ApexTelemetry.StartHandler(inbound.MsgId, session.UserId);
             try
@@ -1017,6 +1038,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             }
             finally
             {
+                _inFlight.Exit();
                 activity?.Dispose();
             }
 

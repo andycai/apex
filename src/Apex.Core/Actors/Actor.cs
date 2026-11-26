@@ -575,6 +575,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private async Task RunLoopAsync()
     {
         var ct = _stopCts.Token;
+        // 这条 AsyncLocal 流进 handler 的每一次 await：handler 里调 ActorSystem.AskAsync
+        // 因此知道「是我在等」，容器才判得出 A↔B 这种互相等待。
+        var previousContext = ActorCallContext.Current;
+        ActorCallContext.Current = Id;
         try
         {
             try
@@ -649,6 +653,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         catch (OperationCanceledException) { }
         finally
         {
+            ActorCallContext.Current = previousContext;
             // 任何出口都要封邮箱（含激活失败与主循环异常），否则 TryWrite 会一直「成功」
             _mailbox.Writer.TryComplete(_activationError);
             // 已经排进邮箱但还没人处理的 Ask 不能留到超时：当场全部失败掉
