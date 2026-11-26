@@ -1,4 +1,5 @@
 using Apex.Persistence;
+using MongoDB.Bson.Serialization;
 using MongoDB.Bson.Serialization.Attributes;
 using MongoDB.Driver;
 
@@ -100,7 +101,7 @@ public sealed class StateDocument<TState> where TState : class, new()
     public DateTime UpdatedAtUtc { get; set; }
 }
 
-public sealed class MongoStateRepository<TState> : IStateRepository<TState>
+public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAtomicListAppend
     where TState : class, new()
 {
     private readonly IMongoCollection<StateDocument<TState>> _collection;
@@ -240,6 +241,64 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
             return current;
         }
         catch (Exception) { return -1; }
+    }
+
+    /// <summary>
+    /// 一次 <c>$push</c> + <c>$slice</c>：不读旧值，也就不会撞版本号。
+    ///
+    /// <para>
+    /// 字段名从属性名映射出来（这里没有注册 camelCase 约定，所以默认就等于属性名），
+    /// 调方传的是 <c>nameof(...)</c>，而不是手拼一个数据库字段。
+    /// </para>
+    /// <para>
+    /// 文档不存在时 upsert：先 $push 建出空壳，再补 version/updatedAt。不带 version 元素时
+    /// 后续的乐观锁写会匹配不到（版本缺失不等于 0），那份文档就再也改不回去了。
+    /// </para>
+    /// </summary>
+    public async Task AppendAsync(StateKey key, string listMember, object item, int keepCount, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(keepCount);
+        using var timeout = LinkedTimeout(ct);
+
+        var member = StateMemberName(listMember);
+        var path = $"state.{member}";
+
+        var push = Builders<StateDocument<TState>>.Update.PushEach(
+            path,
+            new[] { item },
+            slice: -keepCount);
+
+        var update = Builders<StateDocument<TState>>.Update.Combine(
+            push,
+            Builders<StateDocument<TState>>.Update.Inc(d => d.Version, 1),
+            Builders<StateDocument<TState>>.Update.Set(d => d.UpdatedAtUtc, DateTime.UtcNow));
+
+        try
+        {
+            await _collection.UpdateOneAsync(
+                Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, key.Value),
+                update,
+                new UpdateOptions { IsUpsert = true },
+                timeout.Token).ConfigureAwait(false);
+        }
+        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+        {
+            // upsert 与别人同时新建同一份文档：对方已经建好了，那就只做追加
+            await _collection.UpdateOneAsync(
+                Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, key.Value),
+                update,
+                new UpdateOptions { IsUpsert = false },
+                timeout.Token).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>属性名 → 数据库字段名。没注册约定时驱动用属性名；这里显式查一次，别靠巧合。</summary>
+    private static string StateMemberName(string property)
+    {
+        var map = BsonClassMap.LookupClassMap(typeof(TState));
+        foreach (var member in map.AllMemberMaps)
+            if (member.MemberInfo?.Name == property) return member.ElementName;
+        throw new ArgumentException($"{typeof(TState).Name} 上没有 {property} 这个可序列化成员", nameof(property));
     }
 
     public async Task DeleteAsync(StateKey key, CancellationToken ct)
