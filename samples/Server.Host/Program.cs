@@ -57,9 +57,15 @@ internal static class Program
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
         bool ws = Array.IndexOf(args, "--ws") >= 0;
         bool kcp = Array.IndexOf(args, "--kcp") >= 0;
-        // --tls 只对裸 TCP 有效：WS 的加密要靠 https 前缀 + 系统证书绑定（未实现，见缺口清单），
-        // KCP 是 UDP，TLS 根本套不上去。
+        // --tls 只对裸 TCP 有效：WS 的加密要靠外部代理终止 TLS，
+        // KCP 是 UDP，TLS 根本套不上去。两条路的补救办法在下面那处拒绝里写清楚。
         bool tls = Array.IndexOf(args, "--tls") >= 0;
+        // 监听形状：默认仍是环回 + 系统分配端口（自测与联调都靠「不占固定端口」）。
+        // 绑非环回地址时传输层会问「前面那一跳由谁保密」，而那个事实代码看不见——
+        // 所以它只能由启动参数书面确认（--behind-encryption）。
+        IPAddress? bindAddress = null;
+        int bindPort = 0;
+        bool behindEncryption = Array.IndexOf(args, "--behind-encryption") >= 0;
         int soakSeconds = 0;
         int soakClients = 8;
         // 纯客户端压测（分配归因用）：连一个已经在跑的服务端，自己不算服务端那半。
@@ -80,6 +86,13 @@ internal static class Program
             if (args[i] == "--load-seconds") loadSeconds = int.Parse(args[i + 1]);
             if (args[i] == "--load-clients") loadClients = int.Parse(args[i + 1]);
             if (args[i] == "--load-tokens") loadTokens = args[i + 1];
+            if (args[i] == "--addr")
+            {
+                if (!IPAddress.TryParse(args[i + 1], out IPAddress? parsed))
+                    throw new ArgumentException($"--addr 需要 IP 地址：{args[i + 1]}", nameof(args));
+                bindAddress = parsed;
+            }
+            if (args[i] == "--port") bindPort = int.Parse(args[i + 1]);
         }
 
         // AOT：仓储的状态快照必须走 source-gen 元数据。反射式 JSON 在 Native AOT 下被关掉，
@@ -157,7 +170,20 @@ internal static class Program
         TlsServerOptions? tlsOptions = null;
         if (tls && (ws || kcp))
         {
-            Console.WriteLine($"[tls] 只支持裸 TCP：当前是 {(ws ? "--ws" : "--kcp")}，未做该通道的加密");
+            // 这两条通道没有进程内加密可用：WS 的 https 前缀要 HTTP.sys + 证书绑定（非 Windows 不成立），
+            // KCP 是 UDP，TLS 套不上去。所以不给「加个开关就安全了」的假选项，
+            // 而是把可执行的部署办法打印出来——拒绝启动但不给补救办法，结局是被注释掉。
+            Console.WriteLine(ws
+                ? "[tls] WebSocket 通道的 TLS 由前置代理终止：用 --behind-encryption --addr 0.0.0.0 --port N 启动，\n"
+                  + "      让代理把 https://host/ws/ 转发到本机该端口（http://127.0.0.1:N/ws/）"
+                : "[tls] KCP 没有内建加密，也没有能套 TLS 的流：把 UDP 放进受控内网或 WireGuard 一类隧道，\n"
+                  + "      再用 --behind-encryption --addr 0.0.0.0 --port N；需要公网直连就改用 TCP + --tls");
+            return 2;
+        }
+        if (tls && behindEncryption)
+        {
+            Console.WriteLine(
+                "[tls] --tls 与 --behind-encryption 互斥：前者是本端加密，后者是承认本端明文、由外面那一跳加密");
             return 2;
         }
         if (tls)
@@ -175,9 +201,17 @@ internal static class Program
                     $"[tls] 未给 APEX_TLS_PFX，用临时开发证书 sha256={ServerTls.Fingerprint(tlsOptions.Certificate)}");
             }
         }
-        TcpServerTransport? tcpTransport = ws || kcp ? null : new TcpServerTransport(IPAddress.Loopback, 0, tlsOptions);
-        WebSocketServerTransport? wsTransport = ws ? new WebSocketServerTransport(IPAddress.Loopback, 0) : null;
-        KcpServerTransport? kcpTransport = kcp ? new KcpServerTransport(IPAddress.Loopback, 0) : null;
+        var listen = new IPEndPoint(bindAddress ?? IPAddress.Loopback, bindPort);
+        TcpServerTransport? tcpTransport = ws || kcp
+            ? null
+            : new TcpServerTransport(listen.Address, listen.Port, tlsOptions,
+                allowPlaintextPublicBind: behindEncryption);
+        WebSocketServerTransport? wsTransport = ws
+            ? new WebSocketServerTransport(listen.Address, listen.Port, allowPlaintextPublicBind: behindEncryption)
+            : null;
+        KcpServerTransport? kcpTransport = kcp
+            ? new KcpServerTransport(listen.Address, listen.Port, allowPlaintextPublicBind: behindEncryption)
+            : null;
         ITransport transport = tcpTransport is not null
             ? tcpTransport
             : wsTransport is not null ? wsTransport : kcpTransport!;
@@ -370,9 +404,26 @@ internal static class Program
         server.Middlewares.Add(new LoggingMiddleware());
         server.HotReload.LoadModules(HotReloadModules.CreateAll(server.Services));
 
-        await server.StartAsync().ConfigureAwait(false);
+        try
+        {
+            await server.StartAsync().ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // 明文闸拒绝启动是一句可执行的建议，不是缺陷：让它出现在日志里，而不是埋在堆栈里。
+            Console.WriteLine($"[bind] 拒绝启动：{ex.Message}");
+            await server.DisposeAsync().ConfigureAwait(false);
+            return 2;
+        }
         int boundPort = tcpTransport?.BoundPort ?? wsTransport?.BoundPort ?? kcpTransport!.BoundPort;
-        Console.WriteLine($"listening 127.0.0.1:{boundPort}");
+        Console.WriteLine($"listening {listen.Address}:{boundPort}");
+        if (behindEncryption || !IPAddress.IsLoopback(listen.Address))
+        {
+            // 一行「本机没加密」的实情：运维看的是控制台，不是 README。
+            Console.WriteLine(behindEncryption
+                ? $"[bind] 明文监听 {listen.Address}:{boundPort}，链路上的机密性由外面那一跳负责（--behind-encryption）"
+                : $"[bind] 加密监听 {listen.Address}:{boundPort}");
+        }
         // 端点前缀单独一行：联调装置按它拼 tcp:// / ws:// / kcp://，不用去猜传输。
         Console.WriteLine(ws ? "transport ws path=/ws/" : kcp ? "transport kcp" : "transport tcp");
         // 主自测里连「这条主服务器」的客户端必须跟着传输走；其余用例连的是它们自己

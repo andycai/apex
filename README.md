@@ -178,6 +178,31 @@ dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输�
 `--serve` 是给游戏仓的 `tools/ci/interop.sh` 用的：端口让系统分配、票由进程内随机密钥签出，
 客户端两样都造不出来，所以只能从这里的输出里读。
 
+### 生产入口的加密边界
+
+三种传输的加密能力不一样，代码不去假装它们一样：
+
+| 传输 | 本端加密 | 生产形态 |
+|---|---|---|
+| TCP | 有（`--tls`；证书取 `APEX_TLS_PFX`，没给则运行时自签，只够联调） | 直接对公网监听 |
+| WebSocket | 没有：`https://` 前缀要 HTTP.sys + 系统证书绑定，跨平台不成立 | 终止 TLS 的代理转发到本机 `http://127.0.0.1:N/ws/` |
+| KCP | 没有，也没有能套 TLS 的流（UDP） | 受控内网或 WireGuard 一类隧道；公网直连用 TCP |
+
+跨服内部通道（`src/Apex.CrossServer`）是第四种：握手 HMAC + 逐帧 HMAC + 严格递增序号
+（改一个字节、重放一帧都断链），所以有完整性与来源认证，**没有机密性**——
+载荷与 uid 在链路上可读，且帧密钥与共享 `Secret` 同源：拿到密钥就能同时冒充任意节点。
+
+绑非环回地址时，传输层要求启动参数书面承认「前面那一跳由谁保密」，否则拒绝启动：
+
+```bash
+dotnet run -- --serve --ws  --addr 0.0.0.0 --port 9000 --behind-encryption   # 代理在前面终止 TLS
+dotnet run -- --serve --addr 0.0.0.0 --port 9000 --tls                        # 裸 TCP + 本端 TLS，不用声明
+dotnet run -- --serve --ws  --addr 0.0.0.0 --port 9000                       # 拒绝启动，退出码 2
+```
+
+默认值在安全的那一侧：不写 `--addr` 就只听回环，所以「忘了配」不会变成「裸奔在公网」。
+`--tls` 与 `--behind-encryption` 互斥：一个是本端加密，一个是承认本端明文。
+
 首次 `dotnet restore` 需要网络：`Google.Protobuf`、`Grpc.Tools`、`MongoDB.Driver`、`MySqlConnector`、`Microsoft.CodeAnalysis.CSharp`（生成器，仅编译期依赖）。`Grpc.Tools` 的 `<Protobuf>` 在 build 时自动跑 protoc。
 
 自测 10 项：
@@ -231,7 +256,10 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 
 ## 上生产前要补的清单
 
-- TLS（WS/KCP 通道仍明文，见下）；账号体系对接（当前 `SignedToken` 只验证签名与有效期，由外部认证服务签发令牌）
+- TLS：TCP 本端可开（`--tls`）；WS 由代理终止、KCP 靠隧道。非环回明文监听现在会拒绝启动，
+  要 `--behind-encryption` 显式声明（`src/Apex.Core/Transport/PlaintextBinding.cs`）。
+  缺的是部署侧的证书获取/轮换与代理配置模板——那些不在这个仓里
+- 账号体系对接（当前 `SignedToken` 只验证签名与有效期，由外部认证服务签发令牌）
 - 令牌吊销：**已实现**按账号 + 按 `(uid, 设备)` 的签发时刻截止线（`src/Apex.Core/Security/TokenRevocations.cs`），
   以及 `kid` 密钥环轮换（`TokenKeyRing`，六段票 `uid.expires.sid.iat.kid.mac`）。缺的是：
   吊销表仍是**进程内内存表**（重启即遗忘），且没有「带权限闸的管理消息」触发它——
@@ -242,7 +270,8 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
   `Compressed` 从未实现遂删除（位留给幂等键），配额已进契约（`MsgMeta.Quotas` + `Session.TryConsumeQuota`）；
   大包分片仍未做（当前 `MaxFrameSize` 一帧到底）
 - Mongo：乐观锁已实现（`ReplaceOne` 带 `Version` 过滤），分片状态已按 `Kind` 分集合 + 按变更频率分区
-  （写放大 270 KB → 0.74 KB / actor / 5s）；仍需补的是写关注级别、跨 actor 合批 `bulkWrite`、归档
+  （写放大 270 KB → 0.74 KB / actor / 5s）；写关注已是 `WMajority` + journal（`MongoStateRepository.cs`），
+  仍需补的是跨 actor 合批 `bulkWrite`、归档
 - Actor 迁移仍未做（`ActorSystem` 是进程内容器）；**跨服调用与跨服战仲裁已有**
   （`src/Apex.CrossServer`：HMAC 握手 + 幂等键 + 结果回源），但没有自动迁移与所有权转移
 - 服务间内部 RPC：超时/失败语义已有（失败返回 `Error` 不抛、断链立即失败在飞请求），
