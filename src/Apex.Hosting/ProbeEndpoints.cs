@@ -110,16 +110,22 @@ public static class HealthProbe
                 // 摘流中必须在响应上看得见：负载均衡看的是状态码，人看的是 draining 字段。
                 // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
                 bool draining = host.IsDraining;
+                // 同一个 /metrics 出两种形态：抓取端要文本，人和脚本要 JSON。
+                // 用内容协商而不是两个路径——两个路径就是两份真相，加一个字段要改两处。
+                bool prometheus = metricsPath && WantsPrometheus(
+                    ctx.Request.Url?.Query, ctx.Request.Headers["Accept"]);
                 var body = healthPath
                     ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke())
                     : metricsPath
-                        ? MetricsJson(opts.Metrics!.Snapshot())
+                        ? prometheus
+                            ? PrometheusText.Write(opts.Metrics!.Snapshot(), host.Snapshot())
+                            : MetricsJson(opts.Metrics!.Snapshot())
                         : "{\"error\":\"not found\"}";
                 var bytes = Encoding.UTF8.GetBytes(body);
                 try
                 {
                     ctx.Response.StatusCode = found ? StatusFor(draining) : 404;
-                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.ContentType = prometheus ? PrometheusText.ContentType : "application/json";
                     ctx.Response.ContentLength64 = bytes.Length;
                     await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
                 }
@@ -135,6 +141,30 @@ public static class HealthProbe
         });
 
         return new Stopper(cts, listener, loop);
+    }
+
+    /// <summary>
+    /// 这次 <c>/metrics</c> 要文本还是 JSON。
+    /// <para>
+    /// 三种说法都认：<c>?format=prometheus</c>、<c>?format=json</c>、以及 <c>Accept</c> 里带
+    /// <c>text/plain</c> 或 <c>application/openmetrics-text</c>。默认 JSON —— 改了既有默认
+    /// 会让所有写死解析 JSON 的脚本一起坏掉，而它们不会因为升级框架就知道要改。
+    /// </para>
+    /// <para>
+    /// 显式的 <c>format</c> 优先于 <c>Accept</c>：curl 默认就发 <c>Accept: */*</c>，
+    /// 但真有人调 <c>?format=json</c> 时，他的意图比浏览器的头更明确。
+    /// </para>
+    /// </summary>
+    public static bool WantsPrometheus(string? query, string? accept)
+    {
+        if (query is not null)
+        {
+            if (query.Contains("format=prometheus", StringComparison.OrdinalIgnoreCase)) return true;
+            if (query.Contains("format=json", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        if (string.IsNullOrEmpty(accept)) return false;
+        return accept.Contains("text/plain", StringComparison.OrdinalIgnoreCase)
+            || accept.Contains("openmetrics-text", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>摘流 → 503，否则 200。单独暴露是为了能直接断言这个映射。</summary>
