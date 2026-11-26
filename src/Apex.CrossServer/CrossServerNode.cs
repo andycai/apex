@@ -187,16 +187,20 @@ public sealed class CrossServerNode : IAsyncDisposable
     {
         var handler = ConnectionClosed;
         if (handler is null) return;
-        try
+        // 逐个订阅者调用：多播委托整体 try 的话，第一个订阅者抛异常，后面所有订阅者
+        // 一个都收不到——而这段代码的全部价值就是「每个订阅者都能看到」，不是「至少一个看到」。
+        foreach (var one in handler.GetInvocationList())
         {
-            handler(state.RemoteNode, reason);
-        }
-        catch (Exception ex)
-        {
-            // 日志订阅者自己写日志失败不该影响别的订阅者，更不该影响断连收尾。
-            // 这里没有 ILogSink，唯一能做的是把例外数记进一个可读的计数器。
-            Interlocked.Increment(ref _closeHandlerFaults);
-            _ = ex;
+            try
+            {
+                ((Action<string, string>)one)(state.RemoteNode, reason);
+            }
+            catch
+            {
+                // 日志订阅者自己写日志失败不该影响别的订阅者，更不该影响断连收尾。
+                // 这里没有 ILogSink，唯一能做的是把例外数记进一个可读的计数器。
+                Interlocked.Increment(ref _closeHandlerFaults);
+            }
         }
     }
 
@@ -521,6 +525,11 @@ public sealed class CrossServerNode : IAsyncDisposable
         // 对端每次重试都拿同一份同样发不出去的应答，直到幂等窗口过期，而调用方一个错误也看不到。
         // 所以尺寸要在记账之前判——处理器已经跑完（副作用已生效），能做的只有
         // 撤掉记账 + 回一个能让调用方改行为的错误：重试无意义，该查的是应答为什么这么大。
+        //
+        // 记账被撤掉的后果必须说清：对端若无视这条错误继续用同一个 idemToken 重试，
+        // 处理器**会再执行一遍**（这在别处是对的——处理器没跑完时重试就该重跑）。
+        // 这里撤账是因为没有别的状态可放：缓存只能存「要发出去的应答」，而这份应答本身发不出去。
+        // 真正的防线在注册侧：处理器返回多大数据由它自己控制，别让应答超过 MaxFrameSize。
         int replySize = FrameCodec.GetFrameSize(payload.Length + CrossServerSeal.Overhead, FrameFlags.RpcResponse);
         if (replySize > _options.MaxFrameSize + CrossServerSeal.Overhead)
         {

@@ -294,8 +294,11 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
 # 导出整库（Canonical Extended JSON，一行一条；末尾写 summary 行表示写完了）
 dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex --dump /backup/apex-$(date +%F).jsonl
 
-# 装回一个空库（默认拒绝非空目标库、拒绝装进另一个库名）
-dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex_restore --restore /backup/apex-2026-11-26.jsonl
+# 装回一个空库。--restore-any-db 是必需的：文件头记着源库名，装去别的库名默认会被拒。
+dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex_restore --restore-any-db \
+  --restore /backup/apex-2026-11-26.jsonl
+
+# 覆盖已有数据要再显式加 --restore-replace（两个默认值都是故意的）
 ```
 
 `src/Apex.Persistence.Mongo/MongoBackup.cs` 做的是「整库 + 索引」的搬运：
@@ -306,9 +309,15 @@ dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex_restore --restore /b
   误恢复把在线数据退回一周前、以及把 A 库的备份装进 B 库。
 - **逐集合核对条数、重建索引**。少了索引的恢复不会立刻报错，只会在两周后表现为「归档查询突然变慢」。
 - **版本号跟着走**（`Version` 在文档里），所以恢复后的第一次写入仍受乐观锁保护，不会静默覆盖。
+  数值宽度也一起跟着走：导出用 Canonical Extended JSON 而不是驱动默认的宽松模式，
+  否则 `long` 会被写成裸数字、读回来变成 `int`，而 MongoDB 的跨类型数值比较让这件事查不出来
+  （`MongoBackupProbe` 里有一条专门断言 `version` 的 BSON 类型仍是 `Int64` 的用例）。
+- **恢复不是原子操作**：先逐集合 `drop`，再逐集合写回。中途失败（磁盘满、网络断、唯一索引冲突）
+  留下的是「部分集合已删、部分写了一半」的库。重跑前请先清空目标库或换一个库名——
+  这是单机 MongoDB 无事务下的固有取舍，不是可以靠重试绕过的。
 
 演练不是可选项：`./scripts/verify_mongo.sh` 每次都会跑一遍
-「导出 → 装到新库 → 逐文档逐字节比对 → 在恢复出来的数据上继续做一次乐观锁写入 → 反向验证截断/错库/未知格式都被拒」，
+「导出 → 装到新库 → 逐文档逐字段（含数值宽度）比对 → 在恢复出来的数据上继续做一次乐观锁写入 → 反向验证截断/错库/未知格式都被拒」，
 并把备份与恢复的条数、耗时打在输出里（RTO 应该是观测值，不是猜的数字）。
 
 恢复之后必须让它真跑起来：起服务看 `[timers]` / `[outbox]` 两行恢复计数。

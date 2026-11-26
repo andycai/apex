@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using MongoDB.Bson;
+using MongoDB.Bson.IO;
 using MongoDB.Driver;
 
 namespace Apex.Persistence.Mongo;
@@ -49,6 +50,21 @@ public static class MongoBackup
     private const int InsertBatch = 1000;
 
     /// <summary>
+    /// 写文件时显式指定 Canonical Extended JSON，不靠驱动的默认值。
+    /// <para>
+    /// 为什么必须显式：默认输出模式是 relaxed，`long` 会写成裸数字 <c>3</c>，
+    /// <see cref="BsonDocument.Parse(string)"/> 把它读回成 <c>BsonInt32</c>。
+    /// 类型降级对业务字段是致命的——<c>version</c> 就是乐观锁的基线，宽窄一变，
+    /// 「备份恢复后数据一致」这句话就只在反序列化器宽容的前提下成立。
+    /// 靠默认值的保证会在驱动升级时静默失效，而这里没有别的东西会变红。
+    /// </para>
+    /// </summary>
+    private static readonly JsonWriterSettings Canonical = new()
+    {
+        OutputMode = JsonOutputMode.CanonicalExtendedJson,
+    };
+
+    /// <summary>
     /// 运维入口用的重载：给连接串和库名，自己开客户端。
     /// <para>
     /// 放这一层而不是让宿主直接 new <c>MongoClient</c>：备份链路上唯一需要认识驱动的代码
@@ -59,7 +75,8 @@ public static class MongoBackup
         string connectionString, string? database, string path, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        var client = new MongoClient(connectionString);
+        // using：MongoClient 带后台 cluster monitor 与连接池，用完即弃的实例不释放就是线程 + 套接字泄漏。
+        using var client = new MongoClient(connectionString);
         return await DumpAsync(client.GetDatabase(database ?? DefaultDatabase), path, ct).ConfigureAwait(false);
     }
 
@@ -69,7 +86,7 @@ public static class MongoBackup
         bool replace = false, bool allowDifferentDatabase = false, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        var client = new MongoClient(connectionString);
+        using var client = new MongoClient(connectionString);
         return await RestoreAsync(client.GetDatabase(database ?? DefaultDatabase), path,
             replace, allowDifferentDatabase, ct).ConfigureAwait(false);
     }
@@ -101,7 +118,7 @@ public static class MongoBackup
             useAsync: true);
         await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 64 * 1024);
 
-        await writer.WriteLineAsync(Header(database.DatabaseNamespace.DatabaseName).ToJson()).ConfigureAwait(false);
+        await writer.WriteLineAsync(Header(database.DatabaseNamespace.DatabaseName).ToJson(Canonical)).ConfigureAwait(false);
 
         foreach (var name in names)
         {
@@ -113,7 +130,7 @@ public static class MongoBackup
                 { "collection", name },
                 { "indexes", new BsonArray(indexes) },
             };
-            await writer.WriteLineAsync(head.ToJson()).ConfigureAwait(false);
+            await writer.WriteLineAsync(head.ToJson(Canonical)).ConfigureAwait(false);
 
             long count = 0;
             using var cursor = await collection.FindAsync(FilterDefinition<BsonDocument>.Empty,
@@ -123,7 +140,7 @@ public static class MongoBackup
                 foreach (var doc in cursor.Current)
                 {
                     var line = new BsonDocument { { "doc", doc } };
-                    await writer.WriteLineAsync(line.ToJson()).ConfigureAwait(false);
+                    await writer.WriteLineAsync(line.ToJson(Canonical)).ConfigureAwait(false);
                     count++;
                 }
             }
@@ -139,7 +156,7 @@ public static class MongoBackup
             { "summary", true },
             { "collections", counts },
         };
-        await writer.WriteLineAsync(summary.ToJson()).ConfigureAwait(false);
+        await writer.WriteLineAsync(summary.ToJson(Canonical)).ConfigureAwait(false);
         await writer.FlushAsync().ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
 
@@ -209,10 +226,12 @@ public static class MongoBackup
         }
 
         _ = await reader.ReadLineAsync(ct).ConfigureAwait(false); // header，已经不看了
+        var lineNumber = 1;
         while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
         {
+            lineNumber++;
             if (line.Length == 0) continue;
-            var doc = ParseLine(line, 0);
+            var doc = ParseLine(line, lineNumber);
             if (doc.Contains("collection"))
             {
                 await FlushAsync().ConfigureAwait(false);
@@ -271,20 +290,50 @@ public static class MongoBackup
     {
         var plan = new Dictionary<string, long>(StringComparer.Ordinal);
         BsonDocument? summary = null;
+        var seenDocs = new HashSet<string>(StringComparer.Ordinal);
+        var lineNumber = 1; // 首行 header 在外面已经读掉并校验过
+
         while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
         {
+            lineNumber++;
             if (line.Length == 0) continue;
-            var doc = ParseLine(line, 0);
+            var doc = ParseLine(line, lineNumber);
             if (doc.Contains("summary")) { summary = doc; break; }
-            if (doc.Contains("collection")) plan[doc["collection"].AsString] = 0;
+
+            if (doc.Contains("collection"))
+            {
+                if (!doc["collection"].IsString)
+                    throw new InvalidDataException($"第 {lineNumber} 行的 collection 不是字符串");
+                plan[doc["collection"].AsString] = 0;
+                continue;
+            }
+
+            // 写入阶段才校验这些，等于「删完目标库再发现文件坏了」。
+            // 形状问题必须在 drop 之前判完，这是本方法存在的全部理由。
+            if (!doc.TryGetValue("doc", out var body) || !body.IsBsonDocument)
+                throw new InvalidDataException(
+                    $"第 {lineNumber} 行既不是集合声明，也没有 doc 文档：备份文件被改坏了（{path}）");
+            if (plan.Count == 0)
+                throw new InvalidDataException($"第 {lineNumber} 行的文档出现在任何集合声明之前（{path}）");
+            seenDocs.Add(plan.Keys.Last());
         }
 
         if (summary is null)
             throw new InvalidDataException(
                 $"备份文件没有结尾 summary，说明它在写完之前就中断了：{path}（半个备份装回生产库，比没有备份更糟）");
 
-        foreach (var pair in summary["collections"].AsBsonDocument)
+        if (!summary.TryGetValue("collections", out var counts) || !counts.IsBsonDocument)
+            throw new InvalidDataException($"结尾 summary 缺少 collections 字段：{path}");
+
+        foreach (var pair in counts.AsBsonDocument)
+        {
+            // 文件里出现过、summary 却没记的集合，会在「已经 drop 完」之后才被发现。
+            if (!plan.ContainsKey(pair.Name))
+                throw new InvalidDataException(
+                    $"summary 声明了集合「{pair.Name}」，但文件里没有它的声明行：{path}");
             plan[pair.Name] = pair.Value.ToInt64();
+        }
+
         return plan;
     }
 

@@ -81,7 +81,17 @@ public static class MongoBackupProbe
             var identical = original.Keys.Count == restored.Keys.Count
                             && original.All(pair => restored.TryGetValue(pair.Key, out var docs)
                                                     && DocsEqual(pair.Value, docs));
-            SelfTestSuite.Check("每个集合的每条文档逐字节一致（含时间与二进制载荷的类型）", identical);
+            // 文案别说「逐字节」：比的是 BsonDocument 的字段类型与值，不是字节。
+            // 而这个比较对数值宽度是宽容的（BsonInt32.Equals(BsonInt64) 为真），
+            // 所以它抓不住「long 写成裸数字、读回来变成 int」这类降级——下面那条才行。
+            SelfTestSuite.Check("每个集合的每条文档字段类型与值一致（含时间与二进制载荷）", identical);
+
+            // 数值宽度必须单独断言。实测：把导出切成 RelaxedExtendedJson 后上面那条依然绿，
+            // 因为驱动认为 Int32(3) 与 Int64(3) 相等。版本号是乐观锁的基线，
+            // 宽度变了以后 MongoDB 的跨类型数值比较照样放行，只有这里能看见。
+            var rawState = restored["actor_state_playerstate"]["player:9001"];
+            SelfTestSuite.Check("恢复后 version 仍是 Int64（宽松输出会把它降级成 Int32）",
+                rawState["version"].BsonType == BsonType.Int64, $"（实际 {rawState["version"].BsonType}）");
 
             // 版本号是恢复后最容易被悄悄降级的东西：它不在「业务字段」里，看起来像元数据。
             var restoreOptions = new MongoOptions
@@ -131,9 +141,17 @@ public static class MongoBackupProbe
 
             // ── 反向检查：装错东西不能把库弄坏 ──
             var before = await CountAsync(target, ct).ConfigureAwait(false);
-            var refusedNonEmpty = await ThrowsAsync<InvalidOperationException>(() =>
-                MongoBackup.RestoreAsync(target, dump, ct: CancellationToken.None)).ConfigureAwait(false);
-            SelfTestSuite.Check("恢复到非空库默认拒绝（必须显式 replace）", refusedNonEmpty);
+            // 只断言「抛了 InvalidOperationException」不够：实测把非空库那道守卫删掉后这条依然绿——
+            // 因为往非空集合 InsertMany 撞 _id 也会抛，于是守卫被删了也没人发现。
+            // 必须断言拒绝原因，才钉得住「是它自己拒绝的」而不是「数据库碰巧也拒绝了」。
+            // allowDifferentDatabase 必须给：否则先撞的是库名守卫（源库名与目标库名不同），
+            // 那条守卫永远先抛，非空库这道就永远测不到——这正是它此前一直「看起来是绿的」的原因。
+            var refusedNonEmpty = await MessageAsync<InvalidOperationException>(() =>
+                MongoBackup.RestoreAsync(target, dump, allowDifferentDatabase: true, ct: CancellationToken.None))
+                .ConfigureAwait(false);
+            SelfTestSuite.Check("恢复到非空库默认拒绝（必须显式 replace）",
+                refusedNonEmpty is not null && refusedNonEmpty.Contains("已有数据的集合", StringComparison.Ordinal),
+                $"（实际：{refusedNonEmpty ?? "没有抛异常"}）");
             SelfTestSuite.CheckEq("拒绝之后目标库一条没少", await CountAsync(target, ct).ConfigureAwait(false), before);
 
             var wrongDb = await ThrowsAsync<InvalidOperationException>(() =>
@@ -244,6 +262,24 @@ public static class MongoBackupProbe
             total += await database.GetCollection<BsonDocument>(name)
                 .CountDocumentsAsync(FilterDefinition<BsonDocument>.Empty, cancellationToken: ct).ConfigureAwait(false);
         return total;
+    }
+
+    /// <summary>返回异常消息（用于断言「是谁拒绝的」），没抛或抛了别的类型都返回 null。</summary>
+    private static async Task<string?> MessageAsync<T>(Func<Task> action) where T : Exception
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return null;
+        }
+        catch (T ex)
+        {
+            return ex.Message;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static async Task<bool> ThrowsAsync<T>(Func<Task> action) where T : Exception

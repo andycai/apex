@@ -92,9 +92,11 @@ internal static class Program
             if (args[i] == "--mongo-backup-probe") mongoBackupProbe = args[i + 1];
             if (args[i] == "--dump") dumpPath = args[i + 1];
             if (args[i] == "--restore") restorePath = args[i + 1];
-            if (args[i] == "--restore-db") backupDb = args[i + 1];
-            if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = int.Parse(args[i + 1]);
-            if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = int.Parse(args[i + 1]);
+            // --db 是 --restore-db 的别名：README 与运维习惯都用 --db，而 --restore-db 单独存在时
+            // 写错的 --db 会被静默忽略、备份仍然打在默认库 apex 上——那是最坏的一种「参数没人报错」。
+            if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
+            if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = PositiveLimit("--timer-recovery-limit", args[i + 1]);
+            if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = PositiveLimit("--outbox-recovery-limit", args[i + 1]);
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -112,6 +114,13 @@ internal static class Program
             }
             if (args[i] == "--port") bindPort = int.Parse(args[i + 1]);
         }
+
+        // 上限是「积压多少条时拒绝启动」的判据，读不出来的数字绝不能悄悄变成 0 或默认值：
+        // 前者会让下一次启动因为一个空库而被判超限，后者会让人以为自己设了。
+        static int PositiveLimit(string name, string text)
+            => int.TryParse(text, out var value) && value > 0
+                ? value
+                : throw new ArgumentException($"{name} 需要正整数：{text}", nameof(args));
 
         // AOT：仓储的状态快照必须走 source-gen 元数据。反射式 JSON 在 Native AOT 下被关掉，
         // 而它是在 Actor 提交路径上抛的——表现为「所有经济操作提交失败」而不是一句启动错误。
@@ -186,10 +195,13 @@ internal static class Program
                 }
                 return 0;
             }
-            catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException)
+            catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException
+                                           or MongoDB.Driver.MongoException)
             {
                 // 恢复拒绝必须是可读的一句话，不能是一串 Mongo 驱动的嵌套异常：
                 // 凌晨三点看到的是「目标库已有数据」而不是「Command failed with error 11000」。
+                // MongoException 必须在列表里：drop/insert/建索引的失败恰恰发生在写入阶段，
+                // 而那正是最需要一句人话的地方。
                 Console.Error.WriteLine($"[backup] 拒绝：{ex.Message}");
                 return 2;
             }
