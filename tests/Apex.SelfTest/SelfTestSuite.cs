@@ -775,10 +775,10 @@ public static partial class SelfTestSuite
         await CrossBackoffAsync();
         NodeTableAsync();
         await MembershipWireAsync();
+        await OutboxAsync();
         await PushAsync();
         await DistributionAsync();
         await IdemTokenAsync();
-        await OutboxAsync();
         await ChaosAsync();
         await BattleAsync();
         await BattleVerifyAsync();
