@@ -142,6 +142,11 @@ public sealed class CrossServerNode : IAsyncDisposable
     {
         if (!CrossServerWire.TryDecodeMembership(payload, out int version, out var entries))
             return false;
+        // 同一版本重放算成功：master 启动时会再广播一次当前表，而每个节点从 --peers
+        // 拿到的初值就是这个版本。把它当失败会让「推给一个已经是最新的节点」永远报错，
+        // 于是真正的推送失败被淹没在噪声里。
+        if (version <= Membership.Version)
+            return version == Membership.Version;
         return Membership.TryApply(version, entries);
     }
 
@@ -495,6 +500,20 @@ public sealed class CrossServerNode : IAsyncDisposable
         if (!CrossServerWire.TryDecodeCall(frame.Payload.Span, out var request))
         {
             await ReplyErrorAsync(state, frame.RequestId, "跨服请求载荷无法解析").ConfigureAwait(false);
+            return;
+        }
+
+        // 成员表也走调用帧：客户端只有一条「请求→应答」的发送路径，
+        // 另开一条顶层帧通道意味着两份握手、两份超时、两份重连逻辑。
+        // 走到这里说明对端把控制号段当成业务消息发了，必须先于「非法消息号」分支拦下。
+        if (request.MsgId == CrossServerWire.MembershipMsgId)
+        {
+            if (!ApplyMembership(request.Payload.Span))
+            {
+                await ReplyErrorAsync(state, frame.RequestId, "成员表帧被拒（版本不新或载荷损坏）").ConfigureAwait(false);
+                return;
+            }
+            await SendReplyAsync(state, frame.RequestId, Array.Empty<byte>()).ConfigureAwait(false);
             return;
         }
 

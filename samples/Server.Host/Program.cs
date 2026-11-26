@@ -730,10 +730,15 @@ internal static class Program
                         {
                             var reply = await meshClient.CallAsync(
                                 new CrossServerRequest(target, msgId, 0L, payload), ct).ConfigureAwait(false);
+                            if (!reply.IsSuccess)
+                                Console.WriteLine($"[mesh] 推给 {target} 失败：{reply.Error}");
                             return reply.IsSuccess;
                         },
                         node => !string.Equals(node, self, StringComparison.Ordinal));
                     await meshPublisher.PublishAsync().ConfigureAwait(false);
+                    // 这一行是运维判据：推了没推、推给几个、有几个没送到，全在同一行。
+                    Console.WriteLine($"[mesh] 推送 v{meshPublisher.PublishedVersion}：" +
+                        $"成功 {meshPublisher.Sends - meshPublisher.Failures}/{meshPublisher.Sends}");
                 }
             }
 

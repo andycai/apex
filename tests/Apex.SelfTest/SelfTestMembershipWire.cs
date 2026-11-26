@@ -45,7 +45,9 @@ public static partial class SelfTestSuite
         Check("[96] 节点接受新版本成员表", node.ApplyMembership(bytes) && node.Membership.Version == 7);
         Check("[96] 节点解析到新表里的节点", node.Membership.TryResolve("logic-b", out var resolved)
             && resolved.Port == 7002);
-        Check("[96] 节点丢弃重复版本", !node.ApplyMembership(bytes) && node.Membership.Version == 7);
+        // 同版本重放算成功：master 启动时会再广播一次当前表，节点初值就是这个版本。
+        // 当成失败的话，「推给一个已经最新的节点」永远报错，真失败会被噪声淹没。
+        Check("[96] 节点接受同版本重放且不换表", node.ApplyMembership(bytes) && node.Membership.Version == 7);
         Check("[96] 节点丢弃坏帧", !node.ApplyMembership(new byte[] { 1, 2, 3 }));
 
         // master 推送：表一换版本就推给表里每个节点（自己跳过），失败不重试
