@@ -771,6 +771,7 @@ public static partial class SelfTestSuite
         await PersistFailuresAsync();
         await PersistenceResilienceAsync();
         await WaitCycleAsync();
+        await IdempotencyLedgerAsync();
         await PushAsync();
         await DistributionAsync();
         await IdemTokenAsync();

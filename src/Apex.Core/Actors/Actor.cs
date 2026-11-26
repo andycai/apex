@@ -306,6 +306,28 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     }
 
     /// <summary>整份状态脏了（不分区的状态只用这个）。</summary>
+    /// <summary>
+    /// 这个幂等键是否已经落库过（含重启之前的）。命中就该跳过业务副作用。
+    /// <para>
+    /// 幂等键不在消息里（Apex 的帧头带 idem token，handler 看不到），所以这里不做「自动挡」，
+    /// 由 handler 显式问一次——想自动挡就必须把 token 塞进每条消息，那会让协议为框架服务。
+    /// </para>
+    /// </summary>
+    protected bool AlreadyApplied(long key)
+        => State is IIdempotentState tracked
+           && tracked.Ledger.Contains(key, _clock.UtcNow.UtcDateTime);
+
+    /// <summary>
+    /// 记一笔「这个键已经生效」。它写在状态对象里，因此与状态同一次 <see cref="SaveAsync"/> 落库：
+    /// 状态写成功则键一定在，写失败则两者都不在（重放会真的重放，语义正确）。
+    /// </summary>
+    protected void RecordApplied(long key)
+    {
+        if (State is not IIdempotentState tracked) return;
+        tracked.Ledger.Record(key, _clock.UtcNow.UtcDateTime);
+        MarkDirty();
+    }
+
     protected void MarkDirty()
     {
         _dirty = true;
