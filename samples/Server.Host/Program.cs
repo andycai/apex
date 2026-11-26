@@ -52,6 +52,7 @@ internal static class Program
         string? mongoProbe = null;
         string? probeDb = null;
         string? mysql = null;
+        string? mongoBackupProbe = null;
         string? mysqlProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
@@ -77,6 +78,7 @@ internal static class Program
         {
             if (args[i] == "--mongo") mongo = args[i + 1];
             if (args[i] == "--mongo-probe") mongoProbe = args[i + 1];
+            if (args[i] == "--mongo-backup-probe") mongoBackupProbe = args[i + 1];
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -134,6 +136,18 @@ internal static class Program
         }
 
         // 仓储探针要真 mongod，所以与主自测分开跑；这条分支跑完直接返回，不建 transport
+        // 备份恢复演练：需要真 mongod 与可写的临时目录，与仓储探针分开跑。
+        // 它与 --mongo-probe 分开的理由：两条判据的失败原因差得很远
+        // （一个是乐观锁写错，一个是把半个备份装回了库），挂在一个入口里看不出是哪一条。
+        if (mongoBackupProbe is not null)
+        {
+            await MongoBackupProbe.RunAsync(mongoBackupProbe, probeDb).ConfigureAwait(false);
+            Console.WriteLine(SelfTestSuite.Failures == 0
+                ? "== 备份恢复演练通过 =="
+                : $"== 备份恢复演练失败：{SelfTestSuite.Failures} 项 ==");
+            return SelfTestSuite.Failures == 0 ? 0 : 1;
+        }
+
         if (mongoProbe is not null)
         {
             await MongoProbe.RunAsync(mongoProbe, probeDb).ConfigureAwait(false);

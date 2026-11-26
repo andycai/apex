@@ -1,0 +1,245 @@
+using Apex.Actors;
+using Apex.Persistence;
+using Apex.Persistence.Mongo;
+using Apex.Timers;
+using MongoDB.Bson;
+using MongoDB.Driver;
+
+namespace Apex.Demo;
+
+/// <summary>
+/// 备份 → 恢复演练。需要真 mongod，所以和主自测分开跑（<c>--mongo-backup-probe</c>）。
+///
+/// <para>
+/// 这条装置存在的理由：本仓库此前对「备份能不能恢复」没有任何证据，只有一句「应该有备份」。
+/// 而恢复演练要回答的问题不是「dump 有没有跑完」，而是：
+/// <list type="bullet">
+/// <item>装回去之后，状态文档的 <c>Version</c> 还在不在？——版本号丢了，乐观锁就无从判断冲突，
+/// 恢复后的第一次写入会静默覆盖别人的更新。</item>
+/// <item>定时器与 outbox 还在不在？——它们是「玩家还欠着一件事」的唯一记录，缺了就是钱和邮件凭空消失。</item>
+/// <item>装错文件会不会把库弄坏？——最危险的不是恢复失败，而是「恢复成功但装错了东西」。</item>
+/// <item>半个备份（截断）会不会被当成完整的？——不会：summary 行缺失或条数不足都必须当场拒绝。</item>
+/// </list>
+/// </para>
+///
+/// <para>
+/// 幂等：只读写自己的两个库（默认 <c>apex_backup_probe</c> / <c>apex_backup_probe_restored</c>），
+/// 开跑前 drop、跑完再 drop，备份文件落在系统临时目录。
+/// </para>
+/// </summary>
+public static class MongoBackupProbe
+{
+    private const string DefaultSourceDb = "apex_backup_probe";
+    private const string DefaultRestoreDb = "apex_backup_probe_restored";
+
+    public static async Task RunAsync(string connectionString, string? database)
+    {
+        var sourceDb = database ?? DefaultSourceDb;
+        var restoreDb = sourceDb + "_restored";
+        Console.WriteLine($"== 备份恢复演练（{connectionString} / {sourceDb} → {restoreDb}）==");
+
+        var ct = CancellationToken.None;
+        var client = new MongoClient(connectionString);
+        var dir = Path.Combine(Path.GetTempPath(), "apex-backup-probe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var dump = Path.Combine(dir, MongoBackup.DefaultFileName);
+
+        try
+        {
+            client.DropDatabase(sourceDb);
+            client.DropDatabase(restoreDb);
+
+            var options = new MongoOptions
+            {
+                ConnectionString = connectionString,
+                OperationTimeout = TimeSpan.FromSeconds(5),
+                Database = sourceDb,
+            };
+            await SeedAsync(options, ct).ConfigureAwait(false);
+
+            // ── 导出 ──
+            var source = client.GetDatabase(sourceDb);
+            var backup = await MongoBackup.DumpAsync(source, dump, ct).ConfigureAwait(false);
+            SelfTestSuite.Check("导出写出了文档与索引",
+                backup.Collections >= 3 && backup.Documents > 0 && backup.Indexes > 0);
+            SelfTestSuite.Check("导出文件非空", new FileInfo(dump).Length > 0);
+
+            var original = await ReadAllAsync(source, ct).ConfigureAwait(false);
+
+            // ── 恢复 ──
+            var target = client.GetDatabase(restoreDb);
+            var restore = await MongoBackup.RestoreAsync(target, dump,
+                allowDifferentDatabase: true, ct: ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("恢复的集合数与导出一致", restore.Collections, backup.Collections);
+            SelfTestSuite.CheckEq("恢复的文档数与导出一致", restore.Documents, backup.Documents);
+
+            var restored = await ReadAllAsync(target, ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("两侧集合名集合一致",
+                string.Join(",", restored.Keys.OrderBy(k => k, StringComparer.Ordinal)),
+                string.Join(",", original.Keys.OrderBy(k => k, StringComparer.Ordinal)));
+
+            var identical = original.Keys.Count == restored.Keys.Count
+                            && original.All(pair => restored.TryGetValue(pair.Key, out var docs)
+                                                    && DocsEqual(pair.Value, docs));
+            SelfTestSuite.Check("每个集合的每条文档逐字节一致（含时间与二进制载荷的类型）", identical);
+
+            // 版本号是恢复后最容易被悄悄降级的东西：它不在「业务字段」里，看起来像元数据。
+            var restoreOptions = new MongoOptions
+            {
+                ConnectionString = connectionString,
+                OperationTimeout = TimeSpan.FromSeconds(5),
+                Database = restoreDb,
+            };
+            var restoredState = await MongoStateRepository<PlayerState>.Create(restoreOptions)
+                .LoadAsync(StateKey.Of(ActorId.Player(9001)), ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("恢复后状态版本保持 3", restoredState?.Version, 3L);
+            SelfTestSuite.CheckEq("恢复后状态内容保持", restoredState?.State.Coins, 30L);
+
+            // 恢复完成后，用恢复出来的版本继续写一次：乐观锁在恢复数据上必须照旧成立。
+            var restoredRepo = MongoStateRepository<PlayerState>.Create(restoreOptions);
+            var nextVersion = await restoredRepo.SaveAsync(StateKey.Of(ActorId.Player(9001)),
+                new PlayerState { Uid = 9001, Coins = 31 }, 3, ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("恢复后的数据能继续参与乐观锁（expectedVersion=3 成功）", nextVersion, 4L);
+
+            // 索引也要跟着回来：少了 updatedAt 索引，归档与运维查询会退化成全表扫，
+            // 而这是恢复后最难被发现的一类退化。
+            var indexes = await target.GetCollection<BsonDocument>("actor_state_playerstate")
+                .Indexes.ListAsync(ct).ConfigureAwait(false);
+            var hasUpdatedAt = (await indexes.ToListAsync(ct).ConfigureAwait(false))
+                .Any(d => d.TryGetValue("key", out var k) && k.IsBsonDocument && k.AsBsonDocument.Contains("updatedAt"));
+            SelfTestSuite.Check("恢复后 createdAt/updatedAt 索引被重建", hasUpdatedAt);
+
+            // ── 反向检查：装错东西不能把库弄坏 ──
+            var before = await CountAsync(target, ct).ConfigureAwait(false);
+            var refusedNonEmpty = await ThrowsAsync<InvalidOperationException>(() =>
+                MongoBackup.RestoreAsync(target, dump, ct: CancellationToken.None)).ConfigureAwait(false);
+            SelfTestSuite.Check("恢复到非空库默认拒绝（必须显式 replace）", refusedNonEmpty);
+            SelfTestSuite.CheckEq("拒绝之后目标库一条没少", await CountAsync(target, ct).ConfigureAwait(false), before);
+
+            var wrongDb = await ThrowsAsync<InvalidOperationException>(() =>
+                MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_other"), dump, ct: CancellationToken.None))
+                .ConfigureAwait(false);
+            SelfTestSuite.Check("库名不匹配默认拒绝（防止把备份装进错库）", wrongDb);
+
+            var brokenFile = Path.Combine(dir, "broken.dump.jsonl");
+            var lines = await File.ReadAllLinesAsync(dump, ct).ConfigureAwait(false);
+            await File.WriteAllLinesAsync(brokenFile, lines.Where(l => !l.Contains("\"summary\"", StringComparison.Ordinal)),
+                ct).ConfigureAwait(false);
+            var truncated = await ThrowsAsync<InvalidDataException>(() =>
+                MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_trunc"), brokenFile,
+                    allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false);
+            SelfTestSuite.Check("没有 summary 的截断备份被拒绝", truncated);
+
+            await File.WriteAllLinesAsync(brokenFile, new[] { "{\"format\":\"apex-mongo-dump/0\",\"database\":\"x\"}" },
+                ct).ConfigureAwait(false);
+            var unknownFormat = await ThrowsAsync<InvalidDataException>(() =>
+                MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_v0"), brokenFile,
+                    allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false);
+            SelfTestSuite.Check("未知格式版本的备份被拒绝（不做最佳猜测）", unknownFormat);
+
+            // 恢复耗时要看得见：RTO 不是一个可以猜的数字。
+            Console.WriteLine($"   备份 {backup.Documents} 条 / {backup.Bytes} 字节，耗时 {backup.Elapsed.TotalMilliseconds:F0}ms；" +
+                              $"恢复 {restore.Documents} 条 / {restore.Indexes} 个索引，耗时 {restore.Elapsed.TotalMilliseconds:F0}ms");
+        }
+        finally
+        {
+            // 一条漏删的探针库会活到下次演练，然后让「非空库默认拒绝」这条判据永远红。
+            foreach (var name in new[] { sourceDb, restoreDb, restoreDb + "_other", restoreDb + "_trunc", restoreDb + "_v0" })
+                client.DropDatabase(name);
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private static async Task SeedAsync(MongoOptions options, CancellationToken ct)
+    {
+        var repo = MongoStateRepository<PlayerState>.Create(options);
+        await repo.EnsureIndexesAsync(ct).ConfigureAwait(false);
+
+        // 同一个键写三次：恢复后版本号必须还在，否则乐观锁的基线就丢了。
+        await repo.SaveAsync(StateKey.Of(ActorId.Player(9001)), new PlayerState { Uid = 9001, Coins = 10 }, 0, ct)
+            .ConfigureAwait(false);
+        await repo.SaveAsync(StateKey.Of(ActorId.Player(9001)), new PlayerState { Uid = 9001, Coins = 20 }, 1, ct)
+            .ConfigureAwait(false);
+        await repo.SaveAsync(StateKey.Of(ActorId.Player(9001)), new PlayerState { Uid = 9001, Coins = 30 }, 2, ct)
+            .ConfigureAwait(false);
+        await repo.SaveAsync(StateKey.Of(ActorId.Player(9002)), new PlayerState { Uid = 9002, Coins = 5 }, 0, ct)
+            .ConfigureAwait(false);
+
+        var timers = MongoTimerStore.Create(options);
+        await timers.EnsureIndexesAsync(ct).ConfigureAwait(false);
+        await timers.SaveAsync(ActorId.Player(9001), new ScheduledTimer
+        {
+            TimerId = "march",
+            DueAtUtc = DateTime.UtcNow.AddMinutes(5),
+            Payload = "army-1",
+        }, ct).ConfigureAwait(false);
+
+        var outbox = MongoOutboxStore.Create(options);
+        await outbox.EnsureIndexesAsync(ct).ConfigureAwait(false);
+        await outbox.SaveAsync(ActorId.Player(9001), new[]
+        {
+            new OutboxOp
+            {
+                Id = new OpId("player:9001", 1),
+                Kind = "mail.send",
+                Payload = new byte[] { 1, 2, 3 },
+                ExpectedVersion = 3,
+                CreatedUtc = DateTime.UtcNow,
+            },
+        }, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<Dictionary<string, Dictionary<string, BsonDocument>>> ReadAllAsync(
+        IMongoDatabase database, CancellationToken ct)
+    {
+        var result = new Dictionary<string, Dictionary<string, BsonDocument>>(StringComparer.Ordinal);
+        foreach (var name in (await database.ListCollectionNamesAsync(cancellationToken: ct).ConfigureAwait(false))
+                     .ToList(ct).Where(n => !n.StartsWith("system.", StringComparison.Ordinal)).OrderBy(n => n))
+        {
+            var docs = new Dictionary<string, BsonDocument>(StringComparer.Ordinal);
+            using var cursor = await database.GetCollection<BsonDocument>(name)
+                .FindAsync(FilterDefinition<BsonDocument>.Empty, cancellationToken: ct).ConfigureAwait(false);
+            while (await cursor.MoveNextAsync(ct).ConfigureAwait(false))
+            foreach (var doc in cursor.Current)
+                docs[doc["_id"].ToString() ?? string.Empty] = doc;
+            result[name] = docs;
+        }
+        return result;
+    }
+
+    private static bool DocsEqual(
+        Dictionary<string, BsonDocument> left, Dictionary<string, BsonDocument> right)
+    {
+        if (left.Count != right.Count) return false;
+        foreach (var pair in left)
+            if (!right.TryGetValue(pair.Key, out var other) || !pair.Value.Equals(other)) return false;
+        return true;
+    }
+
+    private static async Task<long> CountAsync(IMongoDatabase database, CancellationToken ct)
+    {
+        long total = 0;
+        foreach (var name in (await database.ListCollectionNamesAsync(cancellationToken: ct).ConfigureAwait(false))
+                     .ToList(ct).Where(n => !n.StartsWith("system.", StringComparison.Ordinal)))
+            total += await database.GetCollection<BsonDocument>(name)
+                .CountDocumentsAsync(FilterDefinition<BsonDocument>.Empty, cancellationToken: ct).ConfigureAwait(false);
+        return total;
+    }
+
+    private static async Task<bool> ThrowsAsync<T>(Func<Task> action) where T : Exception
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return false;
+        }
+        catch (T)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}

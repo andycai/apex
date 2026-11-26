@@ -1,0 +1,322 @@
+using System.Buffers;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using MongoDB.Bson;
+using MongoDB.Driver;
+
+namespace Apex.Persistence.Mongo;
+
+/// <summary>一次备份的结果。数字都来自实际写出的内容，不是估算。</summary>
+public sealed record BackupSummary(int Collections, long Documents, long Indexes, long Bytes, TimeSpan Elapsed);
+
+/// <summary>一次恢复的结果。文档数取自实际插入的条数。</summary>
+public sealed record RestoreSummary(int Collections, long Documents, long Indexes, TimeSpan Elapsed);
+
+/// <summary>
+/// 整库导出/导入：把 <c>apex</c> 库里的每一个集合（含索引）写成一个文件，再原样装回去。
+///
+/// <para>
+/// 为什么不用 <c>mongodump</c>：本仓库的验收装置必须能在没有 MongoDB 工具链的机器上跑，
+/// 否则「备份可恢复」这条结论永远停在「文档写了」。驱动已经在依赖里，用它把
+/// BSON 文档读出来写成 Canonical Extended JSON，类型（ObjectId / DateTime / Decimal128 / byte[]）
+/// 才不会被降级成字符串——降级过的备份是**看起来成功、恢复后类型全变**的那种失败。
+/// </para>
+///
+/// <para>
+/// 文件是行式格式，便于截断检测：
+/// <list type="number">
+/// <item>首行 header：格式名、库名、导出时刻。</item>
+/// <item>每个集合一行 <c>collection</c>（带该集合的索引定义原样副本），随后每行一个 <c>doc</c>。</item>
+/// <item>末行 summary：每个集合的文档数。恢复时逐集合核对，条数不够即拒绝——
+/// 半个备份比没有备份更危险，因为它长得像成功。</item>
+/// </list>
+/// </para>
+///
+/// <para>
+/// 恢复默认<b>不覆盖</b>非空集合：把一周前的备份装回正在跑的生产库，是这类工具最容易造成的
+/// 事故，而它只需要一个写错的库名。要覆盖必须显式 <c>replace: true</c>。
+/// </para>
+/// </summary>
+public static class MongoBackup
+{
+    /// <summary>文件格式标识。变化即意味着旧备份装不进来，所以带版本号。</summary>
+    public const string Format = "apex-mongo-dump/1";
+
+    /// <summary>默认文件名。库名不进文件名：同一份目录里放多个库的备份时，文件名不该是猜谜。</summary>
+    public const string DefaultFileName = "apex.dump.jsonl";
+
+    private const int InsertBatch = 1000;
+
+    /// <summary>导出整库到 <paramref name="path"/>。父目录不存在就建。</summary>
+    public static async Task<BackupSummary> DumpAsync(
+        IMongoDatabase database, string path, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(database);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var names = (await database.ListCollectionNamesAsync(cancellationToken: ct).ConfigureAwait(false))
+            .ToList(ct)
+            .Where(n => !n.StartsWith("system.", StringComparison.Ordinal))
+            .OrderBy(n => n, StringComparer.Ordinal)
+            .ToList();
+
+        long totalDocs = 0, totalIndexes = 0;
+        var counts = new BsonDocument();
+
+        await using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, 64 * 1024,
+            useAsync: true);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 64 * 1024);
+
+        await writer.WriteLineAsync(Header(database.DatabaseNamespace.DatabaseName).ToJson()).ConfigureAwait(false);
+
+        foreach (var name in names)
+        {
+            var collection = database.GetCollection<BsonDocument>(name);
+            var indexes = await ReadIndexesAsync(collection, ct).ConfigureAwait(false);
+
+            var head = new BsonDocument
+            {
+                { "collection", name },
+                { "indexes", new BsonArray(indexes) },
+            };
+            await writer.WriteLineAsync(head.ToJson()).ConfigureAwait(false);
+
+            long count = 0;
+            using var cursor = await collection.FindAsync(FilterDefinition<BsonDocument>.Empty,
+                new FindOptions<BsonDocument> { BatchSize = 2000 }, ct).ConfigureAwait(false);
+            while (await cursor.MoveNextAsync(ct).ConfigureAwait(false))
+            {
+                foreach (var doc in cursor.Current)
+                {
+                    var line = new BsonDocument { { "doc", doc } };
+                    await writer.WriteLineAsync(line.ToJson()).ConfigureAwait(false);
+                    count++;
+                }
+            }
+
+            counts[name] = count;
+            totalDocs += count;
+            totalIndexes += indexes.Count;
+        }
+
+        // summary 最后写：它存在，才说明前面每条都写完了（中途崩溃留下的是没有 summary 的文件）。
+        var summary = new BsonDocument
+        {
+            { "summary", true },
+            { "collections", counts },
+        };
+        await writer.WriteLineAsync(summary.ToJson()).ConfigureAwait(false);
+        await writer.FlushAsync().ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        started.Stop();
+        return new BackupSummary(names.Count, totalDocs, totalIndexes, stream.Length, started.Elapsed);
+    }
+
+    /// <summary>
+    /// 从 <paramref name="path"/> 恢复到 <paramref name="database"/>。
+    /// <paramref name="replace"/> 为 false 时，目标库里有任何一个非空集合就拒绝，且不写任何东西。
+    /// </summary>
+    public static async Task<RestoreSummary> RestoreAsync(
+        IMongoDatabase database, string path, bool replace = false, bool allowDifferentDatabase = false,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(database);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024,
+            useAsync: true);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false,
+            64 * 1024);
+
+        var first = await reader.ReadLineAsync(ct).ConfigureAwait(false)
+                    ?? throw new InvalidDataException($"备份文件是空的：{path}");
+        var header = ParseLine(first, 1);
+        if (!header.TryGetValue("format", out var format) || format.AsString != Format)
+            throw new InvalidDataException(
+                $"不是本工具认识的备份格式：期望 {Format}，实际 {(header.TryGetValue("format", out var f) ? f.ToString() : "（无 format 字段）")}。文件：{path}");
+
+        var sourceDb = header.TryGetValue("database", out var dbName) ? dbName.AsString : string.Empty;
+        var targetDb = database.DatabaseNamespace.DatabaseName;
+        if (!allowDifferentDatabase && !string.Equals(sourceDb, targetDb, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                $"备份来自库「{sourceDb}」，当前目标是「{targetDb}」。确认这是你要的结果就传 allowDifferentDatabase: true" +
+                "（库名写错一次，就是把一周前的数据装进生产库）。");
+
+        // 先完整扫一遍：格式、summary，以及每个集合的条数。扫描前不碰目标库。
+        var plan = await ScanAsync(reader, path, ct).ConfigureAwait(false);
+
+        var existing = await NonEmptyAsync(database, plan.Keys, ct).ConfigureAwait(false);
+        if (existing.Count > 0 && !replace)
+            throw new InvalidOperationException(
+                $"目标库「{targetDb}」已有数据的集合：{string.Join("、", existing)}。" +
+                "恢复会覆盖它们；确认要覆盖就传 replace: true（这个默认值是故意的：误恢复一次就可能把在线数据退回到一周前）。");
+
+        foreach (var name in plan.Keys)
+            await database.DropCollectionAsync(name, ct).ConfigureAwait(false);
+
+        // 第二轮：真正写入。
+        stream.Position = 0;
+        reader.DiscardBufferedData();
+
+        long docs = 0, indexes = 0;
+        var written = new Dictionary<string, long>(StringComparer.Ordinal);
+        string? current = null;
+        var batch = new List<BsonDocument>(InsertBatch);
+
+        async Task FlushAsync()
+        {
+            if (current is null || batch.Count == 0) return;
+            var collection = database.GetCollection<BsonDocument>(current);
+            await collection.InsertManyAsync(batch, new InsertManyOptions { IsOrdered = true }, ct)
+                .ConfigureAwait(false);
+            batch.Clear();
+        }
+
+        _ = await reader.ReadLineAsync(ct).ConfigureAwait(false); // header，已经不看了
+        while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+        {
+            if (line.Length == 0) continue;
+            var doc = ParseLine(line, 0);
+            if (doc.Contains("collection"))
+            {
+                await FlushAsync().ConfigureAwait(false);
+                current = doc["collection"].AsString;
+                continue;
+            }
+
+            if (doc.Contains("summary")) break;
+            if (current is null)
+                throw new InvalidDataException("备份文件结构损坏：文档出现在任何集合声明之前");
+
+            batch.Add(doc["doc"].AsBsonDocument);
+            docs++;
+            written[current] = written.GetValueOrDefault(current) + 1;
+            if (batch.Count >= InsertBatch) await FlushAsync().ConfigureAwait(false);
+        }
+
+        await FlushAsync().ConfigureAwait(false);
+
+        // 逐集合核对条数：截断的备份必须在恢复后立刻炸掉，而不是留一半数据等着人发现。
+        foreach (var pair in plan)
+        {
+            var got = written.GetValueOrDefault(pair.Key);
+            if (got != pair.Value)
+                throw new InvalidDataException(
+                    $"集合「{pair.Key}」恢复了 {got} 条，备份声明的 {pair.Value} 条。备份文件可能被截断。");
+        }
+
+        // 索引最后建：数据都在了才建唯一索引，重复键会当场暴露成错误，而不是悄悄留下两个 id。
+        stream.Position = 0;
+        reader.DiscardBufferedData();
+        _ = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+        {
+            if (line.Length == 0) continue;
+            var doc = ParseLine(line, 0);
+            if (doc.Contains("summary")) break;
+            if (!doc.Contains("collection")) continue;
+
+            var name = doc["collection"].AsString;
+            foreach (var index in doc["indexes"].AsBsonArray.Select(v => v.AsBsonDocument))
+            {
+                if (index.TryGetValue("name", out var n) && n.AsString == "_id_") continue;
+                await CreateIndexAsync(database, name, index, ct).ConfigureAwait(false);
+                indexes++;
+            }
+        }
+
+        started.Stop();
+        return new RestoreSummary(plan.Count, docs, indexes, started.Elapsed);
+    }
+
+    /// <summary>只读扫描：返回每个集合声明的文档数。文件坏了或不完整都在这里炸，目标库一行没动。</summary>
+    private static async Task<Dictionary<string, long>> ScanAsync(
+        StreamReader reader, string path, CancellationToken ct)
+    {
+        var plan = new Dictionary<string, long>(StringComparer.Ordinal);
+        BsonDocument? summary = null;
+        while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+        {
+            if (line.Length == 0) continue;
+            var doc = ParseLine(line, 0);
+            if (doc.Contains("summary")) { summary = doc; break; }
+            if (doc.Contains("collection")) plan[doc["collection"].AsString] = 0;
+        }
+
+        if (summary is null)
+            throw new InvalidDataException(
+                $"备份文件没有结尾 summary，说明它在写完之前就中断了：{path}（半个备份装回生产库，比没有备份更糟）");
+
+        foreach (var pair in summary["collections"].AsBsonDocument)
+            plan[pair.Name] = pair.Value.ToInt64();
+        return plan;
+    }
+
+    private static async Task<List<string>> NonEmptyAsync(
+        IMongoDatabase database, IEnumerable<string> names, CancellationToken ct)
+    {
+        var found = new List<string>();
+        foreach (var name in names)
+        {
+            var count = await database.GetCollection<BsonDocument>(name)
+                .CountDocumentsAsync(FilterDefinition<BsonDocument>.Empty,
+                    new CountOptions { Limit = 1 }, ct).ConfigureAwait(false);
+            if (count > 0) found.Add(name);
+        }
+        return found;
+    }
+
+    private static async Task<List<BsonDocument>> ReadIndexesAsync(
+        IMongoCollection<BsonDocument> collection, CancellationToken ct)
+    {
+        var result = new List<BsonDocument>();
+        using var cursor = await collection.Indexes.ListAsync(ct).ConfigureAwait(false);
+        foreach (var index in await cursor.ToListAsync(ct).ConfigureAwait(false))
+        {
+            // v / ns 是服务端内部字段，装回另一个库时带上会报错。
+            index.Remove("v");
+            index.Remove("ns");
+            result.Add(index);
+        }
+        return result;
+    }
+
+    private static Task CreateIndexAsync(
+        IMongoDatabase database, string collection, BsonDocument index, CancellationToken ct)
+    {
+        var command = new BsonDocument
+        {
+            { "createIndexes", collection },
+            { "indexes", new BsonArray { index } },
+        };
+        return database.RunCommandAsync<BsonDocument>(new BsonDocumentCommand<BsonDocument>(command),
+            cancellationToken: ct);
+    }
+
+    private static BsonDocument Header(string database) => new()
+    {
+        { "format", Format },
+        { "database", database },
+        { "dumpedAtUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) },
+    };
+
+    private static BsonDocument ParseLine(string line, int lineNumber)
+    {
+        try
+        {
+            return BsonDocument.Parse(line);
+        }
+        catch (Exception ex)
+        {
+            var hint = lineNumber > 0 ? $"第 {lineNumber} 行" : "某一行";
+            throw new InvalidDataException($"{hint}不是合法的 JSON：{ex.Message}", ex);
+        }
+    }
+}
