@@ -799,6 +799,8 @@ internal static class Program
                 Metrics = metrics,
                 // 跨节点健康并进同一个探针：运维只该有一个「这台机器还好吗」的地址。
                 // 投影写成这里而不是让 Hosting 依赖集群层——探针只认「通不通」。
+                // 诊断端点只在服务真跑起来之后有用；Actors 为 null 时它连 404 都不开。
+                Actors = limit => server.Actors?.Describe(limit) ?? Array.Empty<ActorSnapshot>(),
                 Mesh = meshClient is null
                     ? null
                     : () => meshClient.Health()

@@ -42,6 +42,15 @@ public interface IActor
 
     /// <summary>正在处理的消息类型名，没有则为 null。看门狗报告里带它，才能直接定位到 handler。</summary>
     string? InFlightMessage => null;
+
+    /// <summary>
+    /// 邮箱里排着的消息条数（不含正在处理的那条）。
+    /// <para>
+    /// 默认返回 -1 表示「这个实现不报」——把「不知道」报成 0 会让诊断端点显示一片健康，
+    /// 而积压恰恰是唯一能在出事前看出苗头的东西。
+    /// </para>
+    /// </summary>
+    int MailboxDepth => -1;
     ValueTask<TResp> AskAsync<TResp>(object message, TimeSpan? timeout = null, CancellationToken ct = default);
     Task StopAsync();
 
@@ -794,6 +803,12 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     public Exception? LastPersistError => _lastPersistError;
 
     /// <summary>激活失败的根因；非 null 说明这个 Actor 已废，所有入口立刻失败而不是挂到超时。</summary>
+    /// <summary>
+    /// 邮箱积压条数。有界 Channel 支持 Count，所以这里是直接读，不用自己记账
+    /// （自己记账的版本在 TryWrite 失败、通道关闭、消费异常三条路径上都会漂）。
+    /// </summary>
+    public int MailboxDepth => _mailbox.Reader.Count;
+
     public Exception? ActivationError => _activationError;
 
     /// <summary>提交失败的根因；非 null 说明内存状态不可信，禁止再 flush。</summary>

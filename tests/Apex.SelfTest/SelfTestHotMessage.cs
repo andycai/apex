@@ -140,12 +140,26 @@ public static partial class SelfTestSuite
             rejected.All(f => f.MsgId == MsgIds.AddCoinsRes || f.IsError));
 
         gate.TrySetResult(true);
-        // 慢请求放行后名额必须干净归还：第一条新请求立刻成功。
-        await fast.SendAsync(MakeProto(MsgIds.AddCoinsReq, 9999, new AddCoinsReq())).ConfigureAwait(false);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var ok = await fast.WaitForAsync(f => f.RequestId == 9999, "recover", timeout.Token)
-            .ConfigureAwait(false);
-        Check("[98] 慢请求做完后名额干净归还，服务立刻恢复", !ok.IsError);
+        // 慢请求放行后名额必须干净归还：新请求重新被受理。
+        // 不能断言「下一条立刻成功」——handler 返回与网关 Exit 之间隔着一次 Actor 循环，
+        // 客户端的下一次请求完全可能落在那个窗口里，收到一个合法的 503。
+        // 503 的语义就是「退避后重试」，所以这里按客户端该有的行为重试，断言的是「窗口很短」。
+        var recover = Stopwatch.StartNew();
+        bool recovered = false;
+        for (int attempt = 0; attempt < 40 && !recovered; attempt++)
+        {
+            await fast.SendAsync(MakeProto(MsgIds.AddCoinsReq, 9999 + attempt, new AddCoinsReq())).ConfigureAwait(false);
+            using var attemptTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            int id = 9999 + attempt;
+            var reply = await fast.WaitForAsync(f => f.RequestId == id, "recover", attemptTimeout.Token)
+                .ConfigureAwait(false);
+            recovered = !reply.IsError;
+            if (!recovered) await Task.Delay(25).ConfigureAwait(false);
+        }
+        recover.Stop();
+        Check("[98] 慢请求做完后名额干净归还，服务很快恢复",
+            recovered && recover.ElapsedMilliseconds < 2000,
+            $"(第 {recover.ElapsedMilliseconds}ms 恢复)");
     }
 
     private static bool IsUnavailable(in Frame frame)

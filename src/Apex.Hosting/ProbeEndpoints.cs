@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using Apex.Actors;
 using Apex.Diagnostics;
 using Apex.Server;
 
@@ -35,6 +36,15 @@ public sealed class HealthOptions
     /// </para>
     /// </summary>
     public Func<IReadOnlyList<MeshPeer>>? Mesh { get; init; }
+
+    /// <summary>
+    /// Actor 快照，给了就开 <c>/debug/actors</c>。
+    /// <para>
+    /// 单独一个开关而不是并进 <c>/healthz</c>：这个端点会遍历所有 Actor，
+    /// 给负载均衡每秒打几十次是没必要的开销；它属于「人在排查」的那一类。
+    /// </para>
+    /// </summary>
+    public Func<int, IReadOnlyList<ActorSnapshot>>? Actors { get; init; }
 }
 
 /// <summary>
@@ -105,8 +115,9 @@ public static class HealthProbe
                 }
 
                 bool healthPath = ctx.Request.Url?.AbsolutePath == "/healthz";
+                bool actorsPath = opts.Actors is not null && ctx.Request.Url?.AbsolutePath == "/debug/actors";
                 bool metricsPath = opts.Metrics is not null && ctx.Request.Url?.AbsolutePath == "/metrics";
-                bool found = healthPath || metricsPath;
+                bool found = healthPath || metricsPath || actorsPath;
                 // 摘流中必须在响应上看得见：负载均衡看的是状态码，人看的是 draining 字段。
                 // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
                 bool draining = host.IsDraining;
@@ -114,7 +125,9 @@ public static class HealthProbe
                 // 用内容协商而不是两个路径——两个路径就是两份真相，加一个字段要改两处。
                 bool prometheus = metricsPath && WantsPrometheus(
                     ctx.Request.Url?.Query, ctx.Request.Headers["Accept"]);
-                var body = healthPath
+                var body = actorsPath
+                    ? ActorsJson(opts.Actors!(Limit(ctx.Request.Url?.Query)))
+                    : healthPath
                     ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke())
                     : metricsPath
                         ? prometheus
@@ -165,6 +178,63 @@ public static class HealthProbe
         if (string.IsNullOrEmpty(accept)) return false;
         return accept.Contains("text/plain", StringComparison.OrdinalIgnoreCase)
             || accept.Contains("openmetrics-text", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// <c>/debug/actors?limit=N</c> 的 limit。默认 200，硬上限 <see cref="MaxActorLimit"/>。
+    /// <para>
+    /// 上限存在的理由不是省钱，是防呆：<c>?limit=100000</c> 会把 2000 个 Actor 的每一行
+    /// 都变成一次字符串拼接，而排查的人真正需要的永远是「最不正常的那几个」。
+    /// </para>
+    /// </summary>
+    public static int Limit(string? query)
+    {
+        const int Default = 200;
+        if (query is null) return Default;
+        int at = query.IndexOf("limit=", StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return Default;
+        int start = at + "limit=".Length;
+        int end = start;
+        while (end < query.Length && char.IsAsciiDigit(query[end])) end++;
+        if (end == start) return Default;
+        return int.TryParse(query.AsSpan(start, end - start), out int limit)
+            ? Math.Clamp(limit, 1, MaxActorLimit)
+            : Default;
+    }
+
+    /// <summary>一次诊断最多回报的 Actor 数。超过它的问题该用 <c>/metrics</c> 的聚合数字看趋势。</summary>
+    public const int MaxActorLimit = 1000;
+
+    /// <summary>
+    /// <c>/debug/actors</c> 的响应体：一行一个 Actor，按「跑了多久」降序。
+    /// <para>
+    /// 不含状态本身（见 <see cref="ActorSnapshot"/> 的注释）：诊断端点能读状态，
+    /// 就等于给了一个没有审计的读接口。
+    /// </para>
+    /// </summary>
+    public static string ActorsJson(IReadOnlyList<ActorSnapshot> rows)
+    {
+        var sb = new StringBuilder(256 + rows.Count * 96);
+        sb.Append("{\"count\":").Append(rows.Count).Append(",\"actors\":[");
+        for (int i = 0; i < rows.Count; i++)
+        {
+            if (i != 0) sb.Append(',');
+            var a = rows[i];
+            sb.Append("{\"kind\":\"").Append(Escape(a.Id.Kind)).Append('"')
+              .Append(",\"key\":\"").Append(Escape(a.Id.Key)).Append('"')
+              .Append(",\"users\":").Append(a.Users)
+              .Append(",\"mailbox\":").Append(a.MailboxDepth)
+              .Append(",\"inFlightMs\":").Append(a.InFlightMs);
+            if (a.InFlightMessage is { } msg)
+                sb.Append(",\"message\":\"").Append(Escape(msg)).Append('"');
+            if (a.ActivationError is { } act)
+                sb.Append(",\"activationError\":\"").Append(Escape(act)).Append('"');
+            if (a.CommitError is { } commit)
+                sb.Append(",\"commitError\":\"").Append(Escape(commit)).Append('"');
+            sb.Append('}');
+        }
+        sb.Append("]}");
+        return sb.ToString();
     }
 
     /// <summary>摘流 → 503，否则 200。单独暴露是为了能直接断言这个映射。</summary>

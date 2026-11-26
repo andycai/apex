@@ -54,6 +54,54 @@ public sealed class ActorSystem : IAsyncDisposable
     public int Count => _actors.Count;
 
     /// <summary>
+    /// 快照当前所有 Actor，按「正在跑多久」降序、其次邮箱深度降序，取前 <paramref name="limit"/> 个。
+    /// <para>
+    /// 排序的用意是让 <see cref="int.MaxValue"/> 这种 limit 也有意义：出事的那个 Actor
+    /// 一定在最前面。按 Id 排的话，2000 个 Actor 里今天卡住的那一个要翻页才能看到。
+    /// </para>
+    /// <para>
+    /// 只读、不激活：<see cref="Slot.Actor"/> 是 <see cref="Lazy{T}"/>，这里刻意用
+    /// <c>IsValueCreated</c> 判断——为了一次诊断把 2000 个 Actor 全实例化（各自去加载一份状态）
+    /// 是「观测行为把系统压垮」的经典形态。
+    /// </para>
+    /// </summary>
+    public IReadOnlyList<ActorSnapshot> Describe(int limit = 200)
+    {
+        var rows = new List<ActorSnapshot>(Math.Min(_actors.Count, 256));
+        foreach (var pair in _actors)
+        {
+            Slot slot = pair.Value;
+            // 没实例化的槽没有邮箱也没有在途消息，只报「有人在等它」这一个事实。
+            if (!slot.Actor.IsValueCreated)
+            {
+                rows.Add(new ActorSnapshot(pair.Key, Volatile.Read(ref slot.Users), -1, 0, null, null, null));
+                continue;
+            }
+
+            IActor actor = slot.Actor.Value;
+            long since = actor.InFlightSince;
+            // ElapsedMs 返回 double（两个时间戳之差 ÷ 频率）；毫秒级诊断不需要小数，截断即可。
+            long inFlightMs = since == 0 ? 0 : (long)MonotonicTimer.ElapsedMs(since, MonotonicTimer.GetTimestamp());
+            rows.Add(new ActorSnapshot(
+                pair.Key,
+                Volatile.Read(ref slot.Users),
+                actor.MailboxDepth,
+                inFlightMs,
+                actor.InFlightMessage,
+                actor.ActivationError?.Message,
+                actor.CommitError?.Message));
+        }
+
+        rows.Sort(static (a, b) =>
+        {
+            int byFlight = b.InFlightMs.CompareTo(a.InFlightMs);
+            return byFlight != 0 ? byFlight : b.MailboxDepth.CompareTo(a.MailboxDepth);
+        });
+        if (rows.Count > limit) rows.RemoveRange(limit, rows.Count - limit);
+        return rows;
+    }
+
+    /// <summary>
     /// 卡死点名：Actor、正在处理的消息类型、已经住了多少毫秒。
     /// <para>
     /// 为什么需要它：业务 handler 里一次同步等待、一次慢查询、一个死循环，
@@ -452,3 +500,23 @@ public sealed class ActorSystem : IAsyncDisposable
         lock (_admission) _disposeComplete = true;
     }
 }
+
+/// <summary>
+/// 一个 Actor 在诊断端点里的样子。刻意不含状态对象本身：
+/// 诊断接口不该能把玩家状态读出来，那是一次没有审计的越权读。
+/// </summary>
+/// <param name="Id">Actor 标识。</param>
+/// <param name="Users">此刻有多少调用者握着它的准入闸（>0 说明有人在排队进来）。</param>
+/// <param name="MailboxDepth">邮箱积压条数；-1 = 该实现不报。</param>
+/// <param name="InFlightMs">正在处理的那条消息已经跑了多久，0 = 空闲。</param>
+/// <param name="InFlightMessage">正在处理的消息类型名。</param>
+/// <param name="ActivationError">激活失败根因，非 null 说明这个实例已废。</param>
+/// <param name="CommitError">提交失败根因，非 null 说明内存状态可能领先于库。</param>
+public readonly record struct ActorSnapshot(
+    ActorId Id,
+    int Users,
+    int MailboxDepth,
+    long InFlightMs,
+    string? InFlightMessage,
+    string? ActivationError,
+    string? CommitError);
