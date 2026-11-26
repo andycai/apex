@@ -264,6 +264,22 @@ public static class MongoBackup
                     $"集合「{pair.Key}」恢复了 {got} 条，备份声明的 {pair.Value} 条。备份文件可能被截断。");
         }
 
+        // 空集合也要建出来：drop 之后没有人写它，恢复完它就消失了——
+        // 而「集合不存在」与「集合存在但没有数据」在下游是两件事（迁移脚本、计数面板、
+        // 甚至 EnsureIndexes 的调用者都会据它判断这个库是不是新的）。
+        foreach (var pair in plan)
+        {
+            if (pair.Value != 0) continue;
+            try
+            {
+                await database.CreateCollectionAsync(pair.Key, cancellationToken: ct).ConfigureAwait(false);
+            }
+            catch (MongoCommandException ex) when (ex.CodeName == "NamespaceExists")
+            {
+                // 已经因为建索引存在了，正是想要的状态。
+            }
+        }
+
         // 索引最后建：数据都在了才建唯一索引，重复键会当场暴露成错误，而不是悄悄留下两个 id。
         stream.Position = 0;
         reader.DiscardBufferedData();
@@ -288,7 +304,15 @@ public static class MongoBackup
         return new RestoreSummary(plan.Count, docs, indexes, started.Elapsed);
     }
 
-    /// <summary>只读扫描：返回每个集合声明的文档数。文件坏了或不完整都在这里炸，目标库一行没动。</summary>
+    /// <summary>
+    /// 只读扫描：返回每个集合声明的文档数。文件坏了或不完整都在这里炸，目标库一行没动。
+    /// <para>
+    /// 写入阶段又把同一个流读一遍，看起来是重复逻辑。这样做是因为备份文件不设上限：
+    /// 一遍走完就得把全部文档攒在内存里才能等「文件确实完整」这个判断落地，
+    /// 而恢复正是最没有内存余量的时刻。两遍的代价是这里必须和写入阶段保持同一套结构假设，
+    /// 所以写入阶段对结构的每一处抱怨都要在这里先出现一次（下面这些抛出点就是那些假设）。
+    /// </para>
+    /// </summary>
     private static async Task<Dictionary<string, long>> ScanAsync(
         StreamReader reader, string path, CancellationToken ct)
     {
@@ -334,6 +358,12 @@ public static class MongoBackup
 
         if (!summary.TryGetValue("collections", out var counts) || !counts.IsBsonDocument)
             throw new InvalidDataException($"结尾 summary 缺少 collections 字段：{path}");
+
+        // 集合级别的漏报：某集合的声明行被删掉，而 summary 里那条也被删掉时，
+        // 逐集合的条数比对发现不了（两边都没有它），但总数对不上。
+        if (counts.AsBsonDocument.ElementCount != plan.Count)
+            throw new InvalidDataException(
+                $"summary 声明了 {counts.AsBsonDocument.ElementCount} 个集合，文件里只有 {plan.Count} 个：{path}");
 
         foreach (var pair in counts.AsBsonDocument)
         {

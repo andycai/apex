@@ -87,7 +87,24 @@ internal static class SelfTestPlacement
         // 节点层：同 zone 内的另一个节点，zone 判定会说「归我」，节点判定必须说「不归我」。
         // 少了这一层，room 这类不走环的 kind 会被同 zone 的两台机器同时写。
         var twoNodes = new ActorPlacement(topology, router, localNode: "node-1");
-        Check("[87] 节点名与拓扑一致时 room 整体归本地（节点层放行）", twoNodes.IsKindOwned("room"));
+        Check("[87] 节点名与拓扑一致时 room 整体归本地（节点层放行）",
+            twoNodes.IsLocal(ActorId.Room(7)));
+
+        // 反方向：环说 uid 归本节点，但 player 在拓扑里登记在 node-2。
+        // 这是最常见的形状（一个 kind 只能登记一台节点，而它的成员散在所有节点上），
+        // 拿节点层判它，本机上的玩家会全部不被恢复。
+        var playerOnOther = new ActorPlacement(
+            new TopologyOwnership("z1", _ => "z1", _ => "node-2"), router, localNode: "node-1");
+        Check($"[87] player 登记在别的节点、但环说 uid 归本机时仍是本地（uid={mine}）",
+            playerOnOther.IsLocal(ActorId.Player(mine)));
+        Check($"[87] 同一张表下环说归别人的 uid 仍否（uid={theirs}）",
+            !playerOnOther.IsLocal(ActorId.Player(theirs)));
+
+        // 分类给日志用：走环的 kind 不进「本地/别的节点」两栏，否则日志会在说谎。
+        var classified = playerOnOther.ClassifyKinds(new[] { "player", "room" });
+        Check("[87] ClassifyKinds 把走环的 kind 单列（player 不进本地栏）",
+            classified.UidRouted.SequenceEqual(new[] { "player" }) && classified.Local.Length == 0
+                && classified.Remote.SequenceEqual(new[] { "room" }));
         var wrongNode = new ActorPlacement(new TopologyOwnership("z1", _ => "z1", _ => "node-2"), null,
             localNode: "node-1");
         Check("[87] 节点不同即判否，即使 zone 相同", !wrongNode.IsLocal(ActorId.Room(7)));

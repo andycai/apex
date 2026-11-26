@@ -66,6 +66,14 @@ public sealed class ActorPlacement
         _router = router;
         _uidRoutedKinds = uidRoutedKinds ?? DefaultUidRoutedKinds;
         _localNode = string.IsNullOrWhiteSpace(localNode) ? null : localNode;
+
+        // 环的本节点名与拓扑的本节点名不一致，说明宿主把两份配置各读了一半。
+        // 那个组合下的行为无法解释（环说归我、拓扑说归别人），所以在构造时就炸，
+        // 而不是等到线上某台机器上发现一半玩家不被恢复。
+        if (_localNode is not null && _router?.Self is { } routerSelf
+            && !string.Equals(routerSelf, _localNode, StringComparison.Ordinal))
+            throw new ArgumentException(
+                $"本节点名不一致：路由环认为自己是「{routerSelf}」，拓扑认为自己是「{_localNode}」", nameof(localNode));
     }
 
     /// <summary>是否两个维度都不判（单机部署）。诊断用：为真时 <see cref="IsLocal"/> 恒为真。</summary>
@@ -75,22 +83,45 @@ public sealed class ActorPlacement
     public bool IsUidRouted(string kind) => _router is not null && _uidRoutedKinds.Contains(kind);
 
     /// <summary>
-    /// 这个 kind 整体归不归本节点（zone + node 两层，不看具体 key）。
+    /// 把一组 kind 分成「整体归本机」「归别的节点」「按 uid 环分」三类。启动日志与配置检查用。
     /// <para>
-    /// 单独暴露是因为启动日志要打「本机负责哪些 kind」，而那时手里没有真实 key：
-    /// 拿一个空 key 去问 <see cref="IsLocal"/>，走环的 kind 会因为 key 解析不出 uid 而判否，
-    /// 日志就会把 player 报成「归别的节点」——比不打印更误导。
+    /// 单独给一个方法而不是让调用方各自拼判断：走环的 kind 不能用 kind 层去分类。
+    /// <c>player</c> 在拓扑里只能登记到一台节点（<c>proto/topology.json</c> 的 schema 就是这样），
+    /// 拿 kind 层判它，另一台机器上的玩家会被判成「归别的节点」而**永远不被恢复**——
+    /// 这与「环说这个 uid 归我」是直接冲突的。日志如果按 kind 层打印，
+    /// 它就是在用错的判据描述系统的行为，比不打印更误导。
     /// </para>
     /// </summary>
-    public bool IsKindOwned(string kind)
+    public (string[] Local, string[] Remote, string[] UidRouted) ClassifyKinds(IEnumerable<string> kinds)
+    {
+        ArgumentNullException.ThrowIfNull(kinds);
+        var local = new List<string>();
+        var remote = new List<string>();
+        var routed = new List<string>();
+        foreach (var kind in kinds)
+        {
+            if (IsUidRouted(kind)) routed.Add(kind);
+            else if (KindLevelOwned(kind)) local.Add(kind);
+            else remote.Add(kind);
+        }
+        return (local.ToArray(), remote.ToArray(), routed.ToArray());
+    }
+
+    /// <summary>
+    /// 这个 kind 整体归不归本节点（zone + node 两层，不看具体 key）。
+    /// <para>
+    /// <b>对走 uid 环的 kind 没有意义</b>：它们由环按 uid 逐个别判，
+    /// 而拓扑里一个 kind 只能登记到一台节点。见 <see cref="ClassifyKinds"/>。
+    /// </para>
+    /// </summary>
+    private bool KindLevelOwned(string kind)
     {
         if (_ownership is null) return true;
         if (!_ownership.IsOwnedLocally(kind)) return false;
 
         // zone 归属只是第一层。<see cref="TopologyOwnership.IsOwnedLocally"/> 只比 zone，
         // 所以同 zone 内的两个节点对「这类 Actor 归不归我」会给出同一个答案——那就是两台机器都写 room。
-        // 节点这一层必须单独判，且必须在 kind 层之后：uid 环管的是「这一类里哪一个归我」，
-        // 管不了「这一类整体归谁」。
+        // 节点这一层必须单独判。
         if (_localNode is null) return true;
         var node = _ownership.NodeOfKind(kind);
         return node is null || string.Equals(node, _localNode, StringComparison.Ordinal);
@@ -107,20 +138,30 @@ public sealed class ActorPlacement
     /// </summary>
     public bool IsLocal(ActorId id)
     {
-        if (!IsKindOwned(id.Kind)) return false;
+        if (IsUidRouted(id.Kind))
+        {
+            // 走环的 kind 只过 zone 这一层，**不过节点层**：拓扑里一个 kind 只能登记到一台节点，
+            // 而 player 这一类的成员按 uid 散在全部节点上。拿节点层判它，
+            // 环说「uid 42 归我」而 kind 层说「player 归 node-1」，两者必有一个是错的——
+            // 结果就是另一台机器上的全部玩家都不被恢复，且谁也没报错。
+            if (_ownership is not null && !_ownership.IsOwnedLocally(id.Kind)) return false;
 
-        // 不走环的 kind 到此为止：它们整体归谁已经由 IsKindOwned 答过了，
-        // 而「房间号 7」不是 uid，拿去查玩家环等于凭空发明一条路由规则。
-        if (!IsUidRouted(id.Kind)) return true;
+            // 环在多机时由宿主注入。单机时 _router 为 null（见 Local），不会走到这里。
+            if (_router is null) return true;
 
-        // 走环的 kind 而 key 解析不出 uid 时判否：这种 Actor 没人认领，
-        // 而「没人认领」放行一次就是两台机器同时写它。
-        // NumberStyles.None：整数样式会放过前导空格与「+」号，
-        // 于是 " 42" 与 "+42" 与 "42" 是同一个玩家——三份状态互相覆盖。
-        if (!long.TryParse(id.Key, System.Globalization.NumberStyles.None,
-                System.Globalization.CultureInfo.InvariantCulture, out var uid))
-            return false;
+            // 走环的 kind 而 key 解析不出 uid 时判否：这种 Actor 没人认领，
+            // 而「没人认领」放行一次就是两台机器同时写它。
+            // NumberStyles.None：整数样式会放过前导空格与「+」号，
+            // 于是 " 42" 与 "+42" 与 "42" 是同一个玩家——三份状态互相覆盖。
+            if (!long.TryParse(id.Key, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var uid))
+                return false;
 
-        return _router!.IsOwnedHere(uid);
+            return _router.IsOwnedHere(uid);
+        }
+
+        // 不走环的 kind：kind 层说了算。「房间号 7」不是 uid，
+        // 拿去查玩家环等于凭空发明一条路由规则。
+        return KindLevelOwned(id.Kind);
     }
 }

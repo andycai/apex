@@ -46,7 +46,9 @@ internal static class Program
         {
             return await RunAsync(args).ConfigureAwait(false);
         }
-        catch (ArgumentException ex)
+        // 只接自己抛的：参数解析失败用 (message, "args") 抛，程序缺陷抛的 ArgumentException
+        // （ParamName 不是 "args"）必须原样带栈冒出去，不能被降级成一句用法提示。
+        catch (ArgumentException ex) when (ex.ParamName == "args")
         {
             Console.Error.WriteLine($"[args] {ex.Message}");
             return 2;
@@ -458,14 +460,12 @@ internal static class Program
             placement = new ActorPlacement(topology, server.Ownership, localNode: Topology.LocalNode);
             // 把「本机负责哪些 kind」打出来。不打的话，漏登记一个 kind 的唯一症状是
             // 「那类东西的定时器永远不触发」，而那要等到有人问「我的邮件怎么没到」才被发现。
-            // 用 placement 而不是 topology 判：topology 只比 zone，同 zone 的另一个节点
-            // 在它眼里也是「我的」。日志要用真正会决定恢复行为的那个判据。
-            var mine = Topology.Kinds.Where(placement.IsKindOwned).ToArray();
-            var uidRouted = Topology.Kinds.Where(placement.IsUidRouted).ToArray();
-            var others = Topology.Kinds.Where(k => !placement.IsKindOwned(k)).ToArray();
+            // 用 placement 而不是 topology 分类：topology 只比 zone，同 zone 的另一个节点
+            // 在它眼里也是「我的」；而走环的 kind 完全不能用 kind 层分类。
+            var (mine, others, uidRouted) = placement.ClassifyKinds(Topology.Kinds);
             Console.WriteLine($"[placement] node={Topology.LocalNode}，整体归本机的 kind：{(mine.Length > 0 ? string.Join("、", mine) : "（无）")}"
                               + (others.Length > 0 ? $"；归别的节点：{string.Join("、", others)}" : string.Empty)
-                              + (uidRouted.Length > 0 ? $"；{string.Join("、", uidRouted)} 还要过 uid 环" : string.Empty));
+                              + (uidRouted.Length > 0 ? $"；按 uid 环分：{string.Join("、", uidRouted)}" : string.Empty));
         }
 
         timers = new TimerService(

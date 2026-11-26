@@ -74,6 +74,8 @@ public static class MongoBackupProbe
             SelfTestSuite.CheckEq("恢复的文档数与导出一致", restore.Documents, backup.Documents);
 
             var restored = await ReadAllAsync(target, ct).ConfigureAwait(false);
+            SelfTestSuite.Check("空集合恢复后仍然存在（drop 之后没人写它，恢复完它会消失）",
+                restored.ContainsKey("empty_marker"), "（恢复后集合列表里没有 empty_marker）");
             SelfTestSuite.CheckEq("两侧集合名集合一致",
                 string.Join(",", restored.Keys.OrderBy(k => k, StringComparer.Ordinal)),
                 string.Join(",", original.Keys.OrderBy(k => k, StringComparer.Ordinal)));
@@ -225,6 +227,11 @@ public static class MongoBackupProbe
                 CreatedUtc = DateTime.UtcNow,
             },
         }, ct).ConfigureAwait(false);
+
+        // 空集合：没有它，恢复完这个集合会整个消失（drop 之后没人写它），
+        // 而「集合不存在」与「集合存在但没有数据」在下游是两件事。
+        await repo.Collection.Database.CreateCollectionAsync("empty_marker", cancellationToken: ct)
+            .ConfigureAwait(false);
     }
 
     private static async Task<Dictionary<string, Dictionary<string, BsonDocument>>> ReadAllAsync(
