@@ -144,11 +144,15 @@ internal static class Program
             }
             else
             {
-                writeBatcher = new StateWriteBatcher<BenchPlayerState>(batchWriter, new StateWriteBatcherOptions
-                {
-                    MaxBatchSize = cfg.WriteBatch,
-                    Window = TimeSpan.FromMilliseconds(cfg.WriteBatchWindow),
-                });
+                // 合批的失败处理按整批走：一次 bulkWrite 抛异常只表示「整批没连上库」，
+                // 重试的是整批而不是拆成 N 次单写（那等于把合批退化成没做）。
+                writeBatcher = new StateWriteBatcher<BenchPlayerState>(
+                    new ResilientPartitionedStateBatchWriter<BenchPlayerState>(batchWriter),
+                    new StateWriteBatcherOptions
+                    {
+                        MaxBatchSize = cfg.WriteBatch,
+                        Window = TimeSpan.FromMilliseconds(cfg.WriteBatchWindow),
+                    });
                 Console.WriteLine($"[bench] 落库合批：上限 {cfg.WriteBatch} 个 Actor / 窗口 {cfg.WriteBatchWindow}ms");
             }
         }

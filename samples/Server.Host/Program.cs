@@ -444,6 +444,10 @@ internal static class Program
             await mongoTimers.EnsureIndexesAsync().ConfigureAwait(false);
         if (timerStore is MySqlTimerStore mySqlTimers)
             await mySqlTimers.CreateSchemaAsync().ConfigureAwait(false);
+        // 定时器存储也要韧性：ScheduleAsync 的契约是「返回即已持久化」，
+        // 一次读超时就能把这句话变成「说好两小时后到，结果永远不到」。
+        if (mongo is not null || mysqlOptions is not null)
+            timerStore = new ResilientTimerStore(timerStore);
 
         // 声明在前、赋值在后：Actor 工厂要 scheduler，scheduler 要能往 Actor 投递，直接依赖成环。
         // 闭包捕获的是变量不是值，而工厂只在第一条消息到达时才读它——那时下面已经赋好值了。
@@ -460,6 +464,10 @@ internal static class Program
             await mongoOutbox.EnsureIndexesAsync().ConfigureAwait(false);
         if (outboxStore is MySqlOutboxStore mySqlOutbox)
             await mySqlOutbox.CreateSchemaAsync().ConfigureAwait(false);
+        // outbox 的登记是「副作用一定送达」链条上的第一环：它失败一次，
+        // 调用方却照常落状态，崩溃后那笔副作用就永久丢了。
+        if (mongo is not null || mysqlOptions is not null)
+            outboxStore = new ResilientOutboxStore(outboxStore);
         var ledgerSink = new DemoLedgerSink();
 
         // 审计：Mongo 用只追加的集合，没配 Mongo 时退回内存（重启即丢——开发够用，生产不行）。
