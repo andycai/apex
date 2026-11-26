@@ -121,11 +121,11 @@ internal static class Program
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
-            if (args[i] == "--soak") soakSeconds = int.Parse(args[i + 1]);
-            if (args[i] == "--soak-clients") soakClients = int.Parse(args[i + 1]);
-            if (args[i] == "--load") loadPort = int.Parse(args[i + 1]);
-            if (args[i] == "--load-seconds") loadSeconds = int.Parse(args[i + 1]);
-            if (args[i] == "--load-clients") loadClients = int.Parse(args[i + 1]);
+            if (args[i] == "--soak") soakSeconds = Number(name: "--soak", text: args[i + 1]);
+            if (args[i] == "--soak-clients") soakClients = Number(name: "--soak-clients", text: args[i + 1]);
+            if (args[i] == "--load") loadPort = Number(name: "--load", text: args[i + 1]);
+            if (args[i] == "--load-seconds") loadSeconds = Number(name: "--load-seconds", text: args[i + 1]);
+            if (args[i] == "--load-clients") loadClients = Number(name: "--load-clients", text: args[i + 1]);
             if (args[i] == "--load-tokens") loadTokens = args[i + 1];
             if (args[i] == "--addr")
             {
@@ -133,7 +133,7 @@ internal static class Program
                     throw new ArgumentException($"--addr 需要 IP 地址：{args[i + 1]}", nameof(args));
                 bindAddress = parsed;
             }
-            if (args[i] == "--port") bindPort = int.Parse(args[i + 1]);
+            if (args[i] == "--port") bindPort = Number(name: "--port", text: args[i + 1]);
         }
 
         // 上限是「积压多少条时拒绝启动」的判据，读不出来的数字绝不能悄悄变成 0 或默认值：
@@ -142,6 +142,14 @@ internal static class Program
             => int.TryParse(text, out var value) && value > 0
                 ? value
                 : throw new ArgumentException($"{name} 需要正整数：{text}", nameof(args));
+
+        // 非负数的开关（端口、秒数、客户端数）：0 是合法值（端口 0 = 让系统挑），
+        // 但读不出来同样不能悄悄变成 0。裸 int.Parse 会在这里抛 FormatException，
+        // 而它不在 Main 的 catch 里——运维看到的是栈，还以为程序有缺陷。
+        static int Number(string name, string text)
+            => int.TryParse(text, out var value) && value >= 0
+                ? value
+                : throw new ArgumentException($"{name} 需要非负整数：{text}", nameof(args));
 
         // AOT：仓储的状态快照必须走 source-gen 元数据。反射式 JSON 在 Native AOT 下被关掉，
         // 而它是在 Actor 提交路径上抛的——表现为「所有经济操作提交失败」而不是一句启动错误。
