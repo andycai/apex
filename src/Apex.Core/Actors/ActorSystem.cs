@@ -18,6 +18,7 @@ public sealed class ActorSystem : IAsyncDisposable
     private readonly Func<ActorId, IClock, IActor> _factory;
     private readonly ConcurrentDictionary<ActorId, Slot> _actors = new();
     private readonly TimeSpan _idleTimeout;
+    private readonly int _maxActors;
     private readonly IClock _clock;
     private readonly Task _sweeper;
     private readonly CancellationTokenSource _stopCts = new();
@@ -47,14 +48,34 @@ public sealed class ActorSystem : IAsyncDisposable
 
     public int Count => _actors.Count;
 
+    /// <summary>
+    /// 因容器满而被退休的实例数。它上涨 = 同时在内存里的玩家比 MaxActors 多，
+    /// 该调的是内存预算或 MaxActors，而不是把缓存 TTL 改小。
+    /// </summary>
+    public long Evictions => Interlocked.Read(ref _evictions);
+
+    private long _evictions;
+
     private long _persistFailures;
     private Exception? _lastPersistError;
 
-    public ActorSystem(Func<ActorId, IClock, IActor> factory, TimeSpan? idleTimeout = null, IClock? clock = null)
+    /// <param name="maxActors">
+    /// 同时驻留的 Actor 上限，0 = 不限。超限时按「最久没活动的空闲实例」退休
+    /// （走 StopAsync：内存状态必须先落库，光从字典删掉不叫释放）。
+    /// 这不是限流：没有可退休的实例时它拒绝新 Actor——另一种做法是把内存涨到 OOM。
+    /// </param>
+    public ActorSystem(
+        Func<ActorId, IClock, IActor> factory,
+        TimeSpan? idleTimeout = null,
+        IClock? clock = null,
+        int maxActors = 0)
     {
         _factory = factory;
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
         _clock = clock ?? SystemClock.Instance;
+        _maxActors = maxActors < 0
+            ? throw new ArgumentOutOfRangeException(nameof(maxActors), "Actor 上限不能为负（不限请用 0）")
+            : maxActors;
         _sweeper = SweepLoopAsync(_stopCts.Token);
     }
 
@@ -100,6 +121,8 @@ public sealed class ActorSystem : IAsyncDisposable
         while (true)
         {
             Slot slot;
+            IActor? evicted = null;
+            ActorId evictedId = default;
             lock (_admission)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
@@ -107,9 +130,25 @@ public sealed class ActorSystem : IAsyncDisposable
                 // 快路径先 TryGetValue：GetOrAdd(键, 工厂) 即使命中也要造一个闭包 + 委托（实测 ~72B/次）
                 if (!_actors.TryGetValue(id, out slot!))
                 {
+                    if (_maxActors > 0 && _actors.Count >= _maxActors)
+                    {
+                        evicted = EvictOldestIdleLocked(out evictedId);
+                        if (evicted is null)
+                            throw new InvalidOperationException(
+                                $"Actor 容器已满（{_maxActors}），且没有空闲实例可以退休：调大 MaxActors，或者查一下是不是有大量 Actor 卡在长任务上");
+                        Interlocked.Increment(ref _evictions);
+                    }
+
                     var created = new Slot(() => Track(_factory(id, _clock)));
                     slot = _actors.GetOrAdd(id, created);
                 }
+            }
+
+            // 退休放到锁外：StopAsync 要跑完主循环并落库，可能在锁里等上几毫秒
+            if (evicted is not null)
+            {
+                try { await evicted.StopAsync().ConfigureAwait(false); }
+                catch (Exception ex) { ActorError?.Invoke(evictedId, ex); }
             }
 
             await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
@@ -189,6 +228,40 @@ public sealed class ActorSystem : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
+    /// 找出最久没活动的空闲实例，从字典里摘掉（调用方持 <see cref="_admission"/>）。
+    /// 只用 <c>Gate.Wait(0)</c> 跳过正在被用的实例：空闲回收器用同一把门，抢不到就换下一个，
+    /// 锁里不能等。摘掉之后由调用方在锁外 StopAsync——摘掉不等于停下。
+    /// </summary>
+    private IActor? EvictOldestIdleLocked(out ActorId evictedId)
+    {
+        evictedId = default;
+        Slot? victimSlot = null;
+        var victimLastActive = DateTime.MaxValue;
+
+        foreach (var kv in _actors)
+        {
+            var slot = kv.Value;
+            if (!slot.Actor.IsValueCreated) continue;
+            if (!slot.Gate.Wait(0)) continue;
+            try
+            {
+                if (Volatile.Read(ref slot.Users) != 0) continue;
+                var lastActive = slot.Actor.Value.LastActiveUtc;
+                if (lastActive >= victimLastActive) continue;
+                victimLastActive = lastActive;
+                victimSlot = slot;
+                evictedId = kv.Key;
+            }
+            finally { slot.Gate.Release(); }
+        }
+
+        if (victimSlot is null) return null;
+        return _actors.TryRemove(new KeyValuePair<ActorId, Slot>(evictedId, victimSlot))
+            ? victimSlot.Actor.Value
+            : null;
     }
 
     public async Task StopAllAsync()

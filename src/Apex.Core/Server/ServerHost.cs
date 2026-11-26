@@ -38,6 +38,12 @@ public sealed class ServerOptions
     /// <summary>空闲 Actor 回收时间；到期会先 flush 再移除。</summary>
     public TimeSpan ActorIdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
 
+    /// <summary>
+    /// 同时驻留的 Actor 上限，0 = 不限。超限时按「最久没活动」退休空闲实例。
+    /// 不配这一项时，一个能打开任意多玩家档的服务端是否 OOM 取决于扫街速度与内存预算的运气。
+    /// </summary>
+    public int ActorMaxCount { get; init; }
+
     /// <summary>每轮停服等待原消费链的上限；超时抛错并保留 Actor，调用方可重试。</summary>
     public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
@@ -401,7 +407,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
             ? null
-            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock);
+            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock, _options.ActorMaxCount);
         // 这里就是「handler 的依赖从哪来」的唯一答案。故意不登记 ServerHost 自己：
         // 登记了等于把 session.Server 那条后门换个门牌重新开出来。
         Services = new ServerServices()
