@@ -298,13 +298,19 @@ dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex --dump /backup/apex-
 dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex_restore --restore-any-db \
   --restore /backup/apex-2026-11-26.jsonl
 
-# 覆盖已有数据要再显式加 --restore-replace（两个默认值都是故意的）
+# 覆盖已有数据要再显式加 --restore-replace：覆盖前它会把目标库先导出到
+# <文件>.pre-restore.jsonl，那是拿错文件时唯一的回退点（两个默认值都是故意的）
+
+# 不装、只读体检：结构与内容摘要都对得上才谈得上「这份备份能用」
+dotnet run -- --inspect /backup/apex-2026-11-26.jsonl
 ```
 
 `src/Apex.Persistence.Mongo/MongoBackup.cs` 做的是「整库 + 索引」的搬运：
 
 - **没有 summary 行就拒绝恢复**。写完 summary 才算一份完整的备份，中途崩溃留下的是没有 summary 的文件——
   把半个备份装回生产库，比没有备份更糟。
+- **summary 记着整份正文的 SHA-256**（`apex-mongo-dump/2`）。条数核对抓不到「一个集合整块消失」
+  （文件里的数与 summary 里的数同源变化），摘要抓得到——它是从文件之外记下的第二个数字。
 - **默认不覆盖非空库**，也不接受「文件来自另一个库名」。这两个默认值是针对最贵的两种误操作：
   误恢复把在线数据退回一周前、以及把 A 库的备份装进 B 库。
 - **逐集合核对条数、重建索引**。少了索引的恢复不会立刻报错，只会在两周后表现为「归档查询突然变慢」。
@@ -312,6 +318,8 @@ dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex_restore --restore-an
   数值宽度也一起跟着走：导出用 Canonical Extended JSON 而不是驱动默认的宽松模式，
   否则 `long` 会被写成裸数字、读回来变成 `int`，而 MongoDB 的跨类型数值比较让这件事查不出来
   （`MongoBackupProbe` 里有一条专门断言 `version` 的 BSON 类型仍是 `Int64` 的用例）。
+- **`--inspect` 是只读的**：它把同一个结构校验与摘要校验走一遍，但一行都不写目标库、也不建库。
+  恢复是破坏性命令，如果「先验证一次」只能靠恢复本身，那验证就是一次破坏性操作的彩排。
 - **恢复不是原子操作**：先逐集合 `drop`，再逐集合写回。中途失败（磁盘满、网络断、唯一索引冲突）
   留下的是「部分集合已删、部分写了一半」的库。重跑前请先清空目标库或换一个库名——
   这是单机 MongoDB 无事务下的固有取舍，不是可以靠重试绕过的。

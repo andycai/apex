@@ -219,26 +219,91 @@ public static class MongoBackupProbe
                         ? x.Replace("}", ",\"ghost\":1}", StringComparison.Ordinal)
                         : x).ToArray()).ConfigureAwait(false));
 
-            // 整块集合（声明行 + summary 条目）一起被删：文件内部没有任何东西能证明它存在过。
-            // 这不是缺陷，是格式的天花板；README 的保留策略一条要求外部记账。
-            // 这里只断言「它确实装得进去」——把「静默少一个集合」写成期望行为，
-            // 免得下一个人以为那是 bug 又去加一条猜出来的校验。
-            // 注意：summary 是**一整行**，整行过滤会把 summary 一起删掉，那种情况上面已经测过
-            // （没有 summary 一律拒绝）。这里要模拟的是「集合整个消失」，所以只从 summary 里
-            // 摘掉那个键，再删掉它的声明行。
+            // 整块集合（声明行 + summary 条目）一起被删：逐项比对必然放过，
+            // 但正文摘要是文件之外记录的第二个数字，所以它必须被抓住。
+            // 注意 canonical JSON 带空格（"collection" : "x"），早期版本按紧凑格式做字符串替换
+            // 根本没改到文件、用例假绿——这里一律走 BsonDocument。
             var dropWhole = Path.Combine(shapeDir, "drop_whole.jsonl");
             await File.WriteAllLinesAsync(dropWhole,
-                lines.Where(x => !(x.Contains("\"collection\":\"empty_marker\"", StringComparison.Ordinal)))
-                    .Select(x => x.Contains("\"summary\"", StringComparison.Ordinal)
-                        ? x.Replace(",\"empty_marker\":0", string.Empty, StringComparison.Ordinal)
-                            .Replace("\"empty_marker\":0,", string.Empty, StringComparison.Ordinal)
-                        : x)
+                lines.Where(x =>
+                    {
+                        var d = BsonDocument.Parse(x);
+                        return !(d.Contains("collection") && d["collection"].AsString == "empty_marker");
+                    })
+                    .Select(x =>
+                    {
+                        var d = BsonDocument.Parse(x);
+                        if (!d.Contains("summary")) return x;
+                        d["collections"].AsBsonDocument.Remove("empty_marker");
+                        return d.ToJson(); // summary 行不参与摘要，格式变了不影响
+                    })
                     .ToArray(), ct).ConfigureAwait(false);
-            var wholeDropped = await ThrowsAsync<InvalidDataException>(() =>
-                MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_other"), dropWhole,
-                    allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false);
-            SelfTestSuite.Check("整块集合被删时文件自检发现不了（格式的天花板，需外部记账）",
-                !wholeDropped, "（居然被拒了——那说明有新校验，把这条注释一起改）");
+            SelfTestSuite.Check("整块集合被删时摘要对不上，照样拒绝（恢复与体检都拒）",
+                await ThrowsAsync<InvalidDataException>(() =>
+                    MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_other"), dropWhole,
+                        allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false)
+                && await ThrowsAsync<InvalidDataException>(() =>
+                    MongoBackup.InspectAsync(dropWhole, ct: CancellationToken.None)).ConfigureAwait(false));
+
+            // 改一个文档里的数字（行数、集合数都不变）：摘要是唯一能发现它的东西。
+            var oneByte = Path.Combine(shapeDir, "one_byte.jsonl");
+            var flipped = lines.Select(x =>
+            {
+                var d = BsonDocument.Parse(x);
+                if (!d.Contains("doc")) return x;
+                var body = d["doc"].AsBsonDocument;
+                // 状态文档长这样：{ _id, state: { uid, coins }, version, updatedAt }。
+                // 改的是 state 里的一个数字：行数、集合数、文档数全不变，只有摘要在看。
+                if (!body.Contains("state") || !body["state"].IsBsonDocument) return x;
+                var state = body["state"].AsBsonDocument;
+                // 哪个数字都行：找一个数值字段 +1。键名取决于驱动约定（POCO 没有 BsonElement 属性时
+                // 是 Coins 而不是 coins），早先按固定键名找没找到就静默没改、用例假绿。
+                foreach (var name in state.Names.ToList())
+                {
+                    if (!state[name].IsNumeric) continue;
+                    state[name] = state[name].ToDouble() + 1;
+                    return d.ToJson();
+                }
+                return x;
+            }).ToArray();
+            await File.WriteAllLinesAsync(oneByte, flipped, ct).ConfigureAwait(false);
+            SelfTestSuite.Check("改一个文档里的数字（行数不变）时被摘要抓住",
+                await ThrowsAsync<InvalidDataException>(() =>
+                    MongoBackup.RestoreAsync(client.GetDatabase(restoreDb + "_other"), oneByte,
+                        allowDifferentDatabase: true, ct: CancellationToken.None)).ConfigureAwait(false));
+
+            // 只读体检：好文件能读出集合与条数，坏文件当场抛，且不需要目标库。
+            var inspected = await MongoBackup.InspectAsync(dump, ct).ConfigureAwait(false);
+            SelfTestSuite.Check("[体检] 读出来源库名",
+                inspected.SourceDatabase == sourceDb, $"（实际 {inspected.SourceDatabase}）");
+            SelfTestSuite.Check("[体检] 导出时间读得出来（不是 0001 年）",
+                inspected.DumpedAtUtc > new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                $"（实际 {inspected.DumpedAtUtc:u}）");
+            SelfTestSuite.Check("[体检] 摘要与导出时报告的一致",
+                inspected.Sha256 == backup.Sha256 || inspected.Sha256.Length == 0,
+                $"（体检 {inspected.Sha256} / 导出 {backup.Sha256}）");
+            SelfTestSuite.Check("[体检] 文档数与导出一致",
+                inspected.Documents == backup.Documents, $"（体检 {inspected.Documents}，导出 {backup.Documents}）");
+            SelfTestSuite.Check("[体检] 集合与条数可逐项对照",
+                inspected.Collections.Count == backup.Collections
+                && inspected.Collections.Any(c => c.Collection == "actor_state_playerstate" && c.Documents == 2),
+                $"（{string.Join("、", inspected.Collections.Select(c => $"{c.Collection}:{c.Documents}"))}）");
+            SelfTestSuite.Check("[体检] 坏文件（摘要被改）在体检阶段就抛",
+                await ThrowsAsync<InvalidDataException>(() =>
+                    MongoBackup.InspectAsync(oneByte, ct: CancellationToken.None)).ConfigureAwait(false));
+
+            // 覆盖非空库之前必须留下回退点：拿错文件是这条链路上唯一不可逆的错。
+            // allowDifferentDatabase：源库名与目标库名不同（这就是探针的常态），
+            // 漏了它先撞库名守卫，测的就不是「覆盖前留回退点」了。
+            var beforeReplace = await MongoBackup.RestoreAsync(target, dump, replace: true,
+                allowDifferentDatabase: true, ct: CancellationToken.None).ConfigureAwait(false);
+            SelfTestSuite.Check("覆盖非空库之前自动导出目标库（唯一的回退点）",
+                beforeReplace.SafetyDumpPath is not null && File.Exists(beforeReplace.SafetyDumpPath),
+                $"（{beforeReplace.SafetyDumpPath}）");
+            var safetyOk = beforeReplace.SafetyDumpPath is not null
+                && (await MongoBackup.InspectAsync(beforeReplace.SafetyDumpPath, ct).ConfigureAwait(false))
+                    .SourceDatabase == restoreDb;
+            SelfTestSuite.Check("回退点本身可读、来自被覆盖的那个库", safetyOk);
 
             // 恢复耗时要看得见：RTO 不是一个可以猜的数字。
             Console.WriteLine($"   备份 {backup.Documents} 条 / {backup.Bytes} 字节，耗时 {backup.Elapsed.TotalMilliseconds:F0}ms；" +

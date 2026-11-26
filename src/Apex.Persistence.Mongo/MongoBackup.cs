@@ -9,10 +9,22 @@ using MongoDB.Driver;
 namespace Apex.Persistence.Mongo;
 
 /// <summary>一次备份的结果。数字都来自实际写出的内容，不是估算。</summary>
-public sealed record BackupSummary(int Collections, long Documents, long Indexes, long Bytes, TimeSpan Elapsed);
+public sealed record BackupSummary(
+    int Collections, long Documents, long Indexes, long Bytes, TimeSpan Elapsed, string Sha256 = "");
 
 /// <summary>一次恢复的结果。文档数取自实际插入的条数。</summary>
-public sealed record RestoreSummary(int Collections, long Documents, long Indexes, TimeSpan Elapsed);
+/// <param name="SafetyDumpPath">
+/// <c>replace</c> 覆盖非空库之前，先把目标库自己导出的那份文件。为 null 表示没做（目标库是空的）。
+/// </param>
+public sealed record RestoreSummary(
+    int Collections, long Documents, long Indexes, TimeSpan Elapsed, string? SafetyDumpPath = null);
+
+/// <summary>
+/// 只读体检的结果：这份备份能不能用、装进去会得到什么。
+/// </summary>
+public sealed record BackupInspection(
+    string SourceDatabase, DateTime DumpedAtUtc, long Bytes, long Documents,
+    IReadOnlyList<(string Collection, long Documents)> Collections, string Sha256);
 
 /// <summary>
 /// 整库导出/导入：把 <c>apex</c> 库里的每一个集合（含索引）写成一个文件，再原样装回去。
@@ -42,7 +54,7 @@ public sealed record RestoreSummary(int Collections, long Documents, long Indexe
 public static class MongoBackup
 {
     /// <summary>文件格式标识。变化即意味着旧备份装不进来，所以带版本号。</summary>
-    public const string Format = "apex-mongo-dump/1";
+    public const string Format = "apex-mongo-dump/2";
 
     /// <summary>默认文件名。库名不进文件名：同一份目录里放多个库的备份时，文件名不该是猜谜。</summary>
     public const string DefaultFileName = "apex.dump.jsonl";
@@ -116,9 +128,23 @@ public static class MongoBackup
 
         await using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, 64 * 1024,
             useAsync: true);
-        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 64 * 1024);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 64 * 1024)
+        {
+            // 显式换行符：哈希覆盖文件正文，Windows 上默认的 \r\n 会让同一份逻辑内容算出不同的摘要，
+            // 于是在哪台机器上导出、到哪台机器上校验就对不上。
+            NewLine = "\n",
+        };
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(
+            System.Security.Cryptography.HashAlgorithmName.SHA256);
 
-        await writer.WriteLineAsync(Header(database.DatabaseNamespace.DatabaseName).ToJson(Canonical)).ConfigureAwait(false);
+        // 正文逐行喂哈希，summary 那一行不喂（它要带上这个摘要本身）。
+        async Task WriteHashedAsync(string line)
+        {
+            hash.AppendData(Encoding.UTF8.GetBytes(line + "\n"));
+            await writer.WriteLineAsync(line).ConfigureAwait(false);
+        }
+
+        await WriteHashedAsync(Header(database.DatabaseNamespace.DatabaseName).ToJson(Canonical)).ConfigureAwait(false);
 
         foreach (var name in names)
         {
@@ -130,7 +156,7 @@ public static class MongoBackup
                 { "collection", name },
                 { "indexes", new BsonArray(indexes) },
             };
-            await writer.WriteLineAsync(head.ToJson(Canonical)).ConfigureAwait(false);
+            await WriteHashedAsync(head.ToJson(Canonical)).ConfigureAwait(false);
 
             long count = 0;
             using var cursor = await collection.FindAsync(FilterDefinition<BsonDocument>.Empty,
@@ -140,7 +166,7 @@ public static class MongoBackup
                 foreach (var doc in cursor.Current)
                 {
                     var line = new BsonDocument { { "doc", doc } };
-                    await writer.WriteLineAsync(line.ToJson(Canonical)).ConfigureAwait(false);
+                    await WriteHashedAsync(line.ToJson(Canonical)).ConfigureAwait(false);
                     count++;
                 }
             }
@@ -151,17 +177,19 @@ public static class MongoBackup
         }
 
         // summary 最后写：它存在，才说明前面每条都写完了（中途崩溃留下的是没有 summary 的文件）。
+        var digest = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
         var summary = new BsonDocument
         {
             { "summary", true },
             { "collections", counts },
+            { "sha256", digest },
         };
         await writer.WriteLineAsync(summary.ToJson(Canonical)).ConfigureAwait(false);
         await writer.FlushAsync().ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
 
         started.Stop();
-        return new BackupSummary(names.Count, totalDocs, totalIndexes, stream.Length, started.Elapsed);
+        return new BackupSummary(names.Count, totalDocs, totalIndexes, stream.Length, started.Elapsed, digest);
     }
 
     /// <summary>
@@ -195,8 +223,11 @@ public static class MongoBackup
                 $"备份来自库「{sourceDb}」，当前目标是「{targetDb}」。确认这是你要的结果就传 allowDifferentDatabase: true" +
                 "（库名写错一次，就是把一周前的数据装进生产库）。");
 
-        // 先完整扫一遍：格式、summary，以及每个集合的条数。扫描前不碰目标库。
-        var plan = await ScanAsync(reader, path, ct).ConfigureAwait(false);
+        // 先完整扫一遍：格式、summary、每个集合的条数，以及内容摘要。扫描前不碰目标库。
+        using var scanHash = System.Security.Cryptography.IncrementalHash.CreateHash(
+            System.Security.Cryptography.HashAlgorithmName.SHA256);
+        scanHash.AppendData(Encoding.UTF8.GetBytes(first + "\n"));
+        var plan = await ScanAsync(reader, path, scanHash, ct).ConfigureAwait(false);
 
         // 看目标库的全部集合，不只看本次要写的那几个：目标库里留着备份没有的集合
         // （比如更早版本的 schema）时，恢复完就是「新数据 + 旧残留」的混合体，
@@ -207,6 +238,15 @@ public static class MongoBackup
                 $"目标库「{targetDb}」已有数据的集合：{string.Join("、", existing)}。" +
                 "恢复会覆盖备份里有的集合、保留备份里没有的；确认这是你要的结果就传 replace: true" +
                 "（这个默认值是故意的：误恢复一次就可能把在线数据退回到一周前）。");
+
+        // 覆盖之前先把目标库自己导一份。「恢复完发现拿错文件」是这条链路上唯一不可逆的错，
+        // 而它只需要一次 DumpAsync；不留这一手的代价是当场没有回退点。
+        string? safetyDump = null;
+        if (existing.Count > 0)
+        {
+            safetyDump = path + ".pre-restore.jsonl";
+            await DumpAsync(database, safetyDump, ct).ConfigureAwait(false);
+        }
 
         foreach (var name in plan.Keys)
             await database.DropCollectionAsync(name, ct).ConfigureAwait(false);
@@ -301,7 +341,7 @@ public static class MongoBackup
         }
 
         started.Stop();
-        return new RestoreSummary(plan.Count, docs, indexes, started.Elapsed);
+        return new RestoreSummary(plan.Count, docs, indexes, started.Elapsed, safetyDump);
     }
 
     /// <summary>
@@ -314,7 +354,8 @@ public static class MongoBackup
     /// </para>
     /// </summary>
     private static async Task<Dictionary<string, long>> ScanAsync(
-        StreamReader reader, string path, CancellationToken ct)
+        StreamReader reader, string path,
+        System.Security.Cryptography.IncrementalHash hash, CancellationToken ct)
     {
         string? current = null;
         var plan = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -331,6 +372,8 @@ public static class MongoBackup
             if (line.Length == 0) continue;
             var doc = ParseLine(line, lineNumber);
             if (doc.Contains("summary")) { summary = doc; break; }
+            // 正文逐行喂哈希：任何一行被改、被删、被整块摘掉，摘要都对不上。
+            hash.AppendData(Encoding.UTF8.GetBytes(line + "\n"));
 
             if (doc.Contains("collection"))
             {
@@ -365,11 +408,22 @@ public static class MongoBackup
         if (!summary.TryGetValue("collections", out var counts) || !counts.IsBsonDocument)
             throw new InvalidDataException($"结尾 summary 缺少 collections 字段：{path}");
 
+        // 摘要盖住 summary 之前的全部内容，因此它也能抓到「整块集合被删」——
+        // 那种删法让「文件里有多少个集合」与「summary 声明了几个」同源变化，
+        // 逐项比对发现不了，而摘要是从文件外部记录的第二个数字。
+        var digest = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        if (!summary.TryGetValue("sha256", out var declaredDigest) || !declaredDigest.IsString)
+            throw new InvalidDataException(
+                $"结尾 summary 没有 sha256：这份文件不是本工具写的，或写完 summary 后被改过（{path}）");
+        if (!string.Equals(declaredDigest.AsString, digest, StringComparison.Ordinal))
+            throw new InvalidDataException(
+                $"备份文件的内容摘要与 summary 声明的不一致（文件被改过或截断）：{path}。"
+                + "摘要对不上时按哪一份恢复都是猜，所以一行都不写。");
+
         // 集合级别的漏报：「声明行还在、summary 里没有它」由上面的 ContainsKey 抓，
         // 「summary 里有、声明行被删」由下面这条抓。
-        // 注意它抓不到什么：整块集合（声明行 + summary 条目）一起被删时两个数字同源变化，
-        // 文件内部没有任何东西能证明它曾经存在过——那是备份文件格式的天花板，
-        // 需要外部记账（见 README「备份与恢复」里的保留策略一条）。
+        // 整块集合（声明行 + summary 条目）一起被删的情况，这两个数字会同源变化、比对必然通过，
+        // 由上面那条 sha256 兜住——那是文件之外的第二个数字。
         if (counts.AsBsonDocument.ElementCount != plan.Count)
             throw new InvalidDataException(
                 $"summary 声明了 {counts.AsBsonDocument.ElementCount} 个集合，文件里只有 {plan.Count} 个：{path}");
@@ -390,6 +444,47 @@ public static class MongoBackup
         }
 
         return plan;
+    }
+
+    /// <summary>
+    /// 只读体检：这份备份能不能用、装进去会得到什么。一行都不写目标库，也不建库。
+    /// <para>
+    /// 存在的理由：恢复是一条破坏性命令，而「先验证一次」如果只能靠恢复本身，
+    /// 那验证就是一次破坏性操作的彩排——演练环境里可以，生产上没人敢按。
+    /// </para>
+    /// </summary>
+    public static async Task<BackupInspection> InspectAsync(string path, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024,
+            useAsync: true);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false,
+            64 * 1024);
+
+        var first = await reader.ReadLineAsync(ct).ConfigureAwait(false)
+                    ?? throw new InvalidDataException($"备份文件是空的：{path}");
+        var header = ParseLine(first, 1);
+        if (!header.TryGetValue("format", out var format) || format.AsString != Format)
+            throw new InvalidDataException(
+                $"不是本工具认识的备份格式：期望 {Format}，实际 {(header.TryGetValue("format", out var f) ? f.ToString() : "（无 format 字段）")}。文件：{path}");
+
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(
+            System.Security.Cryptography.HashAlgorithmName.SHA256);
+        hash.AppendData(Encoding.UTF8.GetBytes(first + "\n"));
+        // 摘要校验、条数核对、结构断言全在 ScanAsync 里，坏文件到这里就会抛。
+        var plan = await ScanAsync(reader, path, hash, ct).ConfigureAwait(false);
+
+        // 写入时是 ISO-8601 字符串（canonical JSON 不会把它变成 BsonDateTime），
+        // 早先按 ISODate 读，取到的永远是 MinValue——一个看起来像「这份备份导出于 0001 年」的输出。
+        var dumpedAt = header.TryGetValue("dumpedAtUtc", out var at) && at.IsString
+            && DateTime.TryParse(at.AsString, CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed)
+            ? parsed
+            : DateTime.MinValue;
+        var sourceDb = header.TryGetValue("database", out var dbName) ? dbName.AsString : string.Empty;
+        return new BackupInspection(
+            sourceDb, dumpedAt, stream.Length, plan.Values.Sum(),
+            plan.Select(p => (p.Key, p.Value)).ToList(), string.Empty);
     }
 
     private static async Task<List<string>> NonEmptyAsync(IMongoDatabase database, CancellationToken ct)

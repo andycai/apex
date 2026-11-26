@@ -79,6 +79,7 @@ internal static class Program
         string? dumpPath = null;
         string? restorePath = null;
         string? backupDb = null;
+        string? inspectPath = null;
         bool restoreReplace = Array.IndexOf(args, "--restore-replace") >= 0;
         bool restoreAnyDb = Array.IndexOf(args, "--restore-any-db") >= 0;
         // 恢复上限：两个数字都决定「积压多少时拒绝启动」。不给旋钮的话，
@@ -113,6 +114,9 @@ internal static class Program
             if (args[i] == "--mongo-backup-probe") mongoBackupProbe = args[i + 1];
             if (args[i] == "--dump") dumpPath = args[i + 1];
             if (args[i] == "--restore") restorePath = args[i + 1];
+            // 只读体检：恢复是破坏性命令，而「先验证一次」如果只能靠恢复本身，
+            // 那验证就是一次破坏性操作的彩排。这条分支不连目标库。
+            if (args[i] == "--inspect") inspectPath = args[i + 1];
             // --db 是 --restore-db 的别名：README 与运维习惯都用 --db，而 --restore-db 单独存在时
             // 写错的 --db 会被静默忽略、备份仍然打在默认库 apex 上——那是最坏的一种「参数没人报错」。
             if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
@@ -191,6 +195,26 @@ internal static class Program
 
         // 备份 / 恢复：运维入口。这两条分支不建 transport，也不跑自测——
         // 它们要回答的是「弄丢之后能不能回来」，不是「代码对不对」。
+        if (inspectPath is not null)
+        {
+            try
+            {
+                var inspection = await MongoBackup.InspectAsync(inspectPath).ConfigureAwait(false);
+                Console.WriteLine($"[inspect] {inspectPath}");
+                Console.WriteLine($"[inspect] 来源库 {inspection.SourceDatabase} / 导出于 {inspection.DumpedAtUtc:u} / " +
+                                  $"{inspection.Bytes} 字节 / {inspection.Documents} 条文档");
+                foreach (var (collection, documents) in inspection.Collections)
+                    Console.WriteLine($"[inspect]   {collection}：{documents} 条");
+                Console.WriteLine("[inspect] 结构与摘要都对得上。要不要装、装到哪个库，是下一步的决定。");
+                return 0;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException)
+            {
+                Console.Error.WriteLine($"[inspect] 拒绝：{ex.Message}");
+                return 2;
+            }
+        }
+
         if (dumpPath is not null || restorePath is not null)
         {
             if (mongo is null)
@@ -211,7 +235,8 @@ internal static class Program
                     var dump = await MongoBackup.DumpAsync(mongo, backupDb, dumpPath).ConfigureAwait(false);
                     Console.WriteLine($"[backup] {dumpPath}：{dump.Collections} 个集合 / {dump.Documents} 条文档 / " +
                                       $"{dump.Indexes} 个索引 / {dump.Bytes} 字节 / {dump.Elapsed.TotalMilliseconds:F0}ms");
-                    Console.WriteLine("[backup] 备份未验证等同于没有备份：拿这份文件跑一次 --restore 到空库再比对。");
+                    Console.WriteLine($"[backup] 内容摘要 {dump.Sha256}（恢复时逐字节校验）。");
+                    Console.WriteLine("[backup] 备份未验证等同于没有备份：先 --inspect 读一遍，再拿它跑一次 --restore 到空库比对。");
                 }
                 else
                 {
@@ -219,6 +244,9 @@ internal static class Program
                         restoreReplace, restoreAnyDb).ConfigureAwait(false);
                     Console.WriteLine($"[backup] {restorePath} → {restore.Documents} 条文档 / {restore.Indexes} 个索引 / " +
                                       $"{restore.Elapsed.TotalMilliseconds:F0}ms");
+                    if (restore.SafetyDumpPath is not null)
+                        Console.WriteLine($"[backup] 覆盖前已把目标库导出到 {restore.SafetyDumpPath}：" +
+                                          "拿错文件时这是唯一的回退点，确认无误后再删。");
                     Console.WriteLine("[backup] 恢复完成。接下来必须让它真跑起来：起服务看 [timers]/[outbox] 的恢复行，" +
                                       "它们为 0 而库里不空，就说明装错了库或表名不对。");
                 }
