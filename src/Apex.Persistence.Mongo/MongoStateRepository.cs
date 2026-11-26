@@ -154,6 +154,32 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
         return doc is null ? null : new StateEnvelope<TState>(doc.State, doc.Version);
     }
 
+    /// <summary>
+    /// 一次 <c>$in</c> 取完一批。默认的逐条读在好友列表这种 50 人场景里就是 50 次往返，
+    /// 而它们本来就是同一个查询。
+    /// </summary>
+    public async Task<StateEnvelope<TState>?[]> LoadManyAsync(IReadOnlyList<StateKey> keys, CancellationToken ct)
+    {
+        // 空列表不能发：$in [] 仍然是一次网络往返
+        if (keys.Count == 0) return [];
+
+        using var timeout = LinkedTimeout(ct);
+        var ids = new List<string>(keys.Count);
+        foreach (var key in keys) ids.Add(key.Value);
+
+        var found = new Dictionary<string, StateDocument<TState>>(ids.Count, StringComparer.Ordinal);
+        var docs = await _collection
+            .Find(Builders<StateDocument<TState>>.Filter.In(d => d.Id, ids))
+            .ToListAsync(timeout.Token).ConfigureAwait(false);
+        foreach (var doc in docs) found[doc.Id] = doc;
+
+        var results = new StateEnvelope<TState>?[keys.Count];
+        for (int i = 0; i < keys.Count; i++)
+            if (found.TryGetValue(keys[i].Value, out var doc))
+                results[i] = new StateEnvelope<TState>(doc.State, doc.Version);
+        return results;
+    }
+
     public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);

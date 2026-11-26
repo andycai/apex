@@ -47,6 +47,22 @@ public interface IStateRepository<TState> where TState : class, new()
     Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct);
 
     Task DeleteAsync(StateKey key, CancellationToken ct);
+
+    /// <summary>
+    /// 批量读，返回顺序与 <paramref name="keys"/> 一一对应（不存在的位置为 null）。
+    /// <para>
+    /// 默认实现是逐条 <see cref="LoadAsync"/> 并发跑：语义正确，但不减往返次数。
+    /// 仓储能一次取到时覆盖它（Mongo 用 <c>$in</c>）。
+    /// 没有这个入口的后果很具体：50 人的好友列表 = 最多 50 次单文档查询，每次都是一次往返。
+    /// </para>
+    /// </summary>
+    async Task<StateEnvelope<TState>?[]> LoadManyAsync(IReadOnlyList<StateKey> keys, CancellationToken ct)
+    {
+        var results = new StateEnvelope<TState>?[keys.Count];
+        await Task.WhenAll(keys.Select(async (key, index) =>
+            results[index] = await LoadAsync(key, ct).ConfigureAwait(false))).ConfigureAwait(false);
+        return results;
+    }
 }
 
 /// <summary>零依赖默认实现，自测/单机可用；生产换 MongoStateRepository。</summary>
