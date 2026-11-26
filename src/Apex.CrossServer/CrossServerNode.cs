@@ -32,6 +32,18 @@ public sealed class CrossServerOptions
     /// <summary>监听地址。<c>null</c> = <see cref="IPAddress.Loopback"/>：跨服端口默认不出本机。</summary>
     public IPAddress? ListenAddress { get; init; }
 
+    /// <summary>
+    /// 在非环回地址上明文监听前必填的声明。
+    ///
+    /// <para>
+    /// 跨服通道做了逐帧 HMAC（完整性、来源认证、防重放），但<b>没有加密</b>：
+    /// 载荷与 uid 在链路上可读。绑到内网地址的前提是「这一跳不会经过不可信网络」，
+    /// 而那件事代码看不见，只能由部署方承认。
+    /// 注意逐帧密钥与 <see cref="Secret"/> 同源：攻击者拿到密钥就能同时伪造任意节点。
+    /// </para>
+    /// </summary>
+    public bool AllowPlaintextPublicBind { get; init; }
+
     public int MaxFrameSize { get; init; } = FrameCodec.DefaultMaxFrameSize;
 
     /// <summary>握手超时。未认证的连接最多活这么久。</summary>
@@ -127,7 +139,8 @@ public sealed class CrossServerNode : IAsyncDisposable
             options.Port,
             tls: null,
             backlog: options.Backlog,
-            socketBufferBytes: options.SocketBufferBytes);
+            socketBufferBytes: options.SocketBufferBytes,
+            allowPlaintextPublicBind: options.AllowPlaintextPublicBind);
         _transport.Attach(new Sink(this));
     }
 

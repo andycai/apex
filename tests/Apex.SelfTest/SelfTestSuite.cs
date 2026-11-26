@@ -778,6 +778,7 @@ public static partial class SelfTestSuite
         await BattleVerifyAsync();
         await CrossBattleAsync();
         await CrossServerAsync();
+        await PlaintextBindingAsync();
         await DeviceKickAsync();
         await AdminMessagesAsync();
         PartitionContractAsync();

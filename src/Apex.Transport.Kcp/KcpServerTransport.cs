@@ -40,6 +40,7 @@ public sealed class KcpServerTransport : ITransport
 
     private readonly IPEndPoint _endPoint;
     private readonly KcpConfig _config;
+    private readonly bool _allowPlaintextPublicBind;
     private readonly ConcurrentDictionary<int, KcpConnection> _connections = new();
     private readonly object _gate = new();
     private readonly Queue<SendCommand> _sends = new();
@@ -64,10 +65,11 @@ public sealed class KcpServerTransport : ITransport
     /// </summary>
     public int MaxConnections { get; init; } = 1024;
 
-    public KcpServerTransport(IPAddress address, int port, KcpConfig? config = null)
+    public KcpServerTransport(IPAddress address, int port, KcpConfig? config = null, bool allowPlaintextPublicBind = false)
     {
         _endPoint = new IPEndPoint(address, port);
         _config = config ?? DefaultConfig;
+        _allowPlaintextPublicBind = allowPlaintextPublicBind;
         if ((_config.DualMode && address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
             || (!_config.DualMode && address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork))
             throw new ArgumentException("监听地址族必须与 KCP DualMode 配置一致", nameof(address));
@@ -86,6 +88,12 @@ public sealed class KcpServerTransport : ITransport
 
     public Task StartAsync(CancellationToken ct)
     {
+        // KCP 没有任何内建加密（既不是 DTLS 也不是 Noise），非环回监听必须显式承认。
+        PlaintextBinding.EnsureAllowed(
+            _endPoint, encrypted: false, _allowPlaintextPublicBind, "KCP 传输",
+            "KCP 没有内建加密：放到受控内网或加密隧道（WireGuard 等）里，并传 allowPlaintextPublicBind: true；" +
+            "需要公网直连就用 TCP 加 TLS。");
+
         lock (_gate)
         {
             if (_server is not null) throw new InvalidOperationException("KCP 传输已启动");

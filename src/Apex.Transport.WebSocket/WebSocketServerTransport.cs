@@ -30,11 +30,20 @@ public sealed class WebSocketServerTransport : ITransport
     /// <param name="address">监听地址，自测用环回。</param>
     /// <param name="port">端口；传 0 由系统分配，启动后读 <see cref="BoundPort"/>。</param>
     /// <param name="path">握手路径，默认 <c>/ws/</c>；客户端端点形如 <c>ws://127.0.0.1:PORT/ws/</c>。</param>
-    public WebSocketServerTransport(IPAddress address, int port, string path = "/ws/")
+    /// <param name="allowPlaintextPublicBind">
+    /// 在非环回地址上明文监听前必填的声明。WS 这一层永远只有 <c>http://</c>：
+    /// HttpListener 在非 Windows 上不处理 <c>https://</c> 前缀（要靠 http.sys 与证书绑定），
+    /// 所以生产里的 TLS 由前置代理终止，而「前面那跳真的做了 TLS」这件事代码里看不见。
+    /// </param>
+    public WebSocketServerTransport(
+        IPAddress address, int port, string path = "/ws/", bool allowPlaintextPublicBind = false)
     {
         _endPoint = new IPEndPoint(address, port);
         _path = path.EndsWith('/') ? path : path + "/";
+        _allowPlaintextPublicBind = allowPlaintextPublicBind;
     }
+
+    private readonly bool _allowPlaintextPublicBind;
 
     /// <summary>单次握手/接受失败时抛出，供宿主记录；不影响继续接受连接。</summary>
     public event Action<Exception>? AcceptError;
@@ -46,6 +55,12 @@ public sealed class WebSocketServerTransport : ITransport
 
     public Task StartAsync(CancellationToken ct)
     {
+        // 明文 + 非环回 = 生产入口全裸，必须由部署方显式承认。理由见 PlaintextBinding。
+        PlaintextBinding.EnsureAllowed(
+            _endPoint, encrypted: false, _allowPlaintextPublicBind, "WebSocket 传输",
+            "把它放在终止 TLS 的代理后面，并传 allowPlaintextPublicBind: true；" +
+            "示例宿主的自签证书与环回监听是联调配置，不能当生产入口。");
+
         _stopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         // HttpListener 的 Prefixes 不接受端口 0（它要一个能写进 URL 的字面量），

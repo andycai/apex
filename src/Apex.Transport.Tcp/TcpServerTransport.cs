@@ -52,7 +52,7 @@ public sealed class TcpServerTransport : ITransport
     /// 场景用的，不是万能调优，默认不动。
     /// </para>
     /// </param>
-    public TcpServerTransport(IPAddress address, int port, TlsServerOptions? tls = null, int backlog = DefaultBacklog, int socketBufferBytes = 0)
+    public TcpServerTransport(IPAddress address, int port, TlsServerOptions? tls = null, int backlog = DefaultBacklog, int socketBufferBytes = 0, bool allowPlaintextPublicBind = false)
     {
         if (backlog <= 0)
             throw new ArgumentOutOfRangeException(nameof(backlog), backlog, "listen backlog 必须为正数");
@@ -62,10 +62,12 @@ public sealed class TcpServerTransport : ITransport
         _tls = tls;
         _backlog = backlog;
         _socketBufferBytes = socketBufferBytes;
+        _allowPlaintextPublicBind = allowPlaintextPublicBind;
     }
 
     private readonly int _backlog;
     private readonly int _socketBufferBytes;
+    private readonly bool _allowPlaintextPublicBind;
 
     /// <summary>单次 accept 失败（EMFILE / ECONNABORTED 等）时抛出，供宿主记录；不影响继续接受连接。</summary>
     public event Action<Exception>? AcceptError;
@@ -83,6 +85,12 @@ public sealed class TcpServerTransport : ITransport
 
     public Task StartAsync(CancellationToken ct)
     {
+        // 明文 + 非环回 = 生产入口全裸，必须由部署方显式承认。理由见 PlaintextBinding。
+        PlaintextBinding.EnsureAllowed(
+            _endPoint, _tls is not null, _allowPlaintextPublicBind, "TCP 传输",
+            "给它一个 TlsServerOptions（ServerTls.FromPfx 或 ServerTls.Development）；" +
+            "确实要在可信代理/加密隧道后面接明文，就传 allowPlaintextPublicBind: true。");
+
         _stopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _listener = new TcpListener(_endPoint);
         _listener.Start(_backlog);
