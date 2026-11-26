@@ -20,7 +20,7 @@
   `ScheduleAsync(owner, timerId, dueAt, payload, ct)` / `CancelAsync(owner, timerId, ct)`，外加启动恢复扫描。
   `ScheduleAsync` **返回即已持久化**——「我说了会到」这句话必须撑得住一次 `kill -9`。
 - `TimerOptions`：`TickInterval = 20ms`、`MaxDeliverPerTick = 2000`、`DeliveryTimeout = 5s`、
-  `RecoveryBatchSize = 10_000`、`RecoveryLimit = 1_000_000`、`RetryDelay = 1s`。
+  `RecoveryLimit = 1_000_000`（超限直接拒绝启动，不截断）、`RetryDelay = 1s`。
 - 存储实现：`InMemoryTimerStore`（`Apex.Core/Timers/`）、`Apex.Persistence.Mongo/MongoTimerStore`、
   `Apex.Persistence.MySql/MySqlTimerStore`。
 

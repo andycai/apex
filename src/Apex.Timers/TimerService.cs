@@ -23,12 +23,13 @@ public sealed class TimerOptions
     public TimeSpan DeliveryTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// 启动恢复时一次取多少条。已不用于分页（<see cref="ITimerStore.LoadAllAsync"/> 一次取全），
-    /// 保留字段是为了兼容已有配置。
+    /// 启动恢复的总上限；超过就停并报错，避免一个坏库把内存吃光。
+    /// <para>
+    /// 这里没有「分批装」的旋钮：<see cref="ITimerStore.LoadAllAsync"/> 一次取全，
+    /// 一个真的没有分页能力的加载器上的分批参数，只会让人误以为分批生效了。
+    /// 真有超过这个量的定时器，该改的是加载器，不是一个数字。
+    /// </para>
     /// </summary>
-    public int RecoveryBatchSize { get; init; } = 10_000;
-
-    /// <summary>启动恢复的总上限；超过就停并报错，避免一个坏库把内存吃光。</summary>
     public int RecoveryLimit { get; init; } = 1_000_000;
 
     /// <summary>投递失败（Actor 激活失败、邮箱已关）后的重排延迟。</summary>

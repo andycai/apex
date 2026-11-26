@@ -152,11 +152,16 @@ public static class OutboxRecovery
     /// <summary>
     /// 返回投出去的属主数。**必须在宿主开始接受连接之前调用**——
     /// 晚于它的话，同一个玩家可能先处理了新请求，而旧副作用排在新请求后面恢复。
+    /// <para>
+    /// <paramref name="limit"/> 没有默认值：这个数字决定「积压多少条时拒绝启动」，
+    /// 而它应该由知道自己峰值的人写出来。给一个藏在签名里的 10 万，
+    /// 结果是没人知道这个上限存在，直到某天启动失败而错误信息里出现一个陌生数字。
+    /// </para>
     /// </summary>
     public static async Task<int> ReplayAsync(
         IOutboxStore store,
         ActorSystem actors,
-        int limit = 100_000,
+        int limit,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(store);

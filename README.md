@@ -276,11 +276,47 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
   （`src/Apex.CrossServer`：HMAC 握手 + 幂等键 + 结果回源），但没有自动迁移与所有权转移
 - 服务间内部 RPC：超时/失败语义已有（失败返回 `Error` 不抛、断链立即失败在飞请求），
   熔断与重试退避仍未做；OpenTelemetry 打点已有出口（`Meter` / `ActivitySource` / `/metrics`），接 exporter 需宿主自行装配
+- 备份：装置已有（见[备份与恢复](#备份与恢复)），缺的是**排期与保留策略**——多久跑一次、留几份、
+  恢复点目标（RPO）与恢复时间目标（RTO）写在哪。这几个数字由业务定，不该由这个仓猜
+- MySQL 侧没有 schema 迁移：`MySqlSchema.cs` 全是 `CREATE TABLE IF NOT EXISTS`，
+  改了列不会自动跟上（Mongo 无 schema，`EnsureIndexesAsync` 会补索引）
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
 - 去重：单实例内是内存表（键 `(Uid, ConnectionId, MsgId, RequestId)`，带幂等键时是 `(Uid, MsgId, IdemToken)`）；
   多实例部署时重发落到另一台机器仍会执行两次（详见[多实例部署（当前不支持）](#多实例部署当前不支持)）
 - 观测面已有：`Meter "Apex"` 十余个仪器、`ActivitySource "Apex"`、`/metrics`、`ILogSink`，
   以及 `Error`（程序缺陷）/ `Notice`（预期拒绝）双通道；缺的是把指标接进监控与告警规则
+
+## 备份与恢复
+
+备份只有在「装得回去」时才存在，所以恢复不是一段 shell 历史，而是一条命令：
+
+```bash
+# 导出整库（Canonical Extended JSON，一行一条；末尾写 summary 行表示写完了）
+dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex --dump /backup/apex-$(date +%F).jsonl
+
+# 装回一个空库（默认拒绝非空目标库、拒绝装进另一个库名）
+dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex_restore --restore /backup/apex-2026-11-26.jsonl
+```
+
+`src/Apex.Persistence.Mongo/MongoBackup.cs` 做的是「整库 + 索引」的搬运：
+
+- **没有 summary 行就拒绝恢复**。写完 summary 才算一份完整的备份，中途崩溃留下的是没有 summary 的文件——
+  把半个备份装回生产库，比没有备份更糟。
+- **默认不覆盖非空库**，也不接受「文件来自另一个库名」。这两个默认值是针对最贵的两种误操作：
+  误恢复把在线数据退回一周前、以及把 A 库的备份装进 B 库。
+- **逐集合核对条数、重建索引**。少了索引的恢复不会立刻报错，只会在两周后表现为「归档查询突然变慢」。
+- **版本号跟着走**（`Version` 在文档里），所以恢复后的第一次写入仍受乐观锁保护，不会静默覆盖。
+
+演练不是可选项：`./scripts/verify_mongo.sh` 每次都会跑一遍
+「导出 → 装到新库 → 逐文档逐字节比对 → 在恢复出来的数据上继续做一次乐观锁写入 → 反向验证截断/错库/未知格式都被拒」，
+并把备份与恢复的条数、耗时打在输出里（RTO 应该是观测值，不是猜的数字）。
+
+恢复之后必须让它真跑起来：起服务看 `[timers]` / `[outbox]` 两行恢复计数。
+它们为 0 而库里不空，说明装错了库或集合名不对。
+
+两个恢复上限（`--timer-recovery-limit` / `--outbox-recovery-limit`）**超限即拒绝启动，不截断**：
+静默丢掉超出部分等于永久丢定时器和副作用，而返回值上看不出来。启动日志会先打出两个上限，
+所以撞上限时的异常信息里那个数字不会陌生。
 
 ## 多实例部署（当前不支持）
 

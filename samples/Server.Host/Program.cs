@@ -60,6 +60,10 @@ internal static class Program
         string? backupDb = null;
         bool restoreReplace = Array.IndexOf(args, "--restore-replace") >= 0;
         bool restoreAnyDb = Array.IndexOf(args, "--restore-any-db") >= 0;
+        // 恢复上限：两个数字都决定「积压多少时拒绝启动」。不给旋钮的话，
+        // 拒绝信息里的「调大上限」就是一句空话——值写在示例宿主的代码里，运维改不到。
+        int timerRecoveryLimit = 1_000_000;
+        int outboxRecoveryLimit = 100_000;
         string? mysqlProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
@@ -88,7 +92,9 @@ internal static class Program
             if (args[i] == "--mongo-backup-probe") mongoBackupProbe = args[i + 1];
             if (args[i] == "--dump") dumpPath = args[i + 1];
             if (args[i] == "--restore") restorePath = args[i + 1];
-            if (args[i] == "--db") backupDb = args[i + 1];
+            if (args[i] == "--restore-db") backupDb = args[i + 1];
+            if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = int.Parse(args[i + 1]);
+            if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = int.Parse(args[i + 1]);
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -406,13 +412,33 @@ internal static class Program
         timers = new TimerService(
             (owner, message, ct) => server.Actors!.TellAsync(owner, message, ct).AsTask(),
             timerStore,
-            options.Clock);
+            options.Clock,
+            new TimerOptions { RecoveryLimit = timerRecoveryLimit });
         timers.Error += ex => Console.WriteLine($"[timer-error] {ex.GetType().Name}: {ex.Message}");
-        await timers.RecoverAsync().ConfigureAwait(false);
-        // 恢复必须在开门之前，理由与定时器相同：晚于它，同一个玩家可能先处理了新请求，
-        // 而上一轮没投完的副作用排在新请求后面。
-        int outboxRecovered = await OutboxRecovery.ReplayAsync(outboxStore, server.Actors!).ConfigureAwait(false);
-        Console.WriteLine($"[outbox] 恢复 {outboxRecovered} 个属主，存储 = {storeName}");
+
+        // 恢复的三个数字都打出来：上限只有出现在启动日志里，才会有人在上限真的被撞到时
+        // 知道那个异常是什么意思（而不是去看代码里的常量）。
+        Console.WriteLine($"[timers] 恢复上限 {timerRecoveryLimit} 条，存储 = {storeName}");
+        Console.WriteLine($"[outbox] 恢复上限 {outboxRecoveryLimit} 笔，存储 = {storeName}");
+        try
+        {
+            await timers.RecoverAsync().ConfigureAwait(false);
+            // 恢复必须在开门之前，理由与定时器相同：晚于它，同一个玩家可能先处理了新请求，
+            // 而上一轮没投完的副作用排在新请求后面。
+            int outboxRecovered = await OutboxRecovery.ReplayAsync(outboxStore, server.Actors!, outboxRecoveryLimit)
+                .ConfigureAwait(false);
+            Console.WriteLine($"[outbox] 恢复 {outboxRecovered} 个属主，存储 = {storeName}");
+        }
+        catch (InvalidOperationException ex)
+        {
+            // 恢复拒绕启动是一个正确的决定，但它的出口必须是人话：
+            // 宏大的堆栈不会告诉你该改哪个参数，也不会告诉你「不要为此把上限调大」。
+            Console.Error.WriteLine($"[recover] 拒绝启动：{ex.Message}");
+            Console.Error.WriteLine("[recover] 先查清为什么积压（投递失败、下游不可用、上一个进程没跑完），" +
+                                    "确认是正常峰值再调 --timer-recovery-limit / --outbox-recovery-limit。");
+            await transport.DisposeAsync().ConfigureAwait(false);
+            return 2;
+        }
         Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {storeName}");
         // 没配审计时要说出来：否则上线后第一个「谁封的」问题就无人可答。
         Console.WriteLine(mongoAudit is not null
