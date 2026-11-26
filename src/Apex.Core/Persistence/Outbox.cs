@@ -146,33 +146,49 @@ public sealed class InMemoryOutboxStore : IOutboxStore
 /// </summary>
 public sealed record OutboxReplay(IReadOnlyList<OutboxOp> Ops);
 
+/// <summary>一次启动恢复的结果。两个数要一起看：只有 <see cref="Owners"/> 说明不了集群形状。</summary>
+/// <param name="Owners">实际投出去的属主数。</param>
+/// <param name="Skipped">因为不归本节点而留在库里的 pending 条数。</param>
+public readonly record struct OutboxReplayResult(int Owners, int Skipped);
+
 /// <summary>启动恢复：把 pending 记录按属主投回各自的 Actor。</summary>
 public static class OutboxRecovery
 {
     /// <summary>
-    /// 返回投出去的属主数。**必须在宿主开始接受连接之前调用**——
+    /// 返回实际投出的属主数与隔过的条数。**必须在宿主开始接受连接之前调用**——
     /// 晚于它的话，同一个玩家可能先处理了新请求，而旧副作用排在新请求后面恢复。
     /// <para>
     /// <paramref name="limit"/> 没有默认值：这个数字决定「积压多少条时拒绝启动」，
     /// 而它应该由知道自己峰值的人写出来。给一个藏在签名里的 10 万，
     /// 结果是没人知道这个上限存在，直到某天启动失败而错误信息里出现一个陌生数字。
     /// </para>
+    /// <para>
+    /// <paramref name="isLocal"/> 为 null 时全部属主都投（单机部署）。非 null 时不归本节点的
+    /// pending 会被跳过且**保留在库里**——副作用不是定时器，删掉它等于永久丢一次发奖。
+    /// </para>
     /// </summary>
-    public static async Task<int> ReplayAsync(
+    public static async Task<OutboxReplayResult> ReplayAsync(
         IOutboxStore store,
         ActorSystem actors,
         int limit,
+        Func<ActorId, bool>? isLocal = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(actors);
 
         var pending = await store.LoadPendingAsync(limit, ct).ConfigureAwait(false);
-        if (pending.Count == 0) return 0;
+        if (pending.Count == 0) return new OutboxReplayResult(0, 0);
 
         var byOwner = new Dictionary<ActorId, List<OutboxOp>>();
+        int skipped = 0;
         foreach (var item in pending)
         {
+            if (isLocal is not null && !isLocal(item.Owner))
+            {
+                skipped++;
+                continue;
+            }
             if (!byOwner.TryGetValue(item.Owner, out var list))
                 byOwner[item.Owner] = list = new List<OutboxOp>();
             list.Add(item.Op);
@@ -185,6 +201,6 @@ public static class OutboxRecovery
             delivered++;
         }
 
-        return delivered;
+        return new OutboxReplayResult(delivered, skipped);
     }
 }

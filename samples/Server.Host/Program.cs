@@ -9,6 +9,7 @@ using NextBattle;
 using Apex.Actors;
 using Apex.Demo.Generated;
 using Apex.Diagnostics;
+using Apex.Distribution;
 using Apex.Hosting;
 using Apex.Demo.Proto;
 using Apex.Persistence;
@@ -392,6 +393,11 @@ internal static class Program
                 outbox: outboxStore, outboxSink: ledgerSink),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
+            // 归属判定以前只存在于测试里：PlayerRouter 建得出来，但没有一个真宿主给它传过节点名，
+            // 于是「同一个玩家可能被两台机器写」这条硬约束在实际部署中从来没有被这道闸拦住。
+            // 现在名字来自 proto/topology.json 的生成物——配置写错在编译期就红，不是一个运行时开关。
+            NodeId = Topology.LocalNode,
+            ClusterNodes = Topology.Nodes,
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
             // 串行时一个慢查询会把后面全堵住，而它们之间没有顺序依赖。
             ConcurrentLaneMsgIds = new[]
@@ -421,11 +427,21 @@ internal static class Program
         // 恢复必须在 StartAsync 之前：先让重启前排下的定时器回到时间轮，
         // 再开门接客。反过来的话，连接已经能登录了而老定时器还没装载，
         // 客户端会先看到一个"家里什么都没有"的状态。
+        // 两个维度合起来才是「这个 Actor 归不归我」：kind 归属来自拓扑（粗），uid 归属来自一致性哈希（细）。
+        // 单机部署时两个源都给不出别的答案，所以这条路径的默认行为不变。
+        var placement = new ActorPlacement(
+            new TopologyOwnership(Topology.LocalZone, Topology.ZoneOfKind, Topology.NodeOfKind),
+            server.Ownership);
+
         timers = new TimerService(
             (owner, message, ct) => server.Actors!.TellAsync(owner, message, ct).AsTask(),
             timerStore,
             options.Clock,
-            new TimerOptions { RecoveryLimit = timerRecoveryLimit });
+            new TimerOptions
+            {
+                RecoveryLimit = timerRecoveryLimit,
+                Placement = placement.IsLocal,
+            });
         timers.Error += ex => Console.WriteLine($"[timer-error] {ex.GetType().Name}: {ex.Message}");
 
         // 恢复的三个数字都打出来：上限只有出现在启动日志里，才会有人在上限真的被撞到时
@@ -437,9 +453,13 @@ internal static class Program
             await timers.RecoverAsync().ConfigureAwait(false);
             // 恢复必须在开门之前，理由与定时器相同：晚于它，同一个玩家可能先处理了新请求，
             // 而上一轮没投完的副作用排在新请求后面。
-            int outboxRecovered = await OutboxRecovery.ReplayAsync(outboxStore, server.Actors!, outboxRecoveryLimit)
-                .ConfigureAwait(false);
-            Console.WriteLine($"[outbox] 恢复 {outboxRecovered} 个属主，存储 = {storeName}");
+            var outboxReplay = await OutboxRecovery.ReplayAsync(
+                outboxStore, server.Actors!, outboxRecoveryLimit, placement.IsLocal).ConfigureAwait(false);
+            Console.WriteLine($"[outbox] 恢复 {outboxReplay.Owners} 个属主，存储 = {storeName}");
+            // 隔过多少条必须打出来：它是「这台机器不是那些玩家的主人」的唯一证据。
+            // 不打的话，多节点部署下「恢复 0 个属主」和「库本来就是空的」在日志上一模一样。
+            if (outboxReplay.Skipped > 0)
+                Console.WriteLine($"[outbox] {outboxReplay.Skipped} 笔不归本节点（node={Topology.LocalNode}），留在库里");
         }
         catch (InvalidOperationException ex)
         {
@@ -451,7 +471,10 @@ internal static class Program
             await transport.DisposeAsync().ConfigureAwait(false);
             return 2;
         }
-        Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {storeName}");
+        Console.WriteLine($"[timers] 恢复 {timers.RecoveredCount} 条，存储 = {storeName}"
+                          + (timers.RecoveredSkipped > 0
+                              ? $"，{timers.RecoveredSkipped} 条不归本节点（node={Topology.LocalNode}）"
+                              : string.Empty));
         // 没配审计时要说出来：否则上线后第一个「谁封的」问题就无人可答。
         Console.WriteLine(mongoAudit is not null
             ? "[audit] 落地端 = MongoDB audit_log（只追加）"

@@ -34,6 +34,21 @@ public sealed class TimerOptions
 
     /// <summary>投递失败（Actor 激活失败、邮箱已关）后的重排延迟。</summary>
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// 启动恢复时哪些 Actor 归本节点。null = 全部归本节点（单机部署的默认行为）。
+    /// <para>
+    /// 为什么恢复需要它：定时器存在**共享**的库里，而 <see cref="ITimerStore.LoadAllAsync"/> 取的是全库。
+    /// 两台节点各装一遍，同一个玩家就有两份时间轮、两次投递、两份被激活的 Actor 状态——
+    /// 那不是「重复执行一次」，是两个人同时在写同一份数据。
+    /// </para>
+    /// <para>
+    /// 被跳过的那部分<b>不删除</b>（它属于别的节点），只计入 <see cref="TimerService.RecoveredSkipped"/>。
+    /// 注意它与 <see cref="RecoveryLimit"/> 的相互作用：上限卡的是全库条数，所以一个横跨多节点的库
+    /// 在单节点上的剩余容量比看上去少。这是如实的行为，不是可以调大数字绕过去的 bug。
+    /// </para>
+    /// </summary>
+    public Func<Actors.ActorId, bool>? Placement { get; init; }
 }
 
 /// <summary>
@@ -81,6 +96,7 @@ public sealed class TimerService : ITimerScheduler, IAsyncDisposable
     private long _delivered;
     private long _dispatchErrors;
     private long _recovered;
+    private long _recoveredSkipped;
 
     public TimerService(DeliverHandler deliver, ITimerStore store, IClock clock, TimerOptions? options = null)
     {
@@ -105,6 +121,13 @@ public sealed class TimerService : ITimerScheduler, IAsyncDisposable
     /// <summary>启动恢复时从库里读回的条数。</summary>
     public long RecoveredCount => Interlocked.Read(ref _recovered);
 
+    /// <summary>
+    /// 启动恢复时因为「不归本节点」而留在库里的条数。零表示单机部署（或整个库都归本机）。
+    /// 这个数必须能看见：它与 <see cref="RecoveredCount"/> 加起来才是库里真正有多少条，
+    /// 而「恢复 300 条」在两个节点上意味着两种完全不同的集群状态。
+    /// </summary>
+    public long RecoveredSkipped => Interlocked.Read(ref _recoveredSkipped);
+
     /// <summary>时间轮里当前排定的条数（不等于库里的条数：已到点未取消的仍在库里）。</summary>
     public int ScheduledCount => _wheel.Count;
 
@@ -118,10 +141,20 @@ public sealed class TimerService : ITimerScheduler, IAsyncDisposable
         // 重启后永不触发——兵永远在外面不回来，而兑底查询也只能在玩家自己拉主城时才发现。
         // 超过 RecoveryLimit 会抛而不是截断，宁可直接启动失败也不要静默丢定时器。
         var all = await _store.LoadAllAsync(_options.RecoveryLimit, ct).ConfigureAwait(false);
+        int skipped = 0;
         foreach (var item in all)
+        {
+            // 不归本节点的定时器留在库里：删掉它等于把另一个节点的玩家兵令吃掉了。
+            if (_options.Placement is not null && !_options.Placement(item.Owner))
+            {
+                skipped++;
+                continue;
+            }
             _wheel.Add(item.Owner, item.Timer.TimerId, item.Timer.DueAtUtc, item.Timer.Payload);
+        }
 
-        Interlocked.Add(ref _recovered, all.Count);
+        Interlocked.Add(ref _recovered, all.Count - skipped);
+        Interlocked.Add(ref _recoveredSkipped, skipped);
     }
 
     /// <summary>启动推进循环。恢复必须先做完，否则恢复期间到点的定时器会漏掉一次投递。</summary>
