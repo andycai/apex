@@ -773,6 +773,7 @@ public static partial class SelfTestSuite
         await WaitCycleAsync();
         await IdempotencyLedgerAsync();
         await CrossBackoffAsync();
+        NodeTableAsync();
         await PushAsync();
         await DistributionAsync();
         await IdemTokenAsync();
