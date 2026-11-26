@@ -19,6 +19,20 @@ public interface IActor
     ActorId Id { get; }
     DateTime LastActiveUtc { get; }
     ValueTask TellAsync(object message, CancellationToken ct);
+
+    /// <summary>
+    /// 非阻塞投递：能立刻放进邮箱返回 true，放不进（邮箱满）返回 false，<b>永不等待</b>。
+    /// <para>
+    /// 存在的理由是「等待会传染」：定时器、广播、其他 Actor 的消息循环一旦走
+    /// <see cref="TellAsync"/>，一个卡住的 Actor 就能让上游全部排队。这里的返回值把
+    /// 「现在送不进去」交回给调用方，由它决定重试间隔——at-least-once 由调用方保证。
+    /// </para>
+    /// <para>
+    /// 默认实现返回 false：只实现 <see cref="IActor"/> 的最小替身（测试里的假 Actor）
+    /// 不必为此多写一行；但它一旦被定时器投递到，就会表现为「永远重试」。
+    /// </para>
+    /// </summary>
+    bool TryTell(object message) => false;
     ValueTask<TResp> AskAsync<TResp>(object message, TimeSpan? timeout = null, CancellationToken ct = default);
     Task StopAsync();
 
@@ -738,6 +752,25 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         catch (ChannelClosedException)
         {
             throw new ObjectDisposedException($"Actor {Id} 已停止");
+        }
+    }
+
+    /// <summary>
+    /// 非阻塞投递。与 <see cref="TellAsync"/> 的唯一差别是「邮箱满怎么办」：这里直接返回 false，
+    /// 不排队等。激活失败 / 提交失败的实例一律返回 false——它们的内存状态已被判为不可信，
+    /// 再往里塞消息只会让一个废掉的实例看起来还在干活。
+    /// </summary>
+    public bool TryTell(object message)
+    {
+        if (ActivationError is not null || CommitError is not null) return false;
+        RecordMailboxDepth();
+        try
+        {
+            return _mailbox.Writer.TryWrite(new TellItem(message));
+        }
+        catch (ChannelClosedException)
+        {
+            return false;
         }
     }
 

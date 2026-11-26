@@ -156,7 +156,7 @@ internal static class SelfTestPlacement
 
         var delivered = new List<ActorId>();
         var timers = new TimerService(
-            (owner, message, ct) => { lock (delivered) delivered.Add(owner); return Task.CompletedTask; },
+            (owner, message) => { lock (delivered) delivered.Add(owner); return true; },
             store, clock,
             new TimerOptions
             {

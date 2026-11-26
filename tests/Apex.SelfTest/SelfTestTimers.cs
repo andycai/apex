@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Apex.Actors;
 using Apex.Persistence;
 using Apex.Time;
@@ -17,6 +18,94 @@ public static partial class SelfTestSuite
         await TimerStoreAsync().ConfigureAwait(false);
         await ActorTimerRoutingAsync().ConfigureAwait(false);
         await TimerRecoveryAsync().ConfigureAwait(false);
+        await NonBlockingDeliveryAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 定时器投递不得成为「等待链」的一环。
+    ///
+    /// 旧实现：tick 里收集到期项 → SemaphoreSlim(64) → await Task.WhenAll(投递)。
+    /// 邮箱满的 Actor 会让投递 await 到有空位，于是 2000 条同时到期、64 并发、每条等 5s 超时，
+    /// 一个 tick 就要 156s，期间全服定时器停摆，而停摆期间到期的又堆进同一批。
+    ///
+    /// 新契约：DeliverHandler 同步返回 bool，投不进去就重排（DeferredCount），tick 永不等待。
+    /// </summary>
+    private static async Task NonBlockingDeliveryAsync()
+    {
+        var clock = SystemClock.Instance;
+        var blocked = ActorId.Player(9905);
+        var healthy = ActorId.Player(9906);
+        var gate = new TaskCompletionSource();
+
+        await using var actors = new ActorSystem(
+            (id, c) => id == blocked
+                ? new BlockedProbeActor(id, new InMemoryStateRepository<PlayerState>(), c, gate.Task)
+                : new TimerProbeActor(id, new InMemoryStateRepository<PlayerState>(), c),
+            clock: clock);
+
+        // 容量 1 的邮箱：一条在 handler 里堵着，一条占满队列。
+        // 这里刻意用普通消息而不是 TimerFired：TimerFired 归 OnTimerAsync 管，两者都要堵住才有意义。
+        await actors.TellAsync(blocked, "hold", CancellationToken.None).ConfigureAwait(false);
+        await actors.TellAsync(blocked, "hold", CancellationToken.None).ConfigureAwait(false);
+        await Task.Delay(50).ConfigureAwait(false);
+
+        var probe = Stopwatch.StartNew();
+        bool accepted = actors.TryTell(blocked, "hold");
+        probe.Stop();
+        Check("[88] 邮箱满时 TryTell 返回 false", !accepted);
+        Check($"[88] 邮箱满时 TryTell 立刻返回而不是等空位（实测 {probe.ElapsedMilliseconds}ms）", probe.ElapsedMilliseconds < 100);
+
+        // 201 条同一 tick 到期：200 条投给满邮箱 Actor，1 条给健康 Actor。
+        // 旧实现下健康那条要排在 200 条 await 之后；新实现下它跟它们同一个 tick 完成。
+        var store = new InMemoryTimerStore();
+        var due = clock.UtcNow;
+        var timers = new TimerService(
+            (id, msg) => actors.TryTell(id, msg), store, clock,
+            new TimerOptions { TickInterval = TimeSpan.FromMilliseconds(20) });
+
+        for (int i = 0; i < 200; i++)
+            await timers.ScheduleAsync(blocked, "t" + i, due, "", CancellationToken.None).ConfigureAwait(false);
+        await timers.ScheduleAsync(healthy, "march", due, "troop=1", CancellationToken.None).ConfigureAwait(false);
+
+        // 先激活健康 Actor：否则「激活」会落在定时器投递之后，查询先于事件到达。
+        await actors.AskAsync<string>(healthy, new TimerProbeQuery(), TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+
+        var elapsed = Stopwatch.StartNew();
+        _ = timers.RunAsync();
+
+        string seen = "";
+        while (seen.Length == 0 && elapsed.ElapsedMilliseconds < 2000)
+        {
+            await Task.Delay(20).ConfigureAwait(false);
+            seen = await actors.AskAsync<string>(healthy, new TimerProbeQuery(), TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+        }
+        elapsed.Stop();
+
+        Check($"[88] 满邮箱 Actor 的定时器不拖住其他 Actor 的定时器（实测 {elapsed.ElapsedMilliseconds}ms）", elapsed.ElapsedMilliseconds < 500);
+        CheckEq("[88] 健康 Actor 的定时器照常到账", seen, "march:troop=1");
+        Check($"[88] 投不进去的定时器计入 DeferredCount 而不是静默丢失（实测 {timers.DeferredCount}）", timers.DeferredCount >= 198);
+
+        gate.SetResult();
+        await timers.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>handler 一直堵在 <c>gate</c> 上，用来造出「邮箱满」的现场。</summary>
+    private sealed class BlockedProbeActor : ActorBase<PlayerState>
+    {
+        private readonly Task _gate;
+
+        public BlockedProbeActor(ActorId id, IStateRepository<PlayerState> repository, IClock clock, Task gate)
+            : base(id, repository, clock, mailboxCapacity: 1)
+            => _gate = gate;
+
+        protected override async ValueTask<object?> HandleAsync(object message, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+
+        protected override async ValueTask OnTimerAsync(TimerFired fired, CancellationToken ct)
+            => await _gate.WaitAsync(ct).ConfigureAwait(false);
     }
 
     private static Task TimingWheelAsync()
@@ -150,13 +239,13 @@ public static partial class SelfTestSuite
         var due = clock.UtcNow.AddMinutes(2);
 
         // 第一个实例排下去（此时库里与时间轮各有一份）
-        var first = new TimerService((_, _, _) => Task.CompletedTask, store, clock);
+        var first = new TimerService((_, _) => true, store, clock);
         await first.ScheduleAsync(owner, "march", due, "troop=3", CancellationToken.None).ConfigureAwait(false);
         await first.CancelAsync(owner, "keep", CancellationToken.None).ConfigureAwait(false);
         await first.DisposeAsync().ConfigureAwait(false);
 
         // 模拟重启：内存里的时间轮全丢，只剩库。恢复后必须补回来。
-        var second = new TimerService((_, _, _) => Task.CompletedTask, store, clock);
+        var second = new TimerService((_, _) => true, store, clock);
         await second.RecoverAsync().ConfigureAwait(false);
         CheckEq("[69] 重启后从存储恢复定时器", second.RecoveredCount, 1);
         CheckEq("[69] 恢复进时间轮后可调度", second.ScheduledCount, 1);

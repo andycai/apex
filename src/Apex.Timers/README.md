@@ -16,11 +16,15 @@
 
 ## 对外契约
 
-- `new TimerService(IClock, ITimerStore, TimerOptions?)` → 实现 `ITimerScheduler`：
+- `new TimerService(DeliverHandler, ITimerStore, IClock, TimerOptions?)` → 实现 `ITimerScheduler`：
   `ScheduleAsync(owner, timerId, dueAt, payload, ct)` / `CancelAsync(owner, timerId, ct)`，外加启动恢复扫描。
   `ScheduleAsync` **返回即已持久化**——「我说了会到」这句话必须撑得住一次 `kill -9`。
-- `TimerOptions`：`TickInterval = 20ms`、`MaxDeliverPerTick = 2000`、`DeliveryTimeout = 5s`、
+- `TimerOptions`：`TickInterval = 20ms`、`MaxDeliverPerTick = 2000`、
   `RecoveryLimit = 1_000_000`（超限直接拒绝启动，不截断）、`RetryDelay = 1s`。
+- `DeliverHandler` 是**同步非阻塞**的 `bool (ActorId, object)`：`true` = 已入队，
+  `false` = 现在送不进去（邮箱满 / Actor 忙），投递方按 `RetryDelay` 重排重试。
+  宿主通常直接传 `(id, msg) => actors.TryTell(id, msg)`。
+  投递不在 tick 里等待——卡住的 Actor 拖不住时间轮，`DeferredCount` 是这条重试路径的计数器。
 - 存储实现：`InMemoryTimerStore`（`Apex.Core/Timers/`）、`Apex.Persistence.Mongo/MongoTimerStore`、
   `Apex.Persistence.MySql/MySqlTimerStore`。
 

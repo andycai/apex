@@ -482,7 +482,7 @@ internal static class Program
         }
 
         timers = new TimerService(
-            (owner, message, ct) => server.Actors!.TellAsync(owner, message, ct).AsTask(),
+            (owner, message) => server.Actors!.TryTell(owner, message),
             timerStore,
             options.Clock,
             new TimerOptions

@@ -103,6 +103,47 @@ public sealed class ActorSystem : IAsyncDisposable
     public async ValueTask TellAsync(ActorId id, object message, CancellationToken ct = default)
         => await RunAsync<bool>(id, message, null, isAsk: false, ct).ConfigureAwait(false);
 
+    /// <summary>
+    /// 非阻塞投递：返回 false 表示「现在送不进去」（未激活且容器已满 / 准入忙碌 / 邮箱满），
+    /// 调用方负责重试。与 <see cref="TellAsync"/> 的差别只有「不等待」这一件事。
+    /// <para>
+    /// 它会同步创建未激活的槽位（否则「离线玩家的定时器」永远没机会唤醒 Actor），
+    /// 但<b>不会在这里退休空闲实例</b>：退休要 <c>await StopAsync</c>（得先落库），
+    /// 那会把这个本意非阻塞的入口变回阻塞的。容器满时返回 false，等清理器腾出位置后重试。
+    /// </para>
+    /// </summary>
+    public bool TryTell(ActorId id, object message)
+    {
+        if (_stopping || _disposed) return false;
+
+        Slot? slot;
+        lock (_admission)
+        {
+            if (_stopping || _disposed) return false;
+            if (!_actors.TryGetValue(id, out slot!))
+            {
+                if (_maxActors > 0 && _actors.Count >= _maxActors) return false;
+                slot = _actors.GetOrAdd(id, new Slot(() => Track(_factory(id, _clock))));
+            }
+        }
+
+        // 准入门只在「正在被别人准入」的那几微秒里抢不到；抢不到就算了，不是失败。
+        if (!slot.Gate.Wait(0)) return false;
+        IActor actor;
+        try
+        {
+            lock (_admission)
+            {
+                if (_stopping || _disposed) return false;
+                if (!_actors.TryGetValue(id, out var current) || !ReferenceEquals(current, slot)) return false;
+            }
+            actor = slot.Actor.Value;
+        }
+        finally { slot.Gate.Release(); }
+
+        return actor.TryTell(message);
+    }
+
     public ValueTask<TResp> AskAsync<TResp>(
         ActorId id, object message, TimeSpan? timeout = null, CancellationToken ct = default)
         => RunAsync<TResp>(id, message, timeout, isAsk: true, ct);

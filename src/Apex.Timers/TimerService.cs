@@ -19,9 +19,6 @@ public sealed class TimerOptions
     /// </summary>
     public int MaxDeliverPerTick { get; init; } = 2000;
 
-    /// <summary>投递进邮箱的等待上限。超时不算失败（消息可能已入队），只记一次 Notice。</summary>
-    public TimeSpan DeliveryTimeout { get; init; } = TimeSpan.FromSeconds(5);
-
     /// <summary>
     /// 启动恢复的总上限；超过就停并报错，避免一个坏库把内存吃光。
     /// <para>
@@ -76,14 +73,21 @@ public sealed class TimerOptions
 public sealed class TimerService : ITimerScheduler, IAsyncDisposable
 {
     /// <summary>
-    /// 把「到点」变成一件事投进 Actor 邮箱。
+    /// 把「到点」变成一件事投进 Actor 邮箱。<b>必须同步返回、必须不等待</b>：
+    /// 返回 <c>true</c> = 已入队，<c>false</c> = 现在送不进去（邮箱满 / Actor 忙 / 容器满），
+    /// 由 <see cref="TimerService"/> 按 <see cref="TimerOptions.RetryDelay"/> 重排重试。
     ///
+    /// <para>
+    /// 为什么不允许等待：投递一旦会等，一个卡住的 Actor 就能顺着投递链传染——
+    /// 定时器 tick 被拖住、后面所有人的定时器一起迟到。这条约束写进委托签名，比写进注释有用。
+    /// </para>
+    /// <para>
     /// 用委托而不是直接持有 <see cref="ActorSystem"/>：<c>ActorSystem</c> 的工厂要造出业务 Actor，
     /// 而业务 Actor 需要 <see cref="ITimerScheduler"/> 才能排定时器——直接依赖会成环。
-    /// 委托让宿主能用「先声明后赋值」的顺序装配：
-    /// <c>var timers = new TimerService(store, clock, (id, msg, ct) => actors!.TellAsync(id, msg, ct));</c>
+    /// 装配顺序：<c>var timers = new TimerService((id, msg) => actors!.TryTell(id, msg), store, clock);</c>
+    /// </para>
     /// </summary>
-    public delegate Task DeliverHandler(ActorId owner, object message, CancellationToken ct);
+    public delegate bool DeliverHandler(ActorId owner, object message);
 
     private readonly DeliverHandler _deliver;
     private readonly ITimerStore _store;
@@ -94,6 +98,7 @@ public sealed class TimerService : ITimerScheduler, IAsyncDisposable
     private Task? _loop;
 
     private long _delivered;
+    private long _deferred;
     private long _dispatchErrors;
     private long _recovered;
     private long _recoveredSkipped;
@@ -117,6 +122,13 @@ public sealed class TimerService : ITimerScheduler, IAsyncDisposable
 
     /// <summary>投递失败次数（累计）。持续非零说明有 Actor 一直激活不了。</summary>
     public long DispatchErrors => Interlocked.Read(ref _dispatchErrors);
+
+    /// <summary>
+    /// 因为「送不进去」而重排的条数（累计）。持续上涨说明某些 Actor 的邮箱长期是满的，
+    /// 定时器在按 <see cref="TimerOptions.RetryDelay"/> 往后挪——业务上表现为「这个人的定时器总是慢一点」。
+    /// 这是过载信号，不是错误：丢弃才是错误。
+    /// </summary>
+    public long DeferredCount => Interlocked.Read(ref _deferred);
 
     /// <summary>启动恢复时从库里读回的条数。</summary>
     public long RecoveredCount => Interlocked.Read(ref _recovered);
@@ -169,76 +181,64 @@ public sealed class TimerService : ITimerScheduler, IAsyncDisposable
     {
         var ct = _stop.Token;
         using var timer = new PeriodicTimer(_options.TickInterval);
-        var due = new List<(ActorId Owner, string TimerId, string Payload)>(_options.MaxDeliverPerTick);
 
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                due.Clear();
-                int fired;
                 try
                 {
-                    fired = _wheel.Advance(
-                        _clock.UtcNow,
-                        (owner, timerId, payload) => due.Add((owner, timerId, payload)),
-                        _options.MaxDeliverPerTick);
+                    // 投递在 Advance 的回调里同步做完：一次 tick 的成本 = 到期条数 × 一次非阻塞入队，
+                    // 与 Actor 的处理速度无关。以前这里是「收进 List → 64 并发 → Task.WhenAll」：
+                    // 2000 条同时到期 + 邮箱都满 = 2000/64×5s ≈ 156s，期间全服定时器停摆，
+                    // 而停摆期间到期的那批又堆到同一 tick 里，放大成更长的停摆。
+                    _wheel.Advance(_clock.UtcNow, DeliverOne, _options.MaxDeliverPerTick);
                 }
                 catch (Exception ex)
                 {
                     Error?.Invoke(ex);
-                    continue;
                 }
-
-                if (fired == 0) continue;
-                await DispatchAsync(due, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { }
     }
 
-    private async Task DispatchAsync(List<(ActorId Owner, string TimerId, string Payload)> due, CancellationToken ct)
+    /// <summary>
+    /// 投递一条（在时间轮回调里同步执行）。
+    /// <para>
+    /// 不在这里删库：删除是业务的动作（结算成功后 <see cref="CancelAsync"/>）。
+    /// 这里删的话，「已投递但还没处理」那一刻崩进程就永久丢了这条事件。
+    /// </para>
+    /// </summary>
+    private void DeliverOne(ActorId owner, string timerId, string payload)
     {
-        // 并发投递但不无限并发：邮箱满的 Actor 会让 TellAsync 等背压，
-        // 串行投递时一个卡住的 Actor 就把后面所有人的定时器一起拖住。
-        const int Parallelism = 64;
-        using var gate = new SemaphoreSlim(Parallelism, Parallelism);
-        var tasks = new List<Task>(due.Count);
-
-        foreach (var (owner, timerId, payload) in due)
-        {
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            tasks.Add(DeliverOneAsync(owner, timerId, payload, gate, ct));
-        }
-
-        await Task.WhenAll(tasks).ConfigureAwait(false);
-    }
-
-    private async Task DeliverOneAsync(
-        ActorId owner, string timerId, string payload, SemaphoreSlim gate, CancellationToken ct)
-    {
+        bool accepted;
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(_options.DeliveryTimeout);
-
-            // 不在这里删库：删除是业务的动作（结算成功后 CancelAsync）。
-            // 这里删的话，「已投递但还没处理」那一刻崩进程就永久丢了这条事件。
-            await _deliver(owner, new TimerFired(timerId, payload), cts.Token).ConfigureAwait(false);
-            Interlocked.Increment(ref _delivered);
+            accepted = _deliver(owner, new TimerFired(timerId, payload));
         }
         catch (Exception ex)
         {
             Interlocked.Increment(ref _dispatchErrors);
             Error?.Invoke(ex);
-            // 投递失败（Actor 激活失败 / 邮箱已关）→ 重排，别让这条事件凭空消失。
-            _wheel.Add(owner, timerId, _clock.UtcNow.UtcDateTime + _options.RetryDelay, payload);
+            Requeue(owner, timerId, payload);
+            return;
         }
-        finally
+
+        if (accepted)
         {
-            gate.Release();
+            Interlocked.Increment(ref _delivered);
+            return;
         }
+
+        // 送不进去不是失败：邮箱满、Actor 正忙、容器到上限都走这条。
+        // 重排而不是丢弃——定时器一丢，玩家看到的是「兵出去了不回来」，而且没有日志。
+        Interlocked.Increment(ref _deferred);
+        Requeue(owner, timerId, payload);
     }
+
+    private void Requeue(ActorId owner, string timerId, string payload)
+        => _wheel.Add(owner, timerId, _clock.UtcNow.UtcDateTime + _options.RetryDelay, payload);
 
     public async ValueTask ScheduleAsync(
         ActorId owner, string timerId, DateTimeOffset dueAt, string payload, CancellationToken ct)
