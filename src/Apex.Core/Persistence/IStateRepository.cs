@@ -49,6 +49,19 @@ public interface IStateRepository<TState> where TState : class, new()
     Task DeleteAsync(StateKey key, CancellationToken ct);
 
     /// <summary>
+    /// 这份状态在存储侧大约占多少字节；实现不知道就返回 -1（默认）。
+    /// <para>
+    /// 存在的理由：查「谁在涨内存」时，聚合指标只能给出总量，<see cref="Apex.Actors.ActorSnapshot"/>
+    /// 给出排序，但「这个 Actor 到底背了多少数据」只有存储层知道——它才是那个真正序列化过的人。
+    /// </para>
+    /// <para>
+    /// <b>不要在热路径上调用</b>：真序列化的实现（Mongo / MySQL）每次都会分配一份完整字节数组。
+    /// 它唯一的消费者是诊断端点，按需、限量地调。
+    /// </para>
+    /// </summary>
+    int EstimateBytes(StateKey key, TState state) => -1;
+
+    /// <summary>
     /// 批量读，返回顺序与 <paramref name="keys"/> 一一对应（不存在的位置为 null）。
     /// <para>
     /// 默认实现是逐条 <see cref="LoadAsync"/> 并发跑：语义正确，但不减往返次数。
@@ -103,6 +116,10 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
             : JsonSerializer.Deserialize(entry.Bytes, TypeInfo);
         return Task.FromResult<StateEnvelope<TState>?>(state is null ? null : new(state, entry.Version));
     }
+
+    /// <summary>内存仓储免费：它本来就存着序列化后的字节，直接读长度即可。</summary>
+    public int EstimateBytes(StateKey key, TState state)
+        => _store.TryGetValue(key.Value, out var entry) ? entry.Bytes.Length : -1;
 
     public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
     {

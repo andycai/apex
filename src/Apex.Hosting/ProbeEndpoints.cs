@@ -224,6 +224,7 @@ public static class HealthProbe
               .Append(",\"key\":\"").Append(Escape(a.Id.Key)).Append('"')
               .Append(",\"users\":").Append(a.Users)
               .Append(",\"mailbox\":").Append(a.MailboxDepth)
+              .Append(",\"stateBytes\":").Append(a.StateBytes)
               .Append(",\"inFlightMs\":").Append(a.InFlightMs);
             if (a.InFlightMessage is { } msg)
                 sb.Append(",\"message\":\"").Append(Escape(msg)).Append('"');

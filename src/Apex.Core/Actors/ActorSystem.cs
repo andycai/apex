@@ -74,7 +74,7 @@ public sealed class ActorSystem : IAsyncDisposable
             // 没实例化的槽没有邮箱也没有在途消息，只报「有人在等它」这一个事实。
             if (!slot.Actor.IsValueCreated)
             {
-                rows.Add(new ActorSnapshot(pair.Key, Volatile.Read(ref slot.Users), -1, 0, null, null, null));
+                rows.Add(new ActorSnapshot(pair.Key, Volatile.Read(ref slot.Users), -1, -1, 0, null, null, null));
                 continue;
             }
 
@@ -86,6 +86,8 @@ public sealed class ActorSystem : IAsyncDisposable
                 pair.Key,
                 Volatile.Read(ref slot.Users),
                 actor.MailboxDepth,
+                // 只有真序列化的实现才会在这里付一次分配；InMemory 读的是已有字节。
+                actor.StateBytes,
                 inFlightMs,
                 actor.InFlightMessage,
                 actor.ActivationError?.Message,
@@ -508,6 +510,7 @@ public sealed class ActorSystem : IAsyncDisposable
 /// <param name="Id">Actor 标识。</param>
 /// <param name="Users">此刻有多少调用者握着它的准入闸（>0 说明有人在排队进来）。</param>
 /// <param name="MailboxDepth">邮箱积压条数；-1 = 该实现不报。</param>
+/// <param name="StateBytes">状态在存储侧的字节数；-1 = 该实现不报（Mongo/MySQL 每次都要序列化一遍）。</param>
 /// <param name="InFlightMs">正在处理的那条消息已经跑了多久，0 = 空闲。</param>
 /// <param name="InFlightMessage">正在处理的消息类型名。</param>
 /// <param name="ActivationError">激活失败根因，非 null 说明这个实例已废。</param>
@@ -516,6 +519,7 @@ public readonly record struct ActorSnapshot(
     ActorId Id,
     int Users,
     int MailboxDepth,
+    int StateBytes,
     long InFlightMs,
     string? InFlightMessage,
     string? ActivationError,

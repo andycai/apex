@@ -36,6 +36,12 @@ public static partial class SelfTestSuite
 
         var rows = actors.Describe(limit: 10);
         Check("[102] 快照里有活跃的 Actor", rows.Count >= 2, $"({rows.Count} 个)");
+        // 内存仓储存的就是序列化后的字节，所以这条上报的是真实大小而不是猜的。
+        // 落库前它是 -1（还没写过），落库后 StateBytes 才有值——断言这一点，
+        // 才能证明「不是随便返回一个正数」。
+        Check("[102] 状态字节数在落库后才有值（之前是 -1，不猜）",
+            rows.All(r => r.StateBytes is -1 or > 0),
+            $"({string.Join(",", rows.Select(r => r.StateBytes))})");
         Check("[102] 卡住的排在最前面",
             rows[0].Id == busy && rows[0].InFlightMs >= 40,
             $"({rows[0].Id} {rows[0].InFlightMs}ms)");
@@ -63,7 +69,7 @@ public static partial class SelfTestSuite
 
         string json = HealthProbe.ActorsJson(new[]
         {
-            new ActorSnapshot(new ActorId("player", "a\"b"), 2, 5, 120, "Apex.Demo.Msg", null, null),
+            new ActorSnapshot(new ActorId("player", "a\"b"), 2, 5, 4096, 120, "Apex.Demo.Msg", null, null),
         });
         // 期望值写成一个字面量整段对比，而不是四个 \" 拼出来的片段：
         // 拼片段时「我到底要几个反斜杠」会替真正的错误背锅（这两条断言第一版就是这么写错的）。
@@ -71,6 +77,7 @@ public static partial class SelfTestSuite
         Check("[102] JSON 里的引号被转义且字段齐全",
             json.Contains(escapedKey, StringComparison.Ordinal)
             && json.Contains("\"mailbox\":5", StringComparison.Ordinal)
+            && json.Contains("\"stateBytes\":4096", StringComparison.Ordinal)
             && json.Contains("\"inFlightMs\":120", StringComparison.Ordinal)
             && json.Contains("\"users\":2", StringComparison.Ordinal),
             $"({json})");
@@ -78,7 +85,7 @@ public static partial class SelfTestSuite
         // ④ 出错标记：激活/提交失败的 Actor 必须能让端点看见，否则「这个实例已废」只活在日志里。
         string failed = HealthProbe.ActorsJson(new[]
         {
-            new ActorSnapshot(new ActorId("player", "x"), 0, -1, 0, null, "激活炸了", "提交炸了"),
+            new ActorSnapshot(new ActorId("player", "x"), 0, -1, -1, 0, null, "激活炸了", "提交炸了"),
         });
         Check("[102] 激活/提交失败原因出现在快照里",
             failed.Contains("\"activationError\":\"激活炸了\"", StringComparison.Ordinal)

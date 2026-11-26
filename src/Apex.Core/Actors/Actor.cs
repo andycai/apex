@@ -44,6 +44,14 @@ public interface IActor
     string? InFlightMessage => null;
 
     /// <summary>
+    /// 这份状态在存储侧占多少字节；-1 = 不知道（或该实现不报）。
+    /// <para>
+    /// 只在诊断端点里读：真序列化的实现每次调用都会分配一份完整字节数组。
+    /// </para>
+    /// </summary>
+    int StateBytes => -1;
+
+    /// <summary>
     /// 邮箱里排着的消息条数（不含正在处理的那条）。
     /// <para>
     /// 默认返回 -1 表示「这个实现不报」——把「不知道」报成 0 会让诊断端点显示一片健康，
@@ -808,6 +816,20 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     /// （自己记账的版本在 TryWrite 失败、通道关闭、消费异常三条路径上都会漂）。
     /// </summary>
     public int MailboxDepth => _mailbox.Reader.Count;
+
+    /// <summary>
+    /// 状态在存储侧的字节数。激活失败或尚未加载时返回 -1：
+    /// 那时 <see cref="State"/> 还是空的，报 0 会让「谁在占内存」的答案偏向错误的 Actor。
+    /// </summary>
+    public int StateBytes
+    {
+        get
+        {
+            if (ActivationError is not null || CommitError is not null) return -1;
+            try { return _repository.EstimateBytes(StateKey.Of(Id), State); }
+            catch (Exception) { return -1; }   // 诊断不许把服务弄挂
+        }
+    }
 
     public Exception? ActivationError => _activationError;
 
