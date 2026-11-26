@@ -35,5 +35,17 @@ public static partial class SelfTestSuite
         // 解码失败时表不能半途生效：TryDecodeMembership 返回 false 且调用方不会 TryApply
         var table = new NodeTable();
         Check("[96] 坏表不改变现有节点表", table.Version == 0 && !table.TryResolve("x", out _));
+
+        // 节点收到成员表帧：解码 + 版本比较 + 换表，一条路走完
+        var node = new CrossServerNode(new CrossServerOptions
+        {
+            NodeId = "logic-a",
+            Secret = "0123456789abcdef0123456789abcdef",
+        });
+        Check("[96] 节点接受新版本成员表", node.ApplyMembership(bytes) && node.Membership.Version == 7);
+        Check("[96] 节点解析到新表里的节点", node.Membership.TryResolve("logic-b", out var resolved)
+            && resolved.Port == 7002);
+        Check("[96] 节点丢弃重复版本", !node.ApplyMembership(bytes) && node.Membership.Version == 7);
+        Check("[96] 节点丢弃坏帧", !node.ApplyMembership(new byte[] { 1, 2, 3 }));
     }
 }

@@ -128,6 +128,23 @@ public sealed class CrossServerNode : IAsyncDisposable
     private long _frameRejects;
     private int _disposed;
 
+    /// <summary>master 下发的运行期节点表。单节点部署时它一直是空表。</summary>
+    public NodeTable Membership { get; } = new();
+
+    /// <summary>
+    /// 应用一条成员表帧。返回 false 表示丢弃（坏的或旧的），调用方只该记一行日志。
+    /// <para>
+    /// 单独成方法而不是塞在帧分支里：这是唯一需要「解码 + 版本比较 + 换表」的路径，
+    /// 留在 switch 的分支里就只能靠整条链路去验证，而它恰恰是最容易把旧表当新表的地方。
+    /// </para>
+    /// </summary>
+    public bool ApplyMembership(ReadOnlySpan<byte> payload)
+    {
+        if (!CrossServerWire.TryDecodeMembership(payload, out int version, out var entries))
+            return false;
+        return Membership.TryApply(version, entries);
+    }
+
     public CrossServerNode(CrossServerOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
@@ -458,6 +475,15 @@ public sealed class CrossServerNode : IAsyncDisposable
 
     private async Task HandleCallAsync(ConnectionState state, Frame frame)
     {
+        // 成员表走内部号段：它是框架帧，不进业务路由表。（进路由表的表现是
+        // 「没有为消息号 0x20000005 注册处理器」，然后运维以为是自己漏了注册。）
+        if (frame.MsgId == CrossServerWire.MembershipMsgId)
+        {
+            if (!ApplyMembership(frame.Payload.Span))
+                state.Close($"成员表帧被拒（版本不新或载荷损坏），当前 v{Membership.Version}");
+            return;
+        }
+
         if (frame.MsgId != CrossServerWire.CallMsgId)
         {
             // 已认证的对端发来未知帧：可能是版本不一致。断掉比静默丢弃好，
