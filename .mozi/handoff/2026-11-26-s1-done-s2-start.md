@@ -82,3 +82,23 @@
    再 kill B，验证 A 的调用 2s 内返回「退避中」而不是挂住。
 
 判据：`mesh.sh` 两个分支都 exit 0，且 A 的日志里能看到 `[membership] v1`。
+
+## 宿主装配的确切坐标（2026-11-26 探测结果，写代码前已确认）
+
+`CrossServerNode`（src/Apex.CrossServer/CrossServerNode.cs）
+- ctor `CrossServerNode(CrossServerOptions options)`；`public Task StartAsync(CancellationToken ct = default)`（:239）；`public ValueTask DisposeAsync()`（:615）；`public int Port => _transport.BoundPort`（:175）。
+- `CrossServerOptions`（同文件 :17）已确认字段：`NodeId`（默认 "node-1"）、`Secret`、`Port`（:30）、`ListenAddress`（`IPAddress?`，:33）。另有 CallTimeout/ConnectTimeout/HandshakeTimeout/InboxCapacity/Dedupe*/MaxConnections（见 b3 摘要）。
+
+`CrossServerClient`（src/Apex.CrossServer/CrossServerClient.cs）
+- ctor `CrossServerClient(CrossServerOptions options, IEndpointResolver resolver)`（:50）
+- `public ValueTask<CrossServerReply> CallAsync(CrossServerRequest request, CancellationToken ct = default)`（:61）；`LinkCount`（:59）；`ValueTask DisposeAsync()`（:320）。
+- `CrossServerReply` 构造形如 `new CrossServerReply(msgId, ReadOnlyMemory<byte> payload, string? error)`（:164/:302/:311）；判断成功用 `reply.Error is null`。
+- **未确认**：`CrossServerRequest` 的字段名（TargetNode/MsgId/Payload 猜测为 init 属性）。`grep -rln CrossServerRequest src/` 只命中编译产物，源码里的定义还没定位到——写装配前先 `grep -rn "CrossServerRequest" src/Apex.CrossServer/*.cs | grep -v obj`。
+
+`Program.cs` 插入点
+- 参数解析：`:130-142`（`--load*`/`--addr`/`--port`；`Number(name, text)` 与 `PositiveLimit` 在 `:145-154`）。新增 `--node <名>`、`--peers a=127.0.0.1:7001,b=...`、`--master <名>`、`--secret <hex>`。
+- `ServerOptions` 初始化块 `:450-470`（`NodeId = Topology.Nodes.Length > 1 ? Topology.LocalNode : null`、`ClusterNodes`、`ConcurrentLaneMsgIds`）。
+- `var server = new ServerHost(transport, options);` `:489` —— 跨服件应在这之后、`StartAsync` 之前创建，`TryApply(1, …)` 把 `--peers` 灌成初始表。
+- serve 分支 `:672-698`：`using var metrics/health/stats`、`new GameHost(server, new HostOptions{...})` `:689`、`RunUntilShutdownAsync()`。跨服件在这里 Start，并在 `gameHost.RunUntilShutdownAsync()` 之后按 `publisher → client → node` 顺序 `DisposeAsync`（先停推，再断链，最后关监听）。
+
+判据（不变）：`scripts/mesh.sh` 两分支 exit 0 + A 日志有 `[membership] v1`；`verify.sh` 全绿。
