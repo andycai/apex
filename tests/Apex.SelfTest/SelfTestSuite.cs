@@ -769,6 +769,7 @@ public static partial class SelfTestSuite
         await LanesAsync();
         await QuotasAsync();
         await PersistFailuresAsync();
+        await PersistenceResilienceAsync();
         await PushAsync();
         await DistributionAsync();
         await IdemTokenAsync();

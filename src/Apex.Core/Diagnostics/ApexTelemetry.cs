@@ -107,6 +107,16 @@ public static class ApexTelemetry
         Meter.CreateCounter<long>("apex.actor.persist_failures", unit: "{failure}",
             description: "后台落库失败次数（内存状态可能已领先于库，数据正在丢）");
 
+    /// <summary>仓储调用因瞬时故障重试的次数。它突然上涨时，落库延迟与失败率会一起抬头。</summary>
+    public static readonly Counter<long> PersistenceRetries =
+        Meter.CreateCounter<long>("apex.persist.retries", unit: "{retry}",
+            description: "仓储调用遇到瞬时故障后的重试次数");
+
+    /// <summary>熔断窗口内被直接拒绝的仓储调用数（没有发生任何往返）。</summary>
+    public static readonly Counter<long> PersistenceCircuitOpen =
+        Meter.CreateCounter<long>("apex.persist.circuit_open", unit: "{call}",
+            description: "因熔断被快速失败的仓储调用数");
+
     /// <summary>
     /// 被看门狗点名的 Actor 次数（一条消息在一个 Actor 里待超过阈值）。
     /// 正常恒为 0；上升 = 某个 handler 里有同步等待、死循环，或者一次查询慢到 30s 以上。

@@ -307,6 +307,13 @@ internal static class Program
         // 而它在 Actor 提交路径上，表现成「所有经济操作提交失败」。所以建表在装配期做完。
         if (repository is MySqlStateRepository<PlayerState> mySqlStates)
             await mySqlStates.CreateSchemaAsync().ConfigureAwait(false);
+        // 韧性装在真库外面，内存仓储不装：内存仓储的失败是测试注入出来的，
+        // 给它加重试只会让「注入的失败」变成「注入的失败 + 两次退避」。
+        if (mongo is not null || mysqlOptions is not null)
+        {
+            repository = new ResilientStateRepository<PlayerState>(repository);
+            Console.WriteLine("[persist] 重试/退避/熔断已启用：3 次尝试，连续 20 次失败熔断 2s");
+        }
         string storeName = mongo is not null ? "MongoDB" : mysqlOptions is not null ? "MySQL" : "InMemory";
         Console.WriteLine($"storage = {storeName}");
 
