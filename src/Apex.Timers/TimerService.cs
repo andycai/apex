@@ -152,21 +152,49 @@ public sealed class TimerService : ITimerScheduler, IAsyncDisposable
         // 用 LoadAll 而不是「扫已到期的」：只装已到期的会让「停服前刚排的 2 小时行军令」
         // 重启后永不触发——兵永远在外面不回来，而兑底查询也只能在玩家自己拉主城时才发现。
         // 超过 RecoveryLimit 会抛而不是截断，宁可直接启动失败也不要静默丢定时器。
-        var all = await _store.LoadAllAsync(_options.RecoveryLimit, ct).ConfigureAwait(false);
         int skipped = 0;
-        foreach (var item in all)
+        int total = 0;
+
+        // 分页流式恢复（存储支持才走）：一次读回 50 万条会在启动第一秒把整台的 CPU/GC 拖慢，
+        // 而恢复本来就要跑几秒，摊成每页一次没有任何代价。
+        // 存储不支持分页时退回 LoadAllAsync，行为与之前完全一致。
+        if (_store is IChunkedTimerStore chunked)
         {
-            // 不归本节点的定时器留在库里：删掉它等于把另一个节点的玩家兵令吃掉了。
-            if (_options.Placement is not null && !_options.Placement(item.Owner))
+            await foreach (var item in chunked
+                .LoadAllChunkedAsync(RecoveryChunkSize, _options.RecoveryLimit, ct)
+                .ConfigureAwait(false))
             {
-                skipped++;
-                continue;
+                total++;
+                Admit(item, ref skipped);
             }
-            _wheel.Add(item.Owner, item.Timer.TimerId, item.Timer.DueAtUtc, item.Timer.Payload);
+        }
+        else
+        {
+            var all = await _store.LoadAllAsync(_options.RecoveryLimit, ct).ConfigureAwait(false);
+            foreach (var item in all)
+            {
+                total++;
+                Admit(item, ref skipped);
+            }
         }
 
-        Interlocked.Add(ref _recovered, all.Count - skipped);
+        Interlocked.Add(ref _recovered, total - skipped);
         Interlocked.Add(ref _recoveredSkipped, skipped);
+    }
+
+    /// <summary>恢复时每页读多少条。1000 条 ≈ 一页几十 KB，够摊平；再大就等于没分页。</summary>
+    private const int RecoveryChunkSize = 1000;
+
+    /// <summary>把一条恢复出来的定时器放进轮子；不归本节点的只计数不动库。</summary>
+    private void Admit(TimerOwner item, ref int skipped)
+    {
+        // 不归本节点的定时器留在库里：删掉它等于把另一个节点的玩家兵令吃掉了。
+        if (_options.Placement is not null && !_options.Placement(item.Owner))
+        {
+            skipped++;
+            return;
+        }
+        _wheel.Add(item.Owner, item.Timer.TimerId, item.Timer.DueAtUtc, item.Timer.Payload);
     }
 
     /// <summary>启动推进循环。恢复必须先做完，否则恢复期间到点的定时器会漏掉一次投递。</summary>

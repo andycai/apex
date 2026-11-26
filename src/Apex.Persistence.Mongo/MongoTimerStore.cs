@@ -34,7 +34,7 @@ public sealed class TimerDocument
 /// Mongo 定时器存储。<c>due</c> 必须建索引——启动恢复与兜底扫描都是「按到期时间取一批」，
 /// 没索引时那是全集合扫，10 万级定时器会让启动慢到不可用。
 /// </summary>
-public sealed class MongoTimerStore : ITimerStore
+public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
 {
     private readonly IMongoCollection<TimerDocument> _collection;
     private readonly TimeSpan _operationTimeout;
@@ -66,6 +66,15 @@ public sealed class MongoTimerStore : ITimerStore
             new CreateIndexModel<TimerDocument>(
                 Builders<TimerDocument>.IndexKeys.Ascending(d => d.DueAtUtc),
                 new CreateIndexOptions { Name = "due_1" }),
+            cancellationToken: ct).ConfigureAwait(false);
+
+        // 分页恢复的游标索引：先 due 再 _id。
+        // 只用 due_1 也能查，但同一到期时间的一整批跨页时排序要落盘，
+        // 而分页恢复恰恰是「一堆定时器全在同一秒到期」的场景。
+        await _collection.Indexes.CreateOneAsync(
+            new CreateIndexModel<TimerDocument>(
+                Builders<TimerDocument>.IndexKeys.Ascending(d => d.DueAtUtc).Ascending(d => d.Id),
+                new CreateIndexOptions { Name = "due_1_id_1" }),
             cancellationToken: ct).ConfigureAwait(false);
 
         // 按 Actor 取全部（调试 / 兜底查询）：owner kind + key 复合索引。
@@ -143,6 +152,57 @@ public sealed class MongoTimerStore : ITimerStore
                 $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
 
         return docs.Select(d => new TimerOwner(new ActorId(d.OwnerKind, d.OwnerKey), ToTimer(d))).ToArray();
+    }
+
+    /// <summary>
+    /// 按键集（keyset）分页，不用 Skip：Skip 要服务端跳过前 N 条，页码一大就退化成全表扫，
+    /// 而恢复的页数正是「定时器总数 / 1000」这个量级。
+    /// </summary>
+    public async IAsyncEnumerable<TimerOwner> LoadAllChunkedAsync(
+        int chunkSize, int limit, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        if (chunkSize <= 0) throw new ArgumentOutOfRangeException(nameof(chunkSize), "分页大小必须为正数");
+
+        DateTime? lastDue = null;
+        string? lastId = null;
+        int seen = 0;
+
+        while (true)
+        {
+            using var cts = LinkedTimeout(ct);
+
+            FilterDefinition<TimerDocument> filter = Builders<TimerDocument>.Filter.Empty;
+            if (lastDue is { } due && lastId is { } id)
+            {
+                // 同一毫秒到期的定时器很多：只比 due 会漏掉或者重复，必须带 _id 做决胜。
+                filter = Builders<TimerDocument>.Filter.Or(
+                    Builders<TimerDocument>.Filter.Gt(d => d.DueAtUtc, due),
+                    Builders<TimerDocument>.Filter.And(
+                        Builders<TimerDocument>.Filter.Eq(d => d.DueAtUtc, due),
+                        Builders<TimerDocument>.Filter.Gt(d => d.Id, id)));
+            }
+
+            var docs = await _collection
+                .Find(filter)
+                .SortBy(d => d.DueAtUtc).ThenBy(d => d.Id)
+                .Limit(chunkSize)
+                .ToListAsync(cts.Token).ConfigureAwait(false);
+
+            if (docs.Count == 0) yield break;
+
+            foreach (var d in docs)
+            {
+                seen++;
+                // 与 LoadAllAsync 同一条规则：超限拒绝而不是静默截断。
+                if (seen > limit)
+                    throw new InvalidOperationException(
+                        $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
+                yield return new TimerOwner(new ActorId(d.OwnerKind, d.OwnerKey), ToTimer(d));
+            }
+
+            lastDue = docs[^1].DueAtUtc;
+            lastId = docs[^1].Id;
+        }
     }
 
     public async Task<int> CountAsync(CancellationToken ct)

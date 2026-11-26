@@ -67,6 +67,35 @@ public interface ITimerStore
     Task<int> CountAsync(CancellationToken ct);
 }
 
+/// <summary>
+/// 支持分页流式恢复的定时器存储（可选能力）。
+///
+/// <para>
+/// 为什么单独一个接口而不是给 <see cref="ITimerStore"/> 加成员：加了就是破坏性变更，
+/// 而「一次性把所有定时器读进一个 List」对实现是合法的——小规模下甚至更好。
+/// 恢复路径用 <c>is IChunkedTimerStore</c> 探测，没有就走老路，行为不变。
+/// </para>
+///
+/// <para>
+/// 流式的收益只有一处，但那一处很贵：50 万条定时器一次性读回是 50 万个小对象 + 一个巨大的
+/// <c>List</c>，全在启动第一秒分配完，GC 直接把这台机器上的其它服务一起拖慢；
+/// 分页之后峰值只剩一页。恢复本来就要跑几秒，把它摊平没有任何代价。
+/// </para>
+/// </summary>
+public interface IChunkedTimerStore
+{
+    /// <summary>
+    /// 按到期时间升序流式返回全部定时器，每页 <paramref name="chunkSize"/> 条。
+    ///
+    /// <para>
+    /// 超过 <paramref name="limit"/> 条时必须在读完前抛 <see cref="InvalidOperationException"/>，
+    /// 与 <see cref="ITimerStore.LoadAllAsync"/> 一致：拒绝启动而不是静默截断。
+    /// 分页游标必须能跨页推进（同一到期时间的多条不能重复也不能漏）。
+    /// </para>
+    /// </summary>
+    IAsyncEnumerable<TimerOwner> LoadAllChunkedAsync(int chunkSize, int limit, CancellationToken ct);
+}
+
 /// <summary>扫出来的一条：它是谁的定时器。</summary>
 public readonly record struct TimerOwner(ActorId Owner, ScheduledTimer Timer);
 

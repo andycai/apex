@@ -18,7 +18,7 @@ namespace Apex.Persistence.MySql;
 /// 这比 Mongo 那边更显式——那边也没有 TTL，只是很容易被误以为有。
 /// </para>
 /// </summary>
-public sealed class MySqlTimerStore : ITimerStore
+public sealed class MySqlTimerStore : ITimerStore, IChunkedTimerStore
 {
     private readonly string _connectionString;
     private readonly string _table;
@@ -164,6 +164,81 @@ public sealed class MySqlTimerStore : ITimerStore
                 $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
 
         return result;
+    }
+
+    /// <summary>
+    /// 按键集分页读全部定时器。用行比较 (due_at, owner_kind, owner_key, timer_id) > (?, ?, ?, ?)
+    /// 而不是 OFFSET：OFFSET 每页都要扫过前面所有行，恢复的页数正是「总数 / 1000」。
+    /// </summary>
+    public async IAsyncEnumerable<TimerOwner> LoadAllChunkedAsync(
+        int chunkSize, int limit, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        if (chunkSize <= 0) throw new ArgumentOutOfRangeException(nameof(chunkSize), "分页大小必须为正数");
+
+        DateTime? lastDue = null;
+        string? lastKind = null, lastKey = null, lastTimer = null;
+        int seen = 0;
+
+        while (true)
+        {
+            using var timeout = MySqlSession.LinkedTimeout(ct, _operationTimeout);
+            await using var conn = new MySqlConnection(_connectionString);
+            await conn.OpenAsync(timeout.Token).ConfigureAwait(false);
+
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = lastDue is null
+                ? $"""
+                    SELECT `owner_kind`, `owner_key`, `timer_id`, `due_at`, `payload`
+                      FROM {MySqlSchema.Quote(_table)}
+                     ORDER BY `due_at` ASC, `owner_kind` ASC, `owner_key` ASC, `timer_id` ASC
+                     LIMIT @chunk
+                    """
+                : $"""
+                    SELECT `owner_kind`, `owner_key`, `timer_id`, `due_at`, `payload`
+                      FROM {MySqlSchema.Quote(_table)}
+                     WHERE (`due_at`, `owner_kind`, `owner_key`, `timer_id`) > (@due, @kind, @okey, @tid)
+                     ORDER BY `due_at` ASC, `owner_kind` ASC, `owner_key` ASC, `timer_id` ASC
+                     LIMIT @chunk
+                    """;
+            cmd.Parameters.Add(MySqlSession.Param("@chunk", MySqlDbType.Int32, chunkSize));
+            if (lastDue is { } due)
+            {
+                cmd.Parameters.Add(MySqlSession.Param("@due", MySqlDbType.DateTime, due));
+                cmd.Parameters.Add(MySqlSession.Param("@kind", MySqlDbType.VarChar, lastKind));
+                cmd.Parameters.Add(MySqlSession.Param("@okey", MySqlDbType.VarChar, lastKey));
+                cmd.Parameters.Add(MySqlSession.Param("@tid", MySqlDbType.VarChar, lastTimer));
+            }
+
+            var page = new List<TimerOwner>(chunkSize);
+            await using (var reader = await cmd.ExecuteReaderAsync(timeout.Token).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(timeout.Token).ConfigureAwait(false))
+                {
+                    var owner = new ActorId(reader.GetString(0), reader.GetString(1));
+                    page.Add(new TimerOwner(owner, ToTimer(reader, offset: 2)));
+                }
+            }
+
+            if (page.Count == 0) yield break;
+
+            foreach (var item in page)
+            {
+                seen++;
+                if (seen > limit)
+                    throw new InvalidOperationException(
+                        $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
+                yield return item;
+            }
+
+            // 不满一页说明读完了；满一页才需要推进游标。
+            if (page.Count < chunkSize) yield break;
+
+            var last = page[^1];
+            lastDue = last.Timer.DueAtUtc;
+            lastKind = last.Owner.Kind;
+            lastKey = last.Owner.Key;
+            lastTimer = last.Timer.TimerId;
+        }
     }
 
     public async Task<int> CountAsync(CancellationToken ct)
