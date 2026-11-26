@@ -81,6 +81,16 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
     public Task CreateSchemaAsync(CancellationToken ct = default)
         => MySqlSchema.ExecuteAsync(_connectionString, MySqlSchema.StateDdl(_table), ct);
 
+    /// <summary>
+    /// 状态 JSON 的字节数。它不查库，只算「这份状态序列化后多大」——
+    /// 库里那行还有表头与索引开销，但诊断要的是「这个 Actor 背着多少」。
+    /// </summary>
+    public int EstimateBytes(StateKey key, TState state)
+    {
+        try { return Serialize(state).Length; }
+        catch (Exception) { return -1; }
+    }
+
     private byte[] Serialize(TState state)
     {
         var typeInfo = TypeInfo;

@@ -1,4 +1,5 @@
 using Apex.Persistence;
+using MongoDB.Bson;
 using MongoDB.Bson.Serialization;
 using MongoDB.Bson.Serialization.Attributes;
 using MongoDB.Driver;
@@ -179,6 +180,26 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
             if (found.TryGetValue(keys[i].Value, out var doc))
                 results[i] = new StateEnvelope<TState>(doc.State, doc.Version);
         return results;
+    }
+
+    /// <summary>
+    /// 这份状态落成文档后有多大（BSON 长度，含 _id/version/updatedAt 的固定开销）。
+    /// <para>
+    /// 每次调用都真序列化一遍——所以它只服务诊断端点，别在热路径上问。
+    /// 失败一律 -1：诊断接口不许成为新的故障点。
+    /// </para>
+    /// </summary>
+    public int EstimateBytes(StateKey key, TState state)
+    {
+        try
+        {
+            var doc = new StateDocument<TState> { Id = key.Value, State = state, UpdatedAtUtc = DateTime.UtcNow };
+            return doc.ToBsonDocument().ToBson().Length;
+        }
+        catch (Exception)
+        {
+            return -1;
+        }
     }
 
     public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)

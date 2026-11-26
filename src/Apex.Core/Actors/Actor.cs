@@ -415,6 +415,8 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         _dirty = false;
         _dirtyAll = false;
         _dirtyPartitions.Clear();
+        // 大小缓存也在这失效：两条落库路径共用同一个收口，漏掉它就会一直报落库前的那个数字。
+        InvalidateStateBytes();
     }
 
     /// <summary>
@@ -821,15 +823,41 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     /// 状态在存储侧的字节数。激活失败或尚未加载时返回 -1：
     /// 那时 <see cref="State"/> 还是空的，报 0 会让「谁在占内存」的答案偏向错误的 Actor。
     /// </summary>
+    /// <summary>
+    /// 状态字节数的缓存有效期。30s：比一次人工排查的点击间隔长，
+    /// 比「状态已经长了一倍」的演化时间短——诊断要的是量级，不是逐帧精度。
+    /// </summary>
+    private static readonly long StateBytesTtlMs = 30_000;
+
+    /// <summary>上次算出来的字节数与它的时刻戳（<see cref="MonotonicTimer"/>，0 = 还没算过）。</summary>
+    private int _stateBytesCache;
+    private long _stateBytesStamp;
+
     public int StateBytes
     {
         get
         {
             if (ActivationError is not null || CommitError is not null) return -1;
-            try { return _repository.EstimateBytes(StateKey.Of(Id), State); }
-            catch (Exception) { return -1; }   // 诊断不许把服务弄挂
+
+            long now = MonotonicTimer.GetTimestamp();
+            long stamp = Volatile.Read(ref _stateBytesStamp);
+            if (stamp != 0 && MonotonicTimer.ElapsedMs(stamp, now) < StateBytesTtlMs)
+                return Volatile.Read(ref _stateBytesCache);
+
+            // 缓存的意义在于「刷新一次诊断页不会自己把自己拖慢」：
+            // Mongo/MySQL 的实现每次都要完整序列化一份状态，2000 个 Actor × 100KB 就是 200MB 分配。
+            int bytes;
+            try { bytes = _repository.EstimateBytes(StateKey.Of(Id), State); }
+            catch (Exception) { bytes = -1; }   // 诊断不许把服务弄挂
+
+            Volatile.Write(ref _stateBytesCache, bytes);
+            Volatile.Write(ref _stateBytesStamp, now);
+            return bytes;
         }
     }
+
+    /// <summary>落库成功后让缓存失效：刚写出去的状态大小变了，别拿旧数字骗排查的人。</summary>
+    private void InvalidateStateBytes() => Volatile.Write(ref _stateBytesStamp, 0);
 
     public Exception? ActivationError => _activationError;
 

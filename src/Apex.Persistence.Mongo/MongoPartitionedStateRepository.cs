@@ -205,6 +205,32 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateB
         return new StateEnvelope<TState>(state, version);
     }
 
+    /// <summary>
+    /// 这份状态的所有分区加起来有多大。
+    /// <para>
+    /// 注意是<b>所有</b>分区，不是脏分区：诊断问的是「这个 Actor 背着多少数据」，
+    /// 用脏分区回答会得到「只改了一个字段的玩家显示 0.7KB」——正是写放大那组数字的反面。
+    /// </para>
+    /// </summary>
+    public int EstimateBytes(StateKey key, TState state)
+    {
+        try
+        {
+            int total = 0;
+            foreach (var partition in state.Partitions)
+            {
+                // 每个分区文档还有 _id/partition/version/updatedAt 的固定开销，按实测量级留 64B。
+                var body = state.BodyOf(partition).ToBsonDocument(state.BodyTypeOf(partition));
+                total += body.ToBson().Length + 64;
+            }
+            return total == 0 ? -1 : total;
+        }
+        catch (Exception)
+        {
+            return -1;
+        }
+    }
+
     /// <summary>整份写：把当前状态的每个分区都当脏的写一遍（救援/迁移用，正常路径走增量）。</summary>
     public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
         => SavePartitionsAsync(key, state, expectedVersion, state.Partitions, ct);

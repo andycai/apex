@@ -776,6 +776,7 @@ public static partial class SelfTestSuite
         await MeshHealthAsync();
         await PrometheusAsync();
         await DebugActorsAsync();
+        await StateBytesAsync();
         await StoreResilienceAsync();
         await CrossBackoffAsync();
         NodeTableAsync();

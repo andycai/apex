@@ -224,7 +224,10 @@ public static class HealthProbe
               .Append(",\"key\":\"").Append(Escape(a.Id.Key)).Append('"')
               .Append(",\"users\":").Append(a.Users)
               .Append(",\"mailbox\":").Append(a.MailboxDepth)
+              // -1 是「这个仓储没实现」，0 是「真的空的」：仪表盘把两者画成同一个数，
+              // 于是接入 Prometheus 之后「内存全都很省」这个假象能一直活下去。
               .Append(",\"stateBytes\":").Append(a.StateBytes)
+              .Append(",\"stateUnknown\":").Append(a.StateBytes < 0 ? "true" : "false")
               .Append(",\"inFlightMs\":").Append(a.InFlightMs);
             if (a.InFlightMessage is { } msg)
                 sb.Append(",\"message\":\"").Append(Escape(msg)).Append('"');

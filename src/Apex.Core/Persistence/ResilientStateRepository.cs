@@ -208,6 +208,20 @@ public sealed class ResilientStateRepository<TState> : IStateRepository<TState>
 
     public long CircuitRejections => _kernel.CircuitRejections;
 
+    /// <summary>
+    /// 转发给内层。
+    /// <para>
+    /// 不转发就会被接口的默认实现接管并返回 -1 —— 而宿主在真库外**总是**包这一层，
+    /// 表现是「测试里 stateBytes 有值、生产上恒为 -1」。默认接口成员让这种漏写不报错，
+    /// 只能靠断言钉住（见 [103]）。
+    /// </para>
+    /// <para>
+    /// 不走 <see cref="ResilienceKernel"/>：它不是一次 IO，重试与熔断对它没有意义，
+    /// 拒绝服务期间诊断反而更需要这个数字。
+    /// </para>
+    /// </summary>
+    public int EstimateBytes(StateKey key, TState state) => _inner.EstimateBytes(key, state);
+
     public Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
         => _kernel.ExecuteAsync($"load {key.Value}", token => _inner.LoadAsync(key, token), ct);
 
@@ -246,6 +260,9 @@ public sealed class ResilientPartitionedStateRepository<TState> : IPartitionedSt
     public long Retries => _kernel.Retries;
 
     public long CircuitRejections => _kernel.CircuitRejections;
+
+    /// <summary>同上：装饰器不转发就等于把功能关掉，而且是静默的。</summary>
+    public int EstimateBytes(StateKey key, TState state) => _inner.EstimateBytes(key, state);
 
     public Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
         => _kernel.ExecuteAsync($"load {key.Value}", token => _inner.LoadAsync(key, token), ct);

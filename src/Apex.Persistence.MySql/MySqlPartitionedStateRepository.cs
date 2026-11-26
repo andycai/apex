@@ -78,6 +78,22 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
     /// 分区体 → JSON 字节。有 resolver 就绝不走反射：AOT 下反射重载会直接抛
     /// <c>Reflection-based serialization has been disabled</c>，而且是在 Actor 提交路径上抛。
     /// </summary>
+    /// <summary>所有分区 JSON 之和（不是脏分区之和）：诊断问的是全量占用。</summary>
+    public int EstimateBytes(Apex.Persistence.StateKey key, TState state)
+    {
+        try
+        {
+            int total = 0;
+            foreach (var partition in state.Partitions)
+                total += SerializeBody(state.BodyOf(partition), state.BodyTypeOf(partition)).Length;
+            return total == 0 ? -1 : total;
+        }
+        catch (Exception)
+        {
+            return -1;
+        }
+    }
+
     private byte[] SerializeBody(object body, Type type)
     {
         var json = JsonOptions;
