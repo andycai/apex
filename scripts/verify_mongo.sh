@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MongoDB 仓储实测：SaveAsync 的 InsertOne / ReplaceOne 两条分支 + 并发乐观锁。
+# MongoDB 实测：仓储（InsertOne / ReplaceOne + 并发乐观锁）+ 备份恢复演练。
 #
 # 为什么要单独一条命令：`MongoStateRepository` 在接进这里之前只经过编译，
 # 从没在真库上跑过——而乐观锁是这个框架唯一的并发正确性保证。
@@ -56,3 +56,8 @@ fi
 dotnet build samples/Server.Host -v q --nologo >/dev/null
 
 dotnet run --project samples/Server.Host --no-build -- --mongo-probe "$MONGO_URL"
+
+# 备份恢复演练：证明「导出→装回→逐字节一致→还能继续乐观锁」。
+# 它和仓储探针共用同一个 mongod，但读写的是自己的两个库：
+# 一条判据挂两次，是因为失败原因不同（仓储写错 / 把半个备份装回了库），混在一起看不出是哪种。
+dotnet run --project samples/Server.Host --no-build -- --mongo-backup-probe "$MONGO_URL"

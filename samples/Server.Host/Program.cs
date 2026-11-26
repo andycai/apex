@@ -53,6 +53,13 @@ internal static class Program
         string? probeDb = null;
         string? mysql = null;
         string? mongoBackupProbe = null;
+        // 运维入口：备份与恢复。备份只有在「装得回去」时才算存在，所以恢复必须是一等命令，
+        // 而不是一段只有原作者的 shell 历史里才有的 mongorestore 命令行。
+        string? dumpPath = null;
+        string? restorePath = null;
+        string? backupDb = null;
+        bool restoreReplace = Array.IndexOf(args, "--restore-replace") >= 0;
+        bool restoreAnyDb = Array.IndexOf(args, "--restore-any-db") >= 0;
         string? mysqlProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
@@ -79,6 +86,9 @@ internal static class Program
             if (args[i] == "--mongo") mongo = args[i + 1];
             if (args[i] == "--mongo-probe") mongoProbe = args[i + 1];
             if (args[i] == "--mongo-backup-probe") mongoBackupProbe = args[i + 1];
+            if (args[i] == "--dump") dumpPath = args[i + 1];
+            if (args[i] == "--restore") restorePath = args[i + 1];
+            if (args[i] == "--db") backupDb = args[i + 1];
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -133,6 +143,50 @@ internal static class Program
             await Soak.RunAsync(soakSeconds, soakClients).ConfigureAwait(false);
             Console.WriteLine(SelfTestSuite.Failures == 0 ? "== soak 通过 ==" : $"== soak 失败：{SelfTestSuite.Failures} 项 ==");
             return SelfTestSuite.Failures == 0 ? 0 : 1;
+        }
+
+        // 备份 / 恢复：运维入口。这两条分支不建 transport，也不跑自测——
+        // 它们要回答的是「弄丢之后能不能回来」，不是「代码对不对」。
+        if (dumpPath is not null || restorePath is not null)
+        {
+            if (mongo is null)
+            {
+                Console.Error.WriteLine("[backup] --dump / --restore 需要 --mongo <连接串>：备份的不是文件，是某个库里的事实。");
+                return 2;
+            }
+            if (dumpPath is not null && restorePath is not null)
+            {
+                Console.Error.WriteLine("[backup] --dump 与 --restore 不能同时给：先备份再恢复，是两条命令两个时刻。");
+                return 2;
+            }
+
+            try
+            {
+                if (dumpPath is not null)
+                {
+                    var dump = await MongoBackup.DumpAsync(mongo, backupDb, dumpPath).ConfigureAwait(false);
+                    Console.WriteLine($"[backup] {dumpPath}：{dump.Collections} 个集合 / {dump.Documents} 条文档 / " +
+                                      $"{dump.Indexes} 个索引 / {dump.Bytes} 字节 / {dump.Elapsed.TotalMilliseconds:F0}ms");
+                    Console.WriteLine("[backup] 备份未验证等同于没有备份：拿这份文件跑一次 --restore 到空库再比对。");
+                }
+                else
+                {
+                    var restore = await MongoBackup.RestoreAsync(mongo, backupDb, restorePath!,
+                        restoreReplace, restoreAnyDb).ConfigureAwait(false);
+                    Console.WriteLine($"[backup] {restorePath} → {restore.Documents} 条文档 / {restore.Indexes} 个索引 / " +
+                                      $"{restore.Elapsed.TotalMilliseconds:F0}ms");
+                    Console.WriteLine("[backup] 恢复完成。接下来必须让它真跑起来：起服务看 [timers]/[outbox] 的恢复行，" +
+                                      "它们为 0 而库里不空，就说明装错了库或表名不对。");
+                }
+                return 0;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException)
+            {
+                // 恢复拒绝必须是可读的一句话，不能是一串 Mongo 驱动的嵌套异常：
+                // 凌晨三点看到的是「目标库已有数据」而不是「Command failed with error 11000」。
+                Console.Error.WriteLine($"[backup] 拒绝：{ex.Message}");
+                return 2;
+            }
         }
 
         // 仓储探针要真 mongod，所以与主自测分开跑；这条分支跑完直接返回，不建 transport

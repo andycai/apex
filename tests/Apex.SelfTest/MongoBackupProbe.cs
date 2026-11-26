@@ -109,6 +109,26 @@ public static class MongoBackupProbe
                 .Any(d => d.TryGetValue("key", out var k) && k.IsBsonDocument && k.AsBsonDocument.Contains("updatedAt"));
             SelfTestSuite.Check("恢复后 createdAt/updatedAt 索引被重建", hasUpdatedAt);
 
+            // ── 运维入口走的连接串重载 ──
+            // 这两条重载是 Server.Host 的 --dump/--restore 唯一依赖的接口；
+            // 不在这里跑一遍，运维命令的正确性就只剩「作者手动试过」这一层。
+            var cliDump = Path.Combine(dir, "cli.dump.jsonl");
+            var cliBackup = await MongoBackup.DumpAsync(connectionString, sourceDb, cliDump, ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("连接串重载导出的文档数与库对象导出一致", cliBackup.Documents, backup.Documents);
+            SelfTestSuite.CheckEq("连接串重载导出的集合数与库对象导出一致", cliBackup.Collections, backup.Collections);
+
+            var cliDb = sourceDb + "_cli";
+            client.DropDatabase(cliDb);
+            var cliRestore = await MongoBackup.RestoreAsync(connectionString, cliDb, cliDump,
+                replace: false, allowDifferentDatabase: true, ct: ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("连接串重载恢复到新库的文档数与导出一致", cliRestore.Documents, backup.Documents);
+
+            // 库名对不上时默认拒绝：运维最常犯的错是「文件拿对了，库名写错了」。
+            var cliMismatch = await ThrowsAsync<InvalidOperationException>(() =>
+                MongoBackup.RestoreAsync(connectionString, cliDb, cliDump, ct: ct)).ConfigureAwait(false);
+            SelfTestSuite.Check("连接串重载默认拒绝装进另一个库名", cliMismatch);
+            client.DropDatabase(cliDb);
+
             // ── 反向检查：装错东西不能把库弄坏 ──
             var before = await CountAsync(target, ct).ConfigureAwait(false);
             var refusedNonEmpty = await ThrowsAsync<InvalidOperationException>(() =>
@@ -144,7 +164,7 @@ public static class MongoBackupProbe
         finally
         {
             // 一条漏删的探针库会活到下次演练，然后让「非空库默认拒绝」这条判据永远红。
-            foreach (var name in new[] { sourceDb, restoreDb, restoreDb + "_other", restoreDb + "_trunc", restoreDb + "_v0" })
+            foreach (var name in new[] { sourceDb, restoreDb, restoreDb + "_other", restoreDb + "_trunc", restoreDb + "_v0", sourceDb + "_cli" })
                 client.DropDatabase(name);
             try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
         }

@@ -48,6 +48,35 @@ public static class MongoBackup
 
     private const int InsertBatch = 1000;
 
+    /// <summary>
+    /// 运维入口用的重载：给连接串和库名，自己开客户端。
+    /// <para>
+    /// 放这一层而不是让宿主直接 new <c>MongoClient</c>：备份链路上唯一需要认识驱动的代码
+    /// 应该和 wire 格式（dump 文件长什么样）待在一起——否则改一处格式要同时改两个项目。
+    /// </para>
+    /// </summary>
+    public static async Task<BackupSummary> DumpAsync(
+        string connectionString, string? database, string path, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        var client = new MongoClient(connectionString);
+        return await DumpAsync(client.GetDatabase(database ?? DefaultDatabase), path, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>运维入口用的重载，语义与 <see cref="RestoreAsync(IMongoDatabase,string,bool,bool,CancellationToken)"/> 完全一致。</summary>
+    public static async Task<RestoreSummary> RestoreAsync(
+        string connectionString, string? database, string path,
+        bool replace = false, bool allowDifferentDatabase = false, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        var client = new MongoClient(connectionString);
+        return await RestoreAsync(client.GetDatabase(database ?? DefaultDatabase), path,
+            replace, allowDifferentDatabase, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>不指定库名时的目标库。与 <c>MongoOptions.Database</c> 的默认值一致。</summary>
+    public const string DefaultDatabase = "apex";
+
     /// <summary>导出整库到 <paramref name="path"/>。父目录不存在就建。</summary>
     public static async Task<BackupSummary> DumpAsync(
         IMongoDatabase database, string path, CancellationToken ct = default)
