@@ -35,6 +35,12 @@ public static class CrossServerWire
     /// <summary>调用应答（与请求同 <c>RequestId</c>）。</summary>
     public const int CallReplyMsgId = 0x2000_0004;
 
+    /// <summary>
+    /// master 下发的成员表。走内部号段（0x2xxxxxxx），与业务号段分开：
+    /// 业务方不该收到、也不该能伪造一条「这条链路的节点表」。
+    /// </summary>
+    public const int MembershipMsgId = 0x2000_0005;
+
     /// <summary>内部号段起点，闸门按这个判断「这不是客户端该发的东西」。</summary>
     public const int InternalMsgIdBase = 0x2000_0000;
 
@@ -209,6 +215,70 @@ public static class CrossServerWire
         BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(16), request.MsgId);
         payload.Span.CopyTo(buffer.AsSpan(20));
         return buffer;
+    }
+
+    /// <summary>
+    /// 成员表载荷：版本(4) + 条数(4) + N×(名字长度(2) + 名字 UTF8 + 地址长度(2) + 地址 UTF8)。
+    /// 地址用字符串而不是 ip(4)+port(2)：master 下发的是运维写的东西，字符串才能在报错时原样念出来。
+    /// </summary>
+    public static byte[] EncodeMembership(int version, IEnumerable<KeyValuePair<string, EndpointAddress>> entries)
+    {
+        var list = entries as IReadOnlyCollection<KeyValuePair<string, EndpointAddress>> ?? entries.ToList();
+        using var ms = new MemoryStream();
+        using var w = new BinaryWriter(ms);
+        w.Write(version);
+        w.Write(list.Count);
+        foreach (var pair in list)
+        {
+            WriteString(w, pair.Key);
+            WriteString(w, pair.Value.ToString());
+        }
+        w.Flush();
+        return ms.ToArray();
+    }
+
+    public static bool TryDecodeMembership(
+        ReadOnlySpan<byte> payload, out int version, out Dictionary<string, EndpointAddress> entries)
+    {
+        version = 0;
+        entries = new Dictionary<string, EndpointAddress>(StringComparer.Ordinal);
+        if (payload.Length < 8) return false;
+
+        version = BinaryPrimitives.ReadInt32LittleEndian(payload);
+        int count = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(4));
+        if (count < 0) return false;
+
+        // 长度前缀会被对端随意填：先按剩余字节设上限，避免一条坏帧让我们按 2GB 分配。
+        if (count > payload.Length) return false;
+
+        int offset = 8;
+        for (int i = 0; i < count; i++)
+        {
+            if (!TryReadString(payload, ref offset, out string node)) return false;
+            if (!TryReadString(payload, ref offset, out string address)) return false;
+            if (!EndpointAddress.TryParse(address, out var parsed)) return false;
+            entries[node] = parsed;
+        }
+        return true;
+    }
+
+    private static void WriteString(BinaryWriter w, string value)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(value);
+        w.Write((ushort)bytes.Length);
+        w.Write(bytes);
+    }
+
+    private static bool TryReadString(ReadOnlySpan<byte> payload, ref int offset, out string value)
+    {
+        value = string.Empty;
+        if (offset + 2 > payload.Length) return false;
+        int length = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(offset));
+        offset += 2;
+        if (offset + length > payload.Length) return false;
+        value = System.Text.Encoding.UTF8.GetString(payload.Slice(offset, length));
+        offset += length;
+        return true;
     }
 
     public static bool TryDecodeCall(ReadOnlySpan<byte> payload, out CrossServerRequest request)

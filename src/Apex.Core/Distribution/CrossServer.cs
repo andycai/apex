@@ -100,6 +100,23 @@ public readonly record struct EndpointAddress(string Host, int Port)
 
     public override string ToString()
         => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Host}:{Port}");
+
+    /// <summary>
+    /// 解析 <c>host:port</c>。只认最后一个冒号，所以 <c>[::1]:7001</c> 也能解对
+    /// （主机部分保留方括号，与 <see cref="ToString"/> 对称）。
+    /// </summary>
+    public static bool TryParse(string? text, out EndpointAddress address)
+    {
+        address = default;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+
+        int sep = text.LastIndexOf(':');
+        if (sep <= 0 || sep == text.Length - 1) return false;
+        if (!int.TryParse(text.AsSpan(sep + 1), out int port)) return false;
+
+        address = new EndpointAddress(text[..sep], port);
+        return address.IsValid;
+    }
 }
 
 /// <summary>
