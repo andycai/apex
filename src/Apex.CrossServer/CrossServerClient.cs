@@ -276,7 +276,7 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
                     pair.Value.TrySetResult(new CrossServerReply(pair.Key, ReadOnlyMemory<byte>.Empty,
                         $"与节点「{_node}」的连接已断开：{ex.Message}"));
                 Pending.Clear();
-                _owner._links.TryRemove(_node, out _);
+                _owner._links.TryRemove(new KeyValuePair<string, Link>(_node, this));
                 await Transport.DisposeAsync().ConfigureAwait(false);
             }
         }

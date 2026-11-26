@@ -36,6 +36,7 @@ public static partial class SelfTestSuite
         NodeRequiresSecret();
         await UnauthenticatedCallIsDroppedAsync().ConfigureAwait(false);
         await TamperedFramesAreRejectedAsync().ConfigureAwait(false);
+        await HelloReplayOccupiesNothingAsync().ConfigureAwait(false);
         await FakeNodeAckRejectedAsync().ConfigureAwait(false);
         await CallRoundTripAsync().ConfigureAwait(false);
         await RemoteDeathAsync().ConfigureAwait(false);
@@ -247,6 +248,68 @@ public static partial class SelfTestSuite
         finally
         {
             await game.StopAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 抓到一条合法 Hello 就能重放：本设计改不了这一点（nonce 由发起方自选、服务端不记账），
+    /// 但重放必须换不到任何干货——既不能算「已连接的节点」，也不能无限期占着槽位。
+    /// 判据：回完 ack 之后 LiveConnections 仍是 0；不发封帧的话，握手超时会把这条连接收走。
+    /// </summary>
+    private static async Task HelloReplayOccupiesNothingAsync()
+    {
+        var secret = Encoding.UTF8.GetBytes(CrossSecret);
+        var hello = CrossServerWire.EncodeHello("logic-a", CrossServerWire.NewNonce(), secret);
+
+        await using var node = new CrossServerNode(new CrossServerOptions
+        {
+            NodeId = "arbiter",
+            Secret = CrossSecret,
+            Port = 0,
+            HandshakeTimeout = TimeSpan.FromMilliseconds(300),
+        });
+        await node.StartAsync().ConfigureAwait(false);
+
+        // 同一字节串握手两次：两次都会拿到合法 ack（服务端每次都出新 serverNonce），
+        // 但两次都拿不出能通过 MAC 的帧，因为没有 secret 就算不出帧密钥。
+        var replays = new List<TcpLink>();
+        try
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var link = await TcpLink.ConnectAsync(
+                    new IPEndPoint(IPAddress.Loopback, node.Port), TimeSpan.FromSeconds(2),
+                    FrameCodec.DefaultMaxFrameSize + CrossServerSeal.Overhead).ConfigureAwait(false);
+                replays.Add(link);
+                await link.SendAsync(new Frame(FrameFlags.Notify, CrossServerWire.HelloMsgId, 0, hello))
+                    .ConfigureAwait(false);
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                var ack = await link.ReadAsync(cts.Token).ConfigureAwait(false);
+                Check("[80] 重放的 Hello 也能拿到一价应答（它确实知道密钥）",
+                    ack.MsgId == CrossServerWire.HelloAckMsgId);
+            }
+
+            Check("[80] 只握手不发封帧的连接不算已连接节点（重放换不到幽灵连接）",
+                node.LiveConnections == 0);
+
+            // 没发出过一条通过 MAC 的帧就受握手超时约束：否则重放 256 次就能把跨服槽位占满。
+            var closed = 0;
+            foreach (var link in replays)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try
+                {
+                    await link.ReadAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (EndOfStreamException) { closed++; }
+                catch (OperationCanceledException) { }
+            }
+
+            Check("[80] 零封帧的连接在握手超时后被断开", closed == 2);
+        }
+        finally
+        {
+            foreach (var link in replays) await link.DisposeAsync().ConfigureAwait(false);
         }
     }
 

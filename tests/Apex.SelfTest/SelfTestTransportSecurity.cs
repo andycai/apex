@@ -11,7 +11,7 @@ using Apex.Transport.WebSocket;
 namespace Apex.Demo;
 
 /// <summary>
-/// [82] 明文监听闸：绑到非环回地址又没有加密的入口，必须由部署方显式承认。
+/// [86] 明文监听闸：绑到非环回地址又没有加密的入口，必须由部署方显式承认。
 ///
 /// <para>
 /// 断言的重点是「拒绝启动」，不是「能起来」：把 <c>127.0.0.1</c> 写成 <c>0.0.0.0</c>
@@ -27,27 +27,27 @@ public static partial class SelfTestSuite
         var lan = new IPEndPoint(IPAddress.Parse("10.1.2.3"), 9000);
         var any = new IPEndPoint(IPAddress.Any, 9000);
 
-        Check("[82] 环回明文放行（回环不经过任何网络）", Passes(loopback, encrypted: false, declared: false));
-        Check("[82] 非环回明文被拒", !Passes(lan, encrypted: false, declared: false));
-        Check("[82] 非环回 + 显式声明（加密由代理/隧道负责）放行", Passes(lan, encrypted: false, declared: true));
-        Check("[82] 非环回 + 本端 TLS 放行", Passes(lan, encrypted: true, declared: false));
-        Check("[82] 0.0.0.0 与具体内网地址同等对待", !Passes(any, encrypted: false, declared: false));
+        Check("[86] 环回明文放行（回环不经过任何网络）", Passes(loopback, encrypted: false, declared: false));
+        Check("[86] 非环回明文被拒", !Passes(lan, encrypted: false, declared: false));
+        Check("[86] 非环回 + 显式声明（加密由代理/隧道负责）放行", Passes(lan, encrypted: false, declared: true));
+        Check("[86] 非环回 + 本端 TLS 放行", Passes(lan, encrypted: true, declared: false));
+        Check("[86] 0.0.0.0 与具体内网地址同等对待", !Passes(any, encrypted: false, declared: false));
 
         // 三个传输都要真的在启动时拒绝，而不只是策略函数算对了：
         // 少了这一步，「忘了调用」就不会被任何断言发现。
-        Check("[82] TCP 明文绑 0.0.0.0 拒绝启动",
+        Check("[86] TCP 明文绑 0.0.0.0 拒绝启动",
             Rejects(() => new TcpServerTransport(IPAddress.Any, 0)));
-        Check("[82] WebSocket 明文绑 0.0.0.0 拒绝启动",
+        Check("[86] WebSocket 明文绑 0.0.0.0 拒绝启动",
             Rejects(() => new WebSocketServerTransport(IPAddress.Any, 0)));
-        Check("[82] KCP 明文绑 0.0.0.0 拒绝启动",
+        Check("[86] KCP 明文绑 0.0.0.0 拒绝启动",
             Rejects(() => new KcpServerTransport(IPAddress.Any, 0)));
 
         // 拒绝但不给补救办法，最可能的结局是这行检查被注释掉。
-        Check("[82] 拒绝消息里带补救办法（allowPlaintextPublicBind 与证书两条路）",
+        Check("[86] 拒绝消息里带补救办法（allowPlaintextPublicBind 与证书两条路）",
             RejectMessage(() => new WebSocketServerTransport(IPAddress.Any, 0))
                 .Contains("allowPlaintextPublicBind", StringComparison.Ordinal));
 
-        Check("[82] 跨服节点绑 0.0.0.0 也必须先声明",
+        Check("[86] 跨服节点绑 0.0.0.0 也必须先声明",
             await CrossNodeRejectsAnyAsync().ConfigureAwait(false));
     }
 

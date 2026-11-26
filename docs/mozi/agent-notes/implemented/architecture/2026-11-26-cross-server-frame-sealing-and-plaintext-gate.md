@@ -8,8 +8,11 @@ Status: implemented
 握手通过后连接即被认定可信，之后所有 `Call` 帧（uid + 幂等键 + 载荷）在链路上是裸的。两处可利用：
 
 - 中间人改掉 `uid`，对端会替**另一个玩家**结算，而幂等键与业务校验都以这个 uid 为前提；
-- 抓到一条合法 `Hello` 可以原样重放冒充逻辑服——nonce 由发起方自选，服务端不记账也不回自己的 nonce，
+- 抓到一条合法 `Hello` 可以原样重放——nonce 由发起方自选，服务端不记账也不回自己的 nonce，
   连接端的应答载荷是空的，所以「对端真的持有密钥」这件事从来没被证明过。
+  本次修好后重放仍然能做（服务端不为 nonce 记账），但**换不到冒充**：帧密钥需要服务端新出的
+  `serverNonce`，攻击者没有 `Secret` 就算不出来；残留只剩「在握手超时窗口内多占几个连接槽」，
+  因此「已认证」的定义也一并改成「发过一条 MAC 合法的帧」。
 
 同时，三种面向玩家的传输在绑地址上是一致的：全部硬编码 `IPAddress.Loopback`。自测宿主、联调装置、
 压测脚本都跑环回，于是「把地址改成 `0.0.0.0`」这个部署时最省事的动作，在所有检查里都是绿的：
@@ -55,9 +58,14 @@ KCP 的生产形态是受控内网或隧道。`--tls` 配 `--ws/--kcp` 仍然拒
 - 跨服 wire 契约破坏性变更：`HelloAck` 从空载荷变为 `serverNonce + MAC`，两端必须同时升级；
   混合版本下旧端会因摘要校验失败直接断链（错误信息写明「对端不持有密钥，或中间人改写了应答」）。
 - 每帧多 40 字节与一次 HMAC；写侧序号靠 `SemaphoreSlim` 串行化（序号必须与写出顺序一致），读侧单读者。
+- 「已认证」的定义从「握手应答发出」改为「收到过一条 MAC 校验通过的帧」：重放的 `Hello` 仍能拿到合法应答，
+  但连接不入 `LiveConnections`、且一直受握手超时约束——否则重放一条抓来的 `Hello` 就能永久占住连接槽。
+- 幂等记账顺序固定为「handler 跑完 → `Complete` → 回包」：回包抛出不能把已执行过的副作用记成「没执行过」，
+  那正是 `idemToken` 要防的「算完、结果在回程丢了 → 重试又发一次奖」。只有 handler 本体抛异常才 `Forget`。
 - 非环回部署必须显式传 `allowPlaintextPublicBind` / `--behind-encryption`，否则启动即失败。
   这条拒绝会打到每一个「直接把地址改成 0.0.0.0」的部署脚本上——这是它存在的理由。
 - 回归入口：`SelfTestCrossServer` 的 `HandshakeAsync`、`TamperedFramesAreRejectedAsync`
-  （裸帧被拒且 handler 零执行、重放同一帧被拒、`CrossServerSealRoundTrip`）、`FakeNodeAckRejectedAsync`；
+  （裸帧被拒且 handler 零执行、重放同一帧被拒、`CrossServerSealRoundTrip`）、`FakeNodeAckRejectedAsync`、
+  `HelloReplayOccupiesNothingAsync`（重放拿得到应答但不算已连接、零封帧则被握手超时收走）；
   以及 `SelfTestTransportSecurity` 的 `PlaintextBindingAsync`（策略四象限、三个传输真的拒绝启动、
   拒绝消息含 `allowPlaintextPublicBind`、跨服节点绑 `Any` 被拒）。

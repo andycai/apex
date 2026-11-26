@@ -222,7 +222,12 @@ public sealed class CrossServerNode : IAsyncDisposable
         public required FrameAssembler Assembler { get; init; }
         public required Channel<Frame> Inbox { get; init; }
         public string RemoteNode { get; set; } = string.Empty;
-        public bool Authenticated { get; set; }
+
+        /// <summary>
+        /// 收到过一条逐帧校验通过的帧。由处理循环写、超时扫描读，所以是 volatile。
+        /// 注意它与「握手完成」（<see cref="Seal"/> 非空）不是一件事。
+        /// </summary>
+        public volatile bool Authenticated;
 
         /// <summary>握手完成后才有值；null 期间只允许收 Hello。</summary>
         public CrossServerSeal? Seal { get; set; }
@@ -288,16 +293,26 @@ public sealed class CrossServerNode : IAsyncDisposable
         {
             if (!_node._connections.TryGetValue(connection.Id, out var state)) return;
 
-            state.Assembler.Append(data.Span);
-            while (state.Assembler.TryRead(out var frame))
+            try
             {
-                if (!state.Inbox.Writer.TryWrite(frame))
+                state.Assembler.Append(data.Span);
+                while (state.Assembler.TryRead(out var frame))
                 {
-                    // TryWrite 失败有两种原因：已关闭，或满了。两种都必须断链——
-                    // 静默丢一帧会让「这个 RequestId 永远等不到应答」，而调用方只能等到超时。
-                    state.Close(state.IsClosed ? "入站队列已关闭" : "入站队列积压超限");
-                    return;
+                    if (!state.Inbox.Writer.TryWrite(frame))
+                    {
+                        // TryWrite 失败有两种原因：已关闭，或满了。两种都必须断链——
+                        // 静默丢一帧会让「这个 RequestId 永远等不到应答」，而调用方只能等到超时。
+                        state.Close(state.IsClosed ? "入站队列已关闭" : "入站队列积压超限");
+                        return;
+                    }
                 }
+            }
+            catch (InvalidDataException ex)
+            {
+                // 非法帧长度在拆帧层就炸了，走不到逐帧验签那一步。这里不计数的话，
+                // FrameRejects「恒为 0」就不再等于「没人向这条链路发脏东西」。
+                Interlocked.Increment(ref _node._frameRejects);
+                state.Close($"帧格式非法：{ex.Message}");
             }
         }
     }
@@ -309,18 +324,11 @@ public sealed class CrossServerNode : IAsyncDisposable
         {
             await foreach (var frame in state.Inbox.Reader.ReadAllAsync(_lifetime.Token).ConfigureAwait(false))
             {
-                if (!state.Authenticated)
-                {
-                    if (!await HandleHelloAsync(state, frame).ConfigureAwait(false)) return;
-                    continue;
-                }
-
                 var seal = state.Seal;
                 if (seal is null)
                 {
-                    Interlocked.Increment(ref _frameRejects);
-                    state.Close("已认证但缺少逐帧密钥");
-                    return;
+                    if (!await HandleHelloAsync(state, frame).ConfigureAwait(false)) return;
+                    continue;
                 }
 
                 if (!seal.TryOpen(frame, out var opened, out var reason))
@@ -333,6 +341,8 @@ public sealed class CrossServerNode : IAsyncDisposable
                     return;
                 }
 
+                // 走到这里才算真的认证：对端证明了自己持有密钥。
+                state.Authenticated = true;
                 await HandleCallAsync(state, opened).ConfigureAwait(false);
             }
         }
@@ -387,7 +397,9 @@ public sealed class CrossServerNode : IAsyncDisposable
             return false;
         }
 
-        state.Authenticated = true;
+        // 不在这里标记已认证：握手应答的摘要谁都能重放（抓一条旧 Hello 就能骗到一份新的应答），
+        // 只有第一条 MAC 校验通过的帧才证明对端真的持有密钥。在那之前连接仍受握手超时约束，
+        // 否则重放一条 Hello 就能换到一个永久占用的槽位，256 个槽位足以把正常节点挡在外面。
         return true;
     }
 
@@ -441,19 +453,26 @@ public sealed class CrossServerNode : IAsyncDisposable
         }
 
         var call = new CrossServerCall(state.RemoteNode, request.Uid, request.MsgId, request.IdemToken, request.Payload);
+        byte[] payload;
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             cts.CancelAfter(_options.CallTimeout);
-            var payload = await handler(call, cts.Token).ConfigureAwait(false) ?? Array.Empty<byte>();
-            if (dedupe) _dedupe.Complete(key, payload);
-            await SendReplyAsync(state, frame.RequestId, payload).ConfigureAwait(false);
+            payload = await handler(call, cts.Token).ConfigureAwait(false) ?? Array.Empty<byte>();
         }
         catch (Exception ex)
         {
+            // 处理器没跑完，副作用不完整，撤掉记账让重试真的重跑。
             if (dedupe) _dedupe.Forget(key);
             await ReplyErrorAsync(state, frame.RequestId, ex.Message).ConfigureAwait(false);
+            return;
         }
+
+        // 先记账再回包。反过来的话，回包抛出（连接已经断了）会走到 catch 里的 Forget，
+        // 于是「副作用已经执行过」被记成「没执行过」——对端的重试就会执行第二次。
+        // 回包失败时保留缓存反而正确：重试拿到的是同一份应答，而不是再发一次奖。
+        if (dedupe) _dedupe.Complete(key, payload);
+        await SendReplyAsync(state, frame.RequestId, payload).ConfigureAwait(false);
     }
 
     private Task SendReplyAsync(ConnectionState state, int requestId, byte[] payload)
