@@ -80,6 +80,10 @@ message G2C_LoginResponse {
   // 它必须与 session 分开：session 过期就没了，而恢复码是「这台设备属于这个人」的证明，
   // 两者混用会让换设备这件事要求旧设备还在线。
   string recovery_code = 4;
+
+  // 服务端启动时读到的配表指纹（表字节 SHA-256 前 16 位，按文件名排序）。
+  // 客户端算自己那份比一下：不一致说明两边读的不是同一批表。
+  string config_fingerprint = 5;
 }
 
 message G2C_LoginPush {
