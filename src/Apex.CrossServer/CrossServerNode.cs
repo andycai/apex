@@ -144,10 +144,24 @@ public sealed class CrossServerNode : IAsyncDisposable
         _transport.Attach(new Sink(this));
     }
 
-    /// <summary>实际监听端口（配置为 0 时由系统分配）。</summary>
+    /// <summary>
+    /// 某条连接被关闭。`reason` 是关闭原因，`remoteNode` 是它对端自报的节点名
+    /// （握手前进来的连接可能为空）。
+    /// <para>
+    /// 事件而不是日志行：这一层不知道宿主怎么记录。但一定要有人记录——
+    /// 「对端说连不上，本端一点动静都没有」是跨服排障里最常见的僵局。
+    /// </para>
+    /// </summary>
+    public event Action<string, string>? ConnectionClosed;
+
+    /// <summary>当前已认证的连接数（用于「杀掉对端后本端连接确实清掉了」这类断言）。</summary>
     public int Port => _transport.BoundPort;
 
-    /// <summary>当前已通过握手的连接数（用于「杀掉对端后本端连接确实清掉了」这类断言）。</summary>
+    /// <summary>
+    /// 当前**已认证**的连接数：对端至少发过一条逐帧校验通过的帧。
+    /// 注意不是「握手完成」——发完 HelloAck 就停在那儿的连接不算（它也拿不到
+    /// <see cref="LiveConnections"/> 的席位之外的任何东西：收不到帧，只会被握手超时回收）。
+    /// </summary>
     public int LiveConnections
     {
         get
@@ -159,10 +173,37 @@ public sealed class CrossServerNode : IAsyncDisposable
     }
 
     /// <summary>
-    /// 被逐帧校验拒掉的入站帧数。这个数是<b>安全信号</b>：正常情况下它永远是 0，
-    /// 非零就意味着有人能往这条链路上写字节，或者两端密钥已经不一致。
+    /// 被拒掉的入站帧数，两个来源都算：逐帧校验失败（MAC/序号），以及拆帧层读不出合法帧。
+    /// 这个数是<b>安全信号</b>：正常情况下它永远是 0，非零就意味着有人能往这条链路上写字节、
+    /// 两端密钥已经不一致，或者对端在发一段连帧头都不成立的字节。
     /// </summary>
     public long FrameRejects => Interlocked.Read(ref _frameRejects);
+
+    /// <summary>
+    /// 关闭事件出口。<see cref="ConnectionState.Close"/> 在传输回调里调用，
+    /// 所以订阅方抛异常不能反过来把连接处理流程带崩：记下并继续。
+    /// </summary>
+    private void RaiseConnectionClosed(ConnectionState state, string reason)
+    {
+        var handler = ConnectionClosed;
+        if (handler is null) return;
+        try
+        {
+            handler(state.RemoteNode, reason);
+        }
+        catch (Exception ex)
+        {
+            // 日志订阅者自己写日志失败不该影响别的订阅者，更不该影响断连收尾。
+            // 这里没有 ILogSink，唯一能做的是把例外数记进一个可读的计数器。
+            Interlocked.Increment(ref _closeHandlerFaults);
+            _ = ex;
+        }
+    }
+
+    private long _closeHandlerFaults;
+
+    /// <summary>订阅 <see cref="ConnectionClosed"/> 的处理器自己抛出的异常数（>0 说明日志链路有 bug）。</summary>
+    public long CloseHandlerFaults => Interlocked.Read(ref _closeHandlerFaults);
 
     /// <summary>注册一个消息号的处理器。重复注册直接抛：静默覆盖会让后注册的那个永远收不到消息，而两端都不会报错。</summary>
     public void Map(int msgId, CrossServerHandler handler)
@@ -207,7 +248,11 @@ public sealed class CrossServerNode : IAsyncDisposable
                     var state = pair.Value;
                     if (!state.Authenticated && now - state.CreatedAtMs >= (long)_options.HandshakeTimeout.TotalMilliseconds)
                     {
-                        state.Close("握手超时");
+                        // 区分两种握手超时：连 Hello 都没来的，与 Hello 之后一条封帧都没发的。
+                        // 前者是网络/配置问题，后者是被重放的 Hello 或是半死的进程——排查方向完全不同。
+                        state.Close(state.Seal is null
+                            ? "握手超时：连 Hello 都没发来"
+                            : "握手超时：收到了 Hello 但没发过逐帧校验通过的帧");
                     }
                 }
             }
@@ -217,6 +262,7 @@ public sealed class CrossServerNode : IAsyncDisposable
 
     private sealed class ConnectionState
     {
+        public required CrossServerNode Owner { get; init; }
         public required IConnection Connection { get; init; }
         public required long CreatedAtMs { get; init; }
         public required FrameAssembler Assembler { get; init; }
@@ -241,7 +287,9 @@ public sealed class CrossServerNode : IAsyncDisposable
             if (Interlocked.Exchange(ref _closed, 1) != 0) return;
             Inbox.Writer.TryComplete();
             Connection.Close();
-            _ = reason; // 留参数是为了日志/断言的调用点可读，不在这一层打日志（没有 ILogSink）
+            // 原因不在这一层打日志（这里没有 ILogSink），但也不能丢掉：
+            // 「连接莫名断了」是最难查的一类故障，而断连时刻只有这里有全部上下文。
+            Owner.RaiseConnectionClosed(this, reason);
         }
     }
 
@@ -261,6 +309,7 @@ public sealed class CrossServerNode : IAsyncDisposable
 
             var state = new ConnectionState
             {
+                Owner = _node,
                 Connection = connection,
                 CreatedAtMs = _node._options.Clock.TimestampMs,
                 // 帧长上限要加上逐帧开销：封帧在载荷前又添了序号与 MAC，
@@ -465,6 +514,21 @@ public sealed class CrossServerNode : IAsyncDisposable
             // 处理器没跑完，副作用不完整，撤掉记账让重试真的重跑。
             if (dedupe) _dedupe.Forget(key);
             await ReplyErrorAsync(state, frame.RequestId, ex.Message).ConfigureAwait(false);
+            return;
+        }
+
+        // 应答放不进帧上限时，记账本身会变成一个陷阱：缓存里存的是「永远发不出去的东西」，
+        // 对端每次重试都拿同一份同样发不出去的应答，直到幂等窗口过期，而调用方一个错误也看不到。
+        // 所以尺寸要在记账之前判——处理器已经跑完（副作用已生效），能做的只有
+        // 撤掉记账 + 回一个能让调用方改行为的错误：重试无意义，该查的是应答为什么这么大。
+        int replySize = FrameCodec.GetFrameSize(payload.Length + CrossServerSeal.Overhead, FrameFlags.RpcResponse);
+        if (replySize > _options.MaxFrameSize + CrossServerSeal.Overhead)
+        {
+            if (dedupe) _dedupe.Forget(key);
+            await ReplyErrorAsync(state, frame.RequestId,
+                $"应答 {payload.Length} 字节，封帧后 {replySize} 字节，超过帧上限 " +
+                $"{_options.MaxFrameSize + CrossServerSeal.Overhead}：处理器已经执行，但结果发不回去。" +
+                "重试没有意义，请缩小应答或调大 CrossServerOptions.MaxFrameSize").ConfigureAwait(false);
             return;
         }
 

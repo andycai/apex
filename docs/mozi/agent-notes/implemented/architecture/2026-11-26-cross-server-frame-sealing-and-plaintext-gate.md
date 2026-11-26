@@ -60,12 +60,20 @@ KCP 的生产形态是受控内网或隧道。`--tls` 配 `--ws/--kcp` 仍然拒
 - 每帧多 40 字节与一次 HMAC；写侧序号靠 `SemaphoreSlim` 串行化（序号必须与写出顺序一致），读侧单读者。
 - 「已认证」的定义从「握手应答发出」改为「收到过一条 MAC 校验通过的帧」：重放的 `Hello` 仍能拿到合法应答，
   但连接不入 `LiveConnections`、且一直受握手超时约束——否则重放一条抓来的 `Hello` 就能永久占住连接槽。
-- 幂等记账顺序固定为「handler 跑完 → `Complete` → 回包」：回包抛出不能把已执行过的副作用记成「没执行过」，
+- 幂等记账顺序固定为「handler 跑完 → 判尺寸 → `Complete` → 回包」：回包抛出不能把已执行过的副作用记成「没执行过」，
   那正是 `idemToken` 要防的「算完、结果在回程丢了 → 重试又发一次奖」。只有 handler 本体抛异常才 `Forget`。
+- 应答超帧上限时改为「`Forget` + 回一条可读错误」，不是抛回 `PumpAsync`：后者会把缓存留成
+  「一份永远发不出去的应答」，对端每次重试都撞同一堵墙而看不到任何错误。处理器此时已经执行完，
+  所以错误信息必须说清「重试没有意义，改应答大小或 `MaxFrameSize`」。
+- `CrossServerNode.ConnectionClosed` 事件：`ConnectionState.Close` 丢掉的原因现在能出去。
+  这一层没有 `ILogSink`，但没有出口就等于「对端说连不上、本端一点动静都没有」。
+  握手超时的原因也分成「连 Hello 都没发」与「Hello 之后零封帧」两句——两者的排查方向不同。
+  `FrameRejects` 一并覆盖拆帧层（非法长度走不到验签层），否则「恒为 0」不再等于「没人发脏东西」。
 - 非环回部署必须显式传 `allowPlaintextPublicBind` / `--behind-encryption`，否则启动即失败。
   这条拒绝会打到每一个「直接把地址改成 0.0.0.0」的部署脚本上——这是它存在的理由。
 - 回归入口：`SelfTestCrossServer` 的 `HandshakeAsync`、`TamperedFramesAreRejectedAsync`
   （裸帧被拒且 handler 零执行、重放同一帧被拒、`CrossServerSealRoundTrip`）、`FakeNodeAckRejectedAsync`、
-  `HelloReplayOccupiesNothingAsync`（重放拿得到应答但不算已连接、零封帧则被握手超时收走）；
+  `HelloReplayOccupiesNothingAsync`（重放拿得到应答但不算已连接、零封帧则被握手超时收走、
+  断连原因能走出跨服层）、`OversizedReplyAsync`（超限应答回错误、链路存活、不被记成已完成）；
   以及 `SelfTestTransportSecurity` 的 `PlaintextBindingAsync`（策略四象限、三个传输真的拒绝启动、
   拒绝消息含 `allowPlaintextPublicBind`、跨服节点绑 `Any` 被拒）。

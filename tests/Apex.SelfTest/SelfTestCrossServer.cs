@@ -39,6 +39,7 @@ public static partial class SelfTestSuite
         await HelloReplayOccupiesNothingAsync().ConfigureAwait(false);
         await FakeNodeAckRejectedAsync().ConfigureAwait(false);
         await CallRoundTripAsync().ConfigureAwait(false);
+        await OversizedReplyAsync().ConfigureAwait(false);
         await RemoteDeathAsync().ConfigureAwait(false);
     }
 
@@ -183,6 +184,46 @@ public static partial class SelfTestSuite
     }
 
     /// <summary>
+    /// 应答超过帧上限：处理器已经跑完、结果发不回去。这种时候最坏的结局是
+    /// 「记账存了一份永远发不出去的应答」，于是对端每次重试都撞同一堵墙，而错误从不出现。
+    /// 正确结局是调用方拿到一句能改行为的错误，且链路还活着。
+    /// </summary>
+    private static async Task OversizedReplyAsync()
+    {
+        const int maxFrame = 4096;
+        await using var node = new CrossServerNode(new CrossServerOptions
+        {
+            NodeId = "arbiter-big",
+            Secret = CrossSecret,
+            Port = 0,
+            MaxFrameSize = maxFrame,
+        });
+        node.Map(CrossServerWire.BusinessMsgIdBase + 3,
+            (call, ct) => ValueTask.FromResult<byte[]?>(new byte[maxFrame * 2]));
+        await node.StartAsync().ConfigureAwait(false);
+
+        var resolver = new MapResolver();
+        resolver.Set("arbiter-big", new EndpointAddress("127.0.0.1", node.Port));
+        await using var client = new CrossServerClient(
+            new CrossServerOptions { NodeId = "logic-big", Secret = CrossSecret }, resolver);
+
+        var oversized = await client.CallAsync(new CrossServerRequest(
+            "arbiter-big", CrossServerWire.BusinessMsgIdBase + 3, 77, ReadOnlyMemory<byte>.Empty))
+            .ConfigureAwait(false);
+        Check("[80] 应答超过帧上限时回错误而不是静默丢结果",
+            !oversized.IsSuccess && oversized.Error!.Contains("超过帧上限", StringComparison.Ordinal), oversized.Error ?? string.Empty);
+        Check("[80] 超大应答的链路还能继续用（错误走的是同一条链路）", client.LinkCount == 1);
+
+        // 同一笔幂等重试：如果错误路径忘了 Forget，这里会命中缓存并再次尝试发同一份超大应答，
+        // 表现为连接被判死而不是一句可读的错误。
+        var retried = await client.CallAsync(new CrossServerRequest(
+            "arbiter-big", CrossServerWire.BusinessMsgIdBase + 3, 77, ReadOnlyMemory<byte>.Empty))
+            .ConfigureAwait(false);
+        Check("[80] 超限应答不会被记成「已完成」（重试仍然得到同一条可读错误）",
+            !retried.IsSuccess && retried.Error!.Contains("超过帧上限", StringComparison.Ordinal), retried.Error ?? string.Empty);
+    }
+
+    /// <summary>
     /// 判据 4：跨服服死了，本地逻辑服照常工作，且跨服调用是「立刻失败」而不是等到超时。
     /// </summary>
     private static async Task RemoteDeathAsync()
@@ -268,6 +309,12 @@ public static partial class SelfTestSuite
             Port = 0,
             HandshakeTimeout = TimeSpan.FromMilliseconds(300),
         });
+        // 断连原因必须能走出去：这一层没有日志实现，事件是宿主的唯一入口。
+        var closeReasons = new List<string>();
+        node.ConnectionClosed += (remote, reason) =>
+        {
+            lock (closeReasons) closeReasons.Add($"{remote}|{reason}");
+        };
         await node.StartAsync().ConfigureAwait(false);
 
         // 同一字节串握手两次：两次都会拿到合法 ack（服务端每次都出新 serverNonce），
@@ -285,7 +332,7 @@ public static partial class SelfTestSuite
                     .ConfigureAwait(false);
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 var ack = await link.ReadAsync(cts.Token).ConfigureAwait(false);
-                Check("[80] 重放的 Hello 也能拿到一价应答（它确实知道密钥）",
+                Check("[80] 重放的 Hello 也能拿到一份应答（它确实知道密钥）",
                     ack.MsgId == CrossServerWire.HelloAckMsgId);
             }
 
@@ -306,6 +353,15 @@ public static partial class SelfTestSuite
             }
 
             Check("[80] 零封帧的连接在握手超时后被断开", closed == 2);
+
+            List<string> reasons;
+            lock (closeReasons) reasons = new List<string>(closeReasons);
+            Check("[80] 断连原因能走出跨服层（宿主才能把它写进日志）",
+                reasons.Count == 2 && reasons.All(r => r.StartsWith("logic-a|握手超时", StringComparison.Ordinal)),
+                string.Join(" / ", reasons));
+            Check("[80] 原因区分了「连 Hello 都没发」与「Hello 之后零封帧」",
+                reasons.All(r => r.Contains("没发过逐帧校验通过的帧", StringComparison.Ordinal)),
+                string.Join(" / ", reasons));
         }
         finally
         {
