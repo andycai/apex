@@ -114,6 +114,9 @@ internal static class Program
         string? meshMaster = null;
         string? meshSecret = null;
         int meshPort = 0;
+        // 一次性探活：只发一条跨服调用就退出，运维用它回答「这台机器现在能不能打通对端」。
+        string? meshPing = null;
+        int meshPingCount = 1;
         for (int i = 0; i + 1 < args.Length; i++)
         {
             if (args[i] == "--mongo") mongo = args[i + 1];
@@ -150,6 +153,8 @@ internal static class Program
             if (args[i] == "--master") meshMaster = args[i + 1];
             if (args[i] == "--secret") meshSecret = args[i + 1];
             if (args[i] == "--node-port") meshPort = Number(name: "--node-port", text: args[i + 1]);
+            if (args[i] == "--mesh-ping") meshPing = args[i + 1];
+            if (args[i] == "--mesh-ping-count") meshPingCount = PositiveLimit("--mesh-ping-count", args[i + 1]);
         }
 
         // 上限是「积压多少条时拒绝启动」的判据，读不出来的数字绝不能悄悄变成 0 或默认值：
@@ -174,6 +179,38 @@ internal static class Program
         // 所以宿主不设它，用了分区仓储的宿主（见 Bench.CardSlg）才需要。
         InMemoryStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
         MySqlStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
+
+        // 跨服探活：发一条成员表帧（同版本在语义上是幂等的，不会改变对端状态），
+        // 打印成败与耗时。它和 --load 一样是纯客户端模式，不建服务端。
+        if (meshPing is not null)
+        {
+            if (string.IsNullOrEmpty(meshSecret))
+                throw new ArgumentException("--mesh-ping 需要 --secret：没有密钥连握手都过不去。", nameof(args));
+
+            var peers = ParsePeers(meshPeers, meshNodeName ?? "mesh-ping", 0, bindAddress);
+            var table = new NodeTable();
+            if (!table.TryApply(1, peers))
+                throw new ArgumentException("--mesh-ping 的节点表装不进去（--peers 里有坏项）。", nameof(args));
+
+            await using var probe = new CrossServerClient(
+                new CrossServerOptions { NodeId = meshNodeName ?? "mesh-ping", Secret = meshSecret }, table);
+            var payload = CrossServerWire.EncodeMembership(1, peers);
+            bool allOk = true;
+            for (int n = 1; n <= meshPingCount; n++)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var reply = await probe.CallAsync(new CrossServerRequest(
+                    meshPing, CrossServerWire.MembershipMsgId, 0L, payload), CancellationToken.None).ConfigureAwait(false);
+                clock.Stop();
+                allOk &= reply.IsSuccess;
+
+                // --mesh-ping-count > 1 时才打序号：退避是进程内状态，
+                // 连打两次是唯一能观察到它的方式（两个进程各打一次永远都看不到）。
+                string prefix = meshPingCount > 1 ? $"[mesh] ping#{n} {meshPing}" : $"[mesh] ping {meshPing}";
+                Console.WriteLine($"{prefix}: {(reply.IsSuccess ? "通" : "失败 " + reply.Error)} 用时 {clock.ElapsedMilliseconds}ms");
+            }
+            return allOk ? 0 : 1;
+        }
 
         // 纯客户端压测：不建服务端，连已经在跑的 --serve 进程。
         // 凭据从服务端日志里抄，文件每行 account:password（票由服务进程内的随机密钥签出，跨进程造不出来）。

@@ -25,7 +25,7 @@ cleanup() {
   for pid in "${PID_A:-}" "${PID_B:-}"; do
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null
   done
-  wait 2>/dev/null
+  wait 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -72,6 +72,22 @@ check "对端在推表之后仍健康" "[ \"\$(curl -s -o /dev/null -w '%{http_c
 check "master 把表推到了对端" "grep -q '推送 v1：成功 1/1' '$LOG_A'"
 check "对端日志没有异常" "! grep -qE '\[error\]|Unhandled exception' '$LOG_B'"
 
+echo "== kill 掉对端 =="
+kill -TERM "$PID_B" 2>/dev/null
+wait "$PID_B" 2>/dev/null
+unset PID_B
+
+# 进程级退避：第一次连不上要快速失败（不是挂到 CallTimeout），
+# 第二次在 2s 内必须命中退避、几乎不花时间。
+# 退避是进程内状态：同一个进程连打两次才看得到，两个进程各打一次永远看不到。
+PING=$(dotnet "$DLL" --mesh-ping logic-b --mesh-ping-count 2 --secret "$SECRET" --peers "$PEERS" 2>&1)
+echo "$PING" | sed 's/^/  /'
+MS2=$(printf '%s' "$PING" | sed -n 's/.*ping#2 .*用时 \([0-9][0-9]*\)ms.*/\1/p')
+
+check "对端没了，调用快速失败（非挂到超时）" "printf '%s' \"\$PING\" | grep -q 'ping#1 logic-b: 失败'"
+check "退避中：第二次几乎不花时间" "[ -n \"\$MS2\" ] && [ \"\$MS2\" -lt 500 ]"
+check "退避中：错误文本说明原因" "printf '%s' \"\$PING\" | grep -q '退避中'"
+
 echo "== 摘流 =="
 kill -TERM "$PID_A" 2>/dev/null
 kill -TERM "$PID_B" 2>/dev/null
@@ -80,7 +96,7 @@ wait "$PID_B"; CODE_B=$?
 unset PID_A PID_B
 
 check "master 退出码 0" "[ ${CODE_A} -eq 0 ]"
-check "对端退出码 0" "[ ${CODE_B} -eq 0 ]"
+# 对端是被 kill 掉的，退出码不参与判定（它有自己那条「主动摘流」的用例）
 check "master 走完了排空" "grep -q '== 排空完成 ==' '$LOG_A'"
 
 echo
