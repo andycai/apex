@@ -61,3 +61,24 @@
 2. **健康探测**：`CrossServerNode` 现在靠「握手失败/链路关闭」间接知道对端状态，没有主动探活。最小做法：PumpAsync 空闲超过 N 秒发一次 ping 帧，连续 M 次无回应则关闭链路。
 3. **端到端两进程自测**：`tests/Apex.SelfTest` 里只有进程内交叉服用例；网格的核心风险在真进程边界（DNS/端口/重启顺序）。建议在 `scripts/` 加 `mesh.sh`：起两个 `Server.Host` 进程 + 一条跨节点调用 + 杀一个看另一个是否 2s 内失败而不是挂死。
 4. **归属表的下发**：`ActorPlacement` 依赖编译期 `topology.json`。网格下节点数会变，需要一条「运行期归属变更」的路径；这是 #12 最大的一块，开工前要先定「谁写这张表」（master 节点 / 外部配置中心 / 一致性哈希自算）。
+
+## #12 剩余胶水（2026-11-26 停在这里，下一步从这里开工）
+
+已就位：`src/Apex.CrossServer/NodeTable.cs`（版本化运行期表，实现 `IEndpointResolver`）、
+`src/Apex.CrossServer/CrossServerWire.cs` 的 `MembershipMsgId = 0x2000_0005` /
+`EncodeMembership` / `TryDecodeMembership`、`Apex.Distribution.EndpointAddress.TryParse`。
+
+关键发现：`samples/Server.Host/Program.cs` **完全没有接 CrossServer**（grep `CrossServerClient|CrossServerNode` 无命中）。
+所以「两进程网格」不是接线，是先建装配：
+
+1. `CrossServerNode`（`src/Apex.CrossServer/CrossServerNode.cs:461` 的 `frame.MsgId != CallMsgId` 判断处）
+   加一条 `MembershipMsgId` 分支：解码 → `NodeTable.TryApply` → 记日志 `[membership] v{n} nodes={k}`。
+   注意别把这条帧交给 handler 注册表：它是框架帧，走业务路由会得到「没有为消息号注册处理器」。
+2. master 侧广播：`NodeTable.Changed` 事件 → 对 `table.Nodes` 里每个节点 `client.CallAsync(MembershipMsgId, EncodeMembership(...))`。
+   谁当 master 需要一个参数（`--master`）或由一个约定推出（表里第一个节点）；**不要**做自动选主。
+3. `Program.cs` 加 `--node <name>` 与 `--peers host:port,...`，装配 `CrossServerNode` + `CrossServerClient(table)`，
+   `Topology.Nodes` 退成初始表（`TryApply(1, ...)`），运行期表接管。
+4. `scripts/mesh.sh`：起 logic-a / logic-b 两个进程（不同 `--port`），A 调 B 一条业务消息；
+   再 kill B，验证 A 的调用 2s 内返回「退避中」而不是挂住。
+
+判据：`mesh.sh` 两个分支都 exit 0，且 A 的日志里能看到 `[membership] v1`。
