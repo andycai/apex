@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Apex.CrossServer;
@@ -9,6 +11,7 @@ using Apex.Demo.Proto;
 using Apex.Distribution;
 using Apex.Protocol;
 using Apex.Server;
+using Apex.Transport;
 using Apex.Transport.Tcp;
 
 namespace Apex.Demo;
@@ -29,8 +32,11 @@ public static partial class SelfTestSuite
     private static async Task CrossServerAsync()
     {
         CrossServerWireRoundTrip();
+        CrossServerSealRoundTrip();
         NodeRequiresSecret();
         await UnauthenticatedCallIsDroppedAsync().ConfigureAwait(false);
+        await TamperedFramesAreRejectedAsync().ConfigureAwait(false);
+        await FakeNodeAckRejectedAsync().ConfigureAwait(false);
         await CallRoundTripAsync().ConfigureAwait(false);
         await RemoteDeathAsync().ConfigureAwait(false);
     }
@@ -242,6 +248,190 @@ public static partial class SelfTestSuite
         {
             await game.StopAsync().ConfigureAwait(false);
         }
+    }
+
+    private static async Task<(TcpLink Link, byte[] Key)> HandshakeAsync(int port, string nodeId = "logic-a")
+    {
+        var secret = Encoding.UTF8.GetBytes(CrossSecret);
+        var link = await TcpLink.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, port), TimeSpan.FromSeconds(2),
+            FrameCodec.DefaultMaxFrameSize + CrossServerSeal.Overhead).ConfigureAwait(false);
+
+        var nonce = CrossServerWire.NewNonce();
+        await link.SendAsync(new Frame(FrameFlags.Notify, CrossServerWire.HelloMsgId, 0,
+            CrossServerWire.EncodeHello(nodeId, nonce, secret))).ConfigureAwait(false);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var ack = await link.ReadAsync(cts.Token).ConfigureAwait(false);
+        var ok = CrossServerWire.TryDecodeHelloAck(ack.Payload.Span, nonce, secret, out var serverNonce);
+        Check("[80] 握手应答的摘要能验证通过", ok);
+        return (link, CrossServerWire.DeriveFrameKey(secret, nonce, serverNonce));
+    }
+
+    /// <summary>
+    /// 已握手的连接上出现验不过的帧：裸帧、重放、改过载荷。
+    /// 这三种是本切片要挡的全部攻击面——光有握手只能保证「第一条消息来自知道密钥的人」。
+    /// </summary>
+    private static async Task TamperedFramesAreRejectedAsync()
+    {
+        await using var node = new CrossServerNode(new CrossServerOptions
+        {
+            NodeId = "arbiter",
+            Secret = CrossSecret,
+            Port = 0,
+        });
+        var handled = 0;
+        node.Map(CrossServerWire.BusinessMsgIdBase + 1, (call, ct) =>
+        {
+            Interlocked.Increment(ref handled);
+            return ValueTask.FromResult<byte[]?>(Array.Empty<byte>());
+        });
+        await node.StartAsync().ConfigureAwait(false);
+
+        // 1) 握手成功，然后发一个没封的调用帧：中间人把 uid 改掉的场景就是这个形状
+        var (raw, _) = await HandshakeAsync(node.Port).ConfigureAwait(false);
+        await using (raw)
+        {
+            var forged = CrossServerWire.EncodeCall(new CrossServerRequest(
+                "arbiter", CrossServerWire.BusinessMsgIdBase + 1, 1, ReadOnlyMemory<byte>.Empty, Uid: 1));
+            await raw.SendAsync(new Frame(FrameFlags.RpcRequest, CrossServerWire.CallMsgId, 1, forged))
+                .ConfigureAwait(false);
+
+            Check("[80] 握手之后的裸帧被拒并断链",
+                await WaitUntilAsync(() => node.FrameRejects >= 1).ConfigureAwait(false),
+                "(裸帧被当成合法调用接受了：握手之后的帧完全没有逐帧认证)");
+        }
+        CheckEq("[80] 裸帧的调用一次也没被执行", handled, 0);
+
+        // 2) 合法封帧照常执行，原样重放第二次必须被拒
+        var (raw2, key) = await HandshakeAsync(node.Port).ConfigureAwait(false);
+        await using (raw2)
+        {
+            var seal = new CrossServerSeal(key);
+            var frame = seal.Seal(new Frame(FrameFlags.RpcRequest, CrossServerWire.CallMsgId, 2,
+                CrossServerWire.EncodeCall(new CrossServerRequest(
+                    "arbiter", CrossServerWire.BusinessMsgIdBase + 1, 2, ReadOnlyMemory<byte>.Empty, Uid: 9))));
+
+            await raw2.SendAsync(frame).ConfigureAwait(false);
+            Check("[80] 合法封帧照常被执行",
+                await WaitUntilAsync(() => Volatile.Read(ref handled) == 1).ConfigureAwait(false));
+
+            await raw2.SendAsync(frame).ConfigureAwait(false);
+            Check("[80] 重放同一帧被拒并断链",
+                await WaitUntilAsync(() => node.FrameRejects >= 2).ConfigureAwait(false),
+                "(重放帧被接受了：序号没有挡住重放)");
+        }
+        CheckEq("[80] 重放没让调用执行第二次", handled, 1);
+    }
+
+    /// <summary>
+    /// 假节点：知道自己的端口，却不知道 secret。它只要回一个长度合法的应答，
+    /// 客户端就必须断开——否则「连到了谁」这件事在客户端这边从来没被验证过。
+    /// </summary>
+    private static async Task FakeNodeAckRejectedAsync()
+    {
+        var fake = new TcpServerTransport(IPAddress.Loopback, 0);
+        fake.Attach(new BadAckSink());
+        await fake.StartAsync(CancellationToken.None).ConfigureAwait(false);
+
+        try
+        {
+            var resolver = new MapResolver();
+            resolver.Set("liar", new EndpointAddress("127.0.0.1", fake.BoundPort));
+            await using var client = new CrossServerClient(new CrossServerOptions
+            {
+                NodeId = "logic-a",
+                Secret = CrossSecret,
+                HandshakeTimeout = TimeSpan.FromSeconds(2),
+            }, resolver);
+
+            var reply = await client.CallAsync(new CrossServerRequest(
+                "liar", CrossServerWire.BusinessMsgIdBase + 1, 1, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+
+            Check("[80] 应答摘要不对的假节点被客户端拒绝",
+                !reply.IsSuccess && (reply.Error ?? string.Empty).Contains("摘要不匹配", StringComparison.Ordinal),
+                reply.Error ?? "(假节点被当成真节点接受了)");
+        }
+        finally
+        {
+            await fake.StopAsync().ConfigureAwait(false);
+            await fake.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>假节点：收到 Hello 就回一个长度合法、摘要全 0 的应答。</summary>
+    private sealed class BadAckSink : ITransportSink
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<long, FrameAssembler> _assemblers = new();
+
+        public void OnConnected(IConnection connection)
+            => _assemblers[connection.Id] =
+                new FrameAssembler(FrameCodec.DefaultMaxFrameSize + CrossServerSeal.Overhead);
+
+        public void OnDisconnected(IConnection connection) => _assemblers.TryRemove(connection.Id, out _);
+
+        public void OnData(IConnection connection, ReadOnlyMemory<byte> data)
+        {
+            if (!_assemblers.TryGetValue(connection.Id, out var assembler)) return;
+            assembler.Append(data.Span);
+            while (assembler.TryRead(out var frame))
+            {
+                if (frame.MsgId != CrossServerWire.HelloMsgId) continue;
+
+                var payload = new byte[40];
+                BinaryPrimitives.WriteUInt64LittleEndian(payload, 7);
+                _ = connection.SendAsync(
+                    FrameCodec.ToArray(new Frame(FrameFlags.Notify, CrossServerWire.HelloAckMsgId, 0, payload)),
+                    CancellationToken.None);
+            }
+        }
+    }
+
+    /// <summary>逐帧封帧/拆帧，以及「重放、改载荷、改 requestId」三种篡改。</summary>
+    private static void CrossServerSealRoundTrip()
+    {
+        var secret = Encoding.UTF8.GetBytes(CrossSecret);
+
+        const ulong clientNonce = 0xA1A2A3A4A5A6A7A8UL;
+        const ulong serverNonce = 0x0102030405060708UL;
+        var ack = CrossServerWire.EncodeHelloAck(clientNonce, serverNonce, secret);
+        Check("[80] 握手应答能被同一密钥验证通过",
+            CrossServerWire.TryDecodeHelloAck(ack, clientNonce, secret, out var ackNonce) && ackNonce == serverNonce);
+        Check("[80] 应答换个客户端 nonce 就验不过（挡住把应答搬到别的连接上用）",
+            !CrossServerWire.TryDecodeHelloAck(ack, clientNonce + 1, secret, out _));
+        var badAck = (byte[])ack.Clone();
+        badAck[^1] ^= 0x01;
+        Check("[80] 应答摘要被改一个字节就验不过",
+            !CrossServerWire.TryDecodeHelloAck(badAck, clientNonce, secret, out _));
+
+        var key = CrossServerWire.DeriveFrameKey(secret, 1, 2);
+        Check("[80] 逐帧密钥按连接唯一（nonce 不同密钥就不同）",
+            key.AsSpan().SequenceEqual(CrossServerWire.DeriveFrameKey(secret, 1, 2))
+            && !key.AsSpan().SequenceEqual(CrossServerWire.DeriveFrameKey(secret, 1, 3)));
+
+        var sender = new CrossServerSeal(key);
+        var receiver = new CrossServerSeal(key);
+        var plain = new Frame(FrameFlags.RpcRequest, CrossServerWire.CallMsgId, 42, new byte[] { 1, 2, 3 });
+        var sealedFrame = sender.Seal(plain);
+        Check("[80] 封帧后仍能拆出原帧",
+            receiver.TryOpen(sealedFrame, out var opened, out var why)
+            && opened.MsgId == plain.MsgId && opened.RequestId == 42
+            && opened.Payload.Span.SequenceEqual(new byte[] { 1, 2, 3 }), why);
+
+        Check("[80] 同一帧重放被拒（序号不是期望值）",
+            !receiver.TryOpen(sealedFrame, out _, out var replayWhy) && replayWhy.Contains("序号"), replayWhy);
+
+        var tamperedPayload = sealedFrame.Payload.ToArray();
+        tamperedPayload[^1] ^= 0xFF;
+        Check("[80] 载荷被改一个字节就验不过",
+            !receiver.TryOpen(
+                new Frame(sealedFrame.Flags, sealedFrame.MsgId, sealedFrame.RequestId, tamperedPayload),
+                out _, out var macWhy) && macWhy.Contains("MAC"), macWhy);
+
+        Check("[80] requestId 被改也验不过（应答无法被错配到另一笔调用）",
+            !receiver.TryOpen(
+                new Frame(sealedFrame.Flags, sealedFrame.MsgId, 43, sealedFrame.Payload), out _, out var idWhy)
+            && idWhy.Contains("MAC"), idWhy);
     }
 
     /// <summary>测试用地址表。</summary>

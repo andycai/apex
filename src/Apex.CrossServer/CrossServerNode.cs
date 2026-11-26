@@ -110,13 +110,17 @@ public sealed class CrossServerNode : IAsyncDisposable
     private readonly ConcurrentDictionary<int, CrossServerHandler> _handlers = new();
     private readonly RequestDeduplicator _dedupe;
     private readonly CancellationTokenSource _lifetime = new();
+    /// <summary>握手密钥的字节形式。握手与逐帧密钥派生都要用，不必每条连接重算一遍。</summary>
+    private readonly byte[] _secret;
     private Task? _sweeper;
+    private long _frameRejects;
     private int _disposed;
 
     public CrossServerNode(CrossServerOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         options.EnsureNodeSide();
+        _secret = System.Text.Encoding.UTF8.GetBytes(options.Secret);
         _dedupe = new RequestDeduplicator(options.DedupeCapacity, options.DedupeWindow, options.Clock);
         _transport = new TcpServerTransport(
             options.ListenAddress ?? IPAddress.Loopback,
@@ -140,6 +144,12 @@ public sealed class CrossServerNode : IAsyncDisposable
             return n;
         }
     }
+
+    /// <summary>
+    /// 被逐帧校验拒掉的入站帧数。这个数是<b>安全信号</b>：正常情况下它永远是 0，
+    /// 非零就意味着有人能往这条链路上写字节，或者两端密钥已经不一致。
+    /// </summary>
+    public long FrameRejects => Interlocked.Read(ref _frameRejects);
 
     /// <summary>注册一个消息号的处理器。重复注册直接抛：静默覆盖会让后注册的那个永远收不到消息，而两端都不会报错。</summary>
     public void Map(int msgId, CrossServerHandler handler)
@@ -200,6 +210,9 @@ public sealed class CrossServerNode : IAsyncDisposable
         public required Channel<Frame> Inbox { get; init; }
         public string RemoteNode { get; set; } = string.Empty;
         public bool Authenticated { get; set; }
+
+        /// <summary>握手完成后才有值；null 期间只允许收 Hello。</summary>
+        public CrossServerSeal? Seal { get; set; }
         public Task? Pump { get; set; }
         private int _closed;
 
@@ -232,7 +245,9 @@ public sealed class CrossServerNode : IAsyncDisposable
             {
                 Connection = connection,
                 CreatedAtMs = _node._options.Clock.TimestampMs,
-                Assembler = new FrameAssembler(_node._options.MaxFrameSize),
+                // 帧长上限要加上逐帧开销：封帧在载荷前又添了序号与 MAC，
+                // 按裸载荷上限卡就会把本来合法的边界帧判成非法长度而断链。
+                Assembler = new FrameAssembler(_node._options.MaxFrameSize + CrossServerSeal.Overhead),
                 // 有界是硬要求：入站队列唯一的写者是传输层的读循环，
                 // 无界的话「对端发了 100 万个调用、本端处理不过来」会让内存跟着对端的速度涨。
                 // 满了就断掉这条连接——对端是可以重连的逻辑服，不是必须无损的终端玩家。
@@ -283,11 +298,29 @@ public sealed class CrossServerNode : IAsyncDisposable
             {
                 if (!state.Authenticated)
                 {
-                    if (!HandleHello(state, frame)) return;
+                    if (!await HandleHelloAsync(state, frame).ConfigureAwait(false)) return;
                     continue;
                 }
 
-                await HandleCallAsync(state, frame).ConfigureAwait(false);
+                var seal = state.Seal;
+                if (seal is null)
+                {
+                    Interlocked.Increment(ref _frameRejects);
+                    state.Close("已认证但缺少逐帧密钥");
+                    return;
+                }
+
+                if (!seal.TryOpen(frame, out var opened, out var reason))
+                {
+                    // 已握手的连接上出现验不过的帧：要么被改过，要么序号不对（重放/串线），
+                    // 要么对端版本不同。三种情况的正确反应都是断链——
+                    // 继续读下去等于让一个可能被篡改的对端继续代表玩家说话。
+                    Interlocked.Increment(ref _frameRejects);
+                    state.Close($"逐帧校验失败：{reason}");
+                    return;
+                }
+
+                await HandleCallAsync(state, opened).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { }
@@ -301,7 +334,7 @@ public sealed class CrossServerNode : IAsyncDisposable
         }
     }
 
-    private bool HandleHello(ConnectionState state, in Frame frame)
+    private async Task<bool> HandleHelloAsync(ConnectionState state, Frame frame)
     {
         if (frame.MsgId != CrossServerWire.HelloMsgId)
         {
@@ -309,18 +342,39 @@ public sealed class CrossServerNode : IAsyncDisposable
             return false;
         }
 
-        if (!CrossServerWire.TryDecodeHello(frame.Payload.Span, System.Text.Encoding.UTF8.GetBytes(_options.Secret), out var nodeId))
+        if (!CrossServerWire.TryDecodeHello(frame.Payload.Span, _secret, out var nodeId, out var clientNonce))
         {
             // 不区分「密钥错」与「格式错」：说清楚哪一步失败，等于把爆破的提示交给对方。
             state.Close("握手校验失败");
             return false;
         }
 
+        // 双方 nonce 一起派生逐帧密钥：单靠 secret 的话，同一对节点之间的所有连接共用一把密钥，
+        // 在一条连接上抓到的一帧就能搬到另一条连接上重放。
+        var serverNonce = CrossServerWire.NewNonce();
+        state.Seal = new CrossServerSeal(CrossServerWire.DeriveFrameKey(_secret, clientNonce, serverNonce));
         state.RemoteNode = nodeId;
+
+        try
+        {
+            // 先发应答再标记已认证：顺序反过来的话，应答还没出去就已经允许处理调用，
+            // 对端可能在本端发出应答之前就收到一条「已认证但还没确认密钥」的帧。
+            await state.Connection.SendAsync(
+                    FrameCodec.ToArray(
+                        new Frame(FrameFlags.Notify, CrossServerWire.HelloAckMsgId, 0,
+                            CrossServerWire.EncodeHelloAck(clientNonce, serverNonce, _secret)),
+                        _options.MaxFrameSize + CrossServerSeal.Overhead),
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // 应答发不出去说明这条连接已经不可用；不标记认证，让超时/断开流程收尾。
+            state.Close("握手应答发送失败");
+            return false;
+        }
+
         state.Authenticated = true;
-        _ = state.Connection.SendAsync(
-            FrameCodec.ToArray(new Frame(FrameFlags.Notify, CrossServerWire.HelloAckMsgId, 0, ReadOnlyMemory<byte>.Empty)),
-            CancellationToken.None);
         return true;
     }
 
@@ -392,9 +446,7 @@ public sealed class CrossServerNode : IAsyncDisposable
     private Task SendReplyAsync(ConnectionState state, int requestId, byte[] payload)
     {
         var reply = new Frame(FrameFlags.RpcResponse, CrossServerWire.CallReplyMsgId, requestId, payload);
-        return state.Connection
-            .SendAsync(FrameCodec.ToArray(reply, _options.MaxFrameSize), CancellationToken.None)
-            .AsTask();
+        return SendSealedAsync(state, reply);
     }
 
     private Task ReplyErrorAsync(ConnectionState state, int requestId, string message)
@@ -404,8 +456,28 @@ public sealed class CrossServerNode : IAsyncDisposable
             CrossServerWire.CallReplyMsgId,
             requestId,
             new ErrorPayload(ErrorCodes.Internal, message).Encode());
+        return SendSealedAsync(state, reply);
+    }
+
+    /// <summary>
+    /// 出站统一入口。<b>所有</b>握手之后的帧都必须走这里——
+    /// 留一条绕过封帧的旁路，那条旁路就是中间人唯一需要盯住的地方。
+    /// </summary>
+    private Task SendSealedAsync(ConnectionState state, Frame frame)
+    {
+        if (state.Seal is null)
+        {
+            state.Close("未握手就想发送业务帧");
+            return Task.CompletedTask;
+        }
+
+        // 单读者（Pump）是这里唯一的发送者，序号顺序天然成立；
+        // 一旦将来有第二个发送者，必须在这里补一道发送闸门，否则序号会乱。
+        var sealedFrame = state.Seal.Seal(frame);
         return state.Connection
-            .SendAsync(FrameCodec.ToArray(reply, _options.MaxFrameSize), CancellationToken.None)
+            .SendAsync(
+                FrameCodec.ToArray(sealedFrame, _options.MaxFrameSize + CrossServerSeal.Overhead),
+                CancellationToken.None)
             .AsTask();
     }
 

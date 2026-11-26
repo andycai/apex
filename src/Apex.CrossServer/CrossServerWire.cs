@@ -55,6 +55,12 @@ public static class CrossServerWire
     /// <summary>HMAC 输入里区分用途的前缀。少了它，同一条握手摘要就有可能被挪去当别的东西用。</summary>
     private const string HandshakeContext = "apex-cross/hello/v1";
 
+    /// <summary>握手应答的 HMAC 前缀。与逐帧 MAC 分开：一张 ack 摘要不能挪去当某一帧的 MAC 用。</summary>
+    private const string HelloAckContext = "apex-cross/helloack/v1";
+
+    /// <summary>逐帧 MAC 密钥的派生前缀（KDF）。与帧 MAC 本身的前缀也不共用。</summary>
+    private const string FrameKeyContext = "apex-cross/kdf/v1";
+
     public static bool IsInternalMsgId(int msgId) => msgId >= InternalMsgIdBase && msgId <= InternalMsgIdEnd;
 
     /// <summary>是不是通道自身的控制帧。控制帧永远不能当成业务调用的目标消息号。</summary>
@@ -84,8 +90,16 @@ public static class CrossServerWire
     /// 返回一个"未认证的连接"让它继续收帧，等于把鉴权做成摆设。
     /// </summary>
     public static bool TryDecodeHello(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> secret, out string nodeId)
+        => TryDecodeHello(payload, secret, out nodeId, out _);
+
+    /// <summary>
+    /// 解握手并取回对端 nonce。nonce 是逐帧密钥的一半：不取回来，逐帧 MAC 的密钥就只能两端各自猜。
+    /// </summary>
+    public static bool TryDecodeHello(
+        ReadOnlySpan<byte> payload, ReadOnlySpan<byte> secret, out string nodeId, out ulong nonce)
     {
         nodeId = string.Empty;
+        nonce = 0;
         if (payload.Length < 4) return false;
 
         int idLength = BinaryPrimitives.ReadInt32LittleEndian(payload);
@@ -94,12 +108,83 @@ public static class CrossServerWire
         var idBytes = payload.Slice(4, idLength);
         nodeId = Encoding.UTF8.GetString(idBytes);
         var nonceOffset = 4 + idLength;
-        var nonce = BinaryPrimitives.ReadUInt64LittleEndian(payload.Slice(nonceOffset, 8));
+        nonce = BinaryPrimitives.ReadUInt64LittleEndian(payload.Slice(nonceOffset, 8));
         var presented = payload.Slice(nonceOffset + 8, 32);
 
         Span<byte> expected = stackalloc byte[32];
         ComputeHandshakeMac(nodeId, nonce, secret).CopyTo(expected);
         return CryptographicOperations.FixedTimeEquals(presented, expected);
+    }
+
+    /// <summary>
+    /// 握手应答载荷：serverNonce(8) + mac(32)。
+    ///
+    /// <para>
+    /// 应答必须带摘要，否则「连到一个假节点」和「连到真节点」在客户端看来一模一样：
+    /// 假节点只要回 8 个字节的 nonce，客户端就会开始按派生密钥发帧，而那把密钥是可算的——
+    /// 摘要证明对端真的知道 secret，也就顺带做了密钥确认。
+    /// </para>
+    /// </summary>
+    public static byte[] EncodeHelloAck(ulong clientNonce, ulong serverNonce, ReadOnlySpan<byte> secret)
+    {
+        var payload = new byte[8 + 32];
+        BinaryPrimitives.WriteUInt64LittleEndian(payload, serverNonce);
+        ComputeHelloAckMac(clientNonce, serverNonce, secret).CopyTo(payload, 8);
+        return payload;
+    }
+
+    /// <summary>验握手应答并取回服务端 nonce。摘要不匹配返回 false，调用方必须断开。</summary>
+    public static bool TryDecodeHelloAck(
+        ReadOnlySpan<byte> payload, ulong clientNonce, ReadOnlySpan<byte> secret, out ulong serverNonce)
+    {
+        serverNonce = 0;
+        if (payload.Length != 8 + 32) return false;
+
+        serverNonce = BinaryPrimitives.ReadUInt64LittleEndian(payload);
+        Span<byte> expected = stackalloc byte[32];
+        ComputeHelloAckMac(clientNonce, serverNonce, secret).CopyTo(expected);
+        return CryptographicOperations.FixedTimeEquals(payload.Slice(8, 32), expected);
+    }
+
+    private static byte[] ComputeHelloAckMac(ulong clientNonce, ulong serverNonce, ReadOnlySpan<byte> secret)
+    {
+        using var hmac = new HMACSHA256(secret.ToArray());
+        var context = Encoding.UTF8.GetBytes(HelloAckContext);
+        var buffer = new byte[context.Length + 16];
+        context.CopyTo(buffer, 0);
+        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(context.Length), clientNonce);
+        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(context.Length + 8), serverNonce);
+        return hmac.ComputeHash(buffer);
+    }
+
+    /// <summary>
+    /// 逐帧 MAC 的会话密钥：secret 与双方 nonce 一起派生，每条连接一把。
+    ///
+    /// <para>
+    /// 两条连接共用一把密钥时，把 A 连接上抓到的一帧搬到 B 连接上就能通过 MAC 校验；
+    /// 把 nonce 绑进来之后，帧只在它自己那条连接里有效。
+    /// </para>
+    /// </summary>
+    public static byte[] DeriveFrameKey(ReadOnlySpan<byte> secret, ulong clientNonce, ulong serverNonce)
+    {
+        using var hmac = new HMACSHA256(secret.ToArray());
+        var context = Encoding.UTF8.GetBytes(FrameKeyContext);
+        var buffer = new byte[context.Length + 16];
+        context.CopyTo(buffer, 0);
+        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(context.Length), clientNonce);
+        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(context.Length + 8), serverNonce);
+        return hmac.ComputeHash(buffer);
+    }
+
+    /// <summary>
+    /// 握手 nonce。非零只是为了避免出现「一串 0」这种测试里看不出差异的值；
+    /// 安全性不靠它是否唯一，而靠它参与派生后每条连接一把密钥。
+    /// </summary>
+    public static ulong NewNonce()
+    {
+        Span<byte> bytes = stackalloc byte[8];
+        RandomNumberGenerator.Fill(bytes);
+        return BinaryPrimitives.ReadUInt64LittleEndian(bytes);
     }
 
     private static byte[] ComputeHandshakeMac(string nodeId, ulong nonce, ReadOnlySpan<byte> secret)

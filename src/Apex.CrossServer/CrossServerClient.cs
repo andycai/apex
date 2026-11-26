@@ -80,7 +80,7 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
                 requestId,
                 CrossServerWire.EncodeCall(request));
 
-            await link.Transport.SendAsync(frame, ct).ConfigureAwait(false);
+            await link.SendAsync(frame, ct).ConfigureAwait(false);
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(_options.CallTimeout);
@@ -134,14 +134,35 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
         private readonly CrossServerClient _owner;
         private readonly string _node;
 
-        private Link(CrossServerClient owner, string node, TcpLink transport)
+        /// <summary>封帧的闸门。逐帧序号必须与写出顺序一致，否则接收端会把合法帧判成重放。</summary>
+        private readonly SemaphoreSlim _sendGate = new(1, 1);
+
+        private Link(CrossServerClient owner, string node, TcpLink transport, CrossServerSeal seal)
         {
             _owner = owner;
             _node = node;
             Transport = transport;
+            Seal = seal;
         }
 
         public TcpLink Transport { get; }
+
+        /// <summary>握手时派生的会话密钥。只在这一层持有，不外泄给调用方。</summary>
+        public CrossServerSeal Seal { get; }
+
+        /// <summary>封帧 + 发送。序号在闸门内取，保证「先取的序号先写出」。</summary>
+        public async ValueTask SendAsync(Frame frame, CancellationToken ct)
+        {
+            await _sendGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await Transport.SendAsync(Seal.Seal(frame), ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendGate.Release();
+            }
+        }
         public ConcurrentDictionary<int, TaskCompletionSource<CrossServerReply>> Pending { get; } = new();
         public int NextRequestId;
         public bool IsAlive => !_reader.IsCompleted;
@@ -156,10 +177,11 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(options.ConnectTimeout);
             var transport = await TcpLink.ConnectAsync(
-                endpoint, options.ConnectTimeout, options.MaxFrameSize, options.SocketBufferBytes, cts.Token)
+                endpoint, options.ConnectTimeout, options.MaxFrameSize + CrossServerSeal.Overhead,
+                options.SocketBufferBytes, cts.Token)
                 .ConfigureAwait(false);
 
-            var link = new Link(owner, node, transport);
+            CrossServerSeal seal;
             try
             {
                 var nonce = NewNonce();
@@ -174,6 +196,14 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
                 var ack = await transport.ReadAsync(handshake.Token).ConfigureAwait(false);
                 if (ack.MsgId != CrossServerWire.HelloAckMsgId)
                     throw new InvalidOperationException($"握手被拒（对端回 0x{ack.MsgId:X8}）");
+
+                // 应答必须验摘要。不验的话「对端到底持不持有 secret」在客户端这边从未被确认过：
+                // 一个只回 8 字节 nonce 的假节点，就能让本端乖乖按派生密钥发帧，
+                // 而它只需要截下 Hello 里的 nonce 就能自己算出同一把密钥。
+                if (!CrossServerWire.TryDecodeHelloAck(ack.Payload.Span, nonce, secret, out var serverNonce))
+                    throw new InvalidOperationException("握手应答摘要不匹配（对端不持有密钥，或中间人改写了应答）");
+
+                seal = new CrossServerSeal(CrossServerWire.DeriveFrameKey(secret, nonce, serverNonce));
             }
             catch
             {
@@ -181,6 +211,7 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
                 throw;
             }
 
+            var link = new Link(owner, node, transport, seal);
             link._reader = link.ReadLoopAsync();
             return link;
         }
@@ -207,12 +238,7 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
             throw new InvalidOperationException($"节点地址「{address.Host}」没有可用的 IP");
         }
 
-        private static ulong NewNonce()
-        {
-            Span<byte> bytes = stackalloc byte[8];
-            System.Security.Cryptography.RandomNumberGenerator.Fill(bytes);
-            return System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes);
-        }
+        private static ulong NewNonce() => CrossServerWire.NewNonce();
 
         private async Task ReadLoopAsync()
         {
@@ -221,6 +247,13 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
                 while (true)
                 {
                     var frame = await Transport.ReadAsync().ConfigureAwait(false);
+
+                    // 逐帧校验失败不「跳过继续读」：序号一旦对不上，这条连接上
+                    // 后续每一帧都可能是攻击者挑过的。断掉，让上层重连，重连会换一把新密钥。
+                    if (!Seal.TryOpen(frame, out var opened, out var reason))
+                        throw new InvalidOperationException($"逐帧校验失败：{reason}");
+
+                    frame = opened;
                     if (frame.MsgId != CrossServerWire.CallReplyMsgId) continue;
                     if (!Pending.TryRemove(frame.RequestId, out var tcs)) continue;
 
