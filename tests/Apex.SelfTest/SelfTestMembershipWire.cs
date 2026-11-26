@@ -6,7 +6,7 @@ namespace Apex.Demo;
 public static partial class SelfTestSuite
 {
     /// <summary>成员表的线上形态：能原样往返，坏帧必须被拒（长度前缀来自对端，不能信）。</summary>
-    private static void MembershipWireAsync()
+    private static async Task MembershipWireAsync()
     {
         var nodes = new Dictionary<string, EndpointAddress>(StringComparer.Ordinal)
         {
@@ -47,5 +47,38 @@ public static partial class SelfTestSuite
             && resolved.Port == 7002);
         Check("[96] 节点丢弃重复版本", !node.ApplyMembership(bytes) && node.Membership.Version == 7);
         Check("[96] 节点丢弃坏帧", !node.ApplyMembership(new byte[] { 1, 2, 3 }));
+
+        // master 推送：表一换版本就推给表里每个节点（自己跳过），失败不重试
+        var published = new List<(string Node, int Version)>();
+        var publisher = new NodeTable();
+        var failures = new HashSet<string>(StringComparer.Ordinal) { "logic-c" };
+        // 先把表就位再造 pusher：订阅发生在变更之后，第一次 TryApply 才不会和手动推并发，
+        // 否则断言数的是「自动推 + 手动推」两轮的和。
+        publisher.TryApply(1, Map(("logic-a", "127.0.0.1:7001"), ("logic-b", "127.0.0.1:7002"),
+            ("logic-c", "127.0.0.1:7003")));
+
+        using var pusher = new MembershipPublisher(
+            publisher,
+            (node, msgId, payload, _) =>
+            {
+                CrossServerWire.TryDecodeMembership(payload, out int v, out var _);
+                published.Add((node, v));
+                return Task.FromResult(!failures.Contains(node) && msgId == CrossServerWire.MembershipMsgId);
+            },
+            shouldSend: n => n != "logic-a");
+
+        await pusher.PublishAsync();
+        Check("[96] 推给除自己外的每个节点", published.Count == 2
+            && published.Exists(p => p.Node == "logic-b") && published.Exists(p => p.Node == "logic-c"));
+        Check("[96] 推的是当前版本", published.TrueForAll(p => p.Version == 1) && pusher.PublishedVersion == 1);
+        Check("[96] 失败计数只记没送达的", pusher.Sends == 2 && pusher.Failures == 1);
+
+        published.Clear();
+        await pusher.PublishAsync();
+        Check("[96] 表没变也能手动再推（启动时就位用）", published.Count == 2);
+
+        publisher.TryApply(2, Map(("logic-b", "127.0.0.1:7002")));
+        await Task.Delay(50);
+        Check("[96] 表变更自动推一次新版本", published.Exists(p => p.Version == 2) && pusher.PublishedVersion == 2);
     }
 }
