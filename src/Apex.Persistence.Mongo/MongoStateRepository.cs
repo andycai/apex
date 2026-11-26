@@ -39,11 +39,44 @@ public sealed class MongoOptions
     /// </summary>
     public int MaxConnecting { get; init; } = 64;
 
-    /// <summary>把池参数应用到驱动设置上。两处 <c>Create</c> 都要调，否则两个仓储行为不一致。</summary>
-    internal void ApplyPool(MongoClientSettings settings)
+    /// <summary>
+    /// 写关注。默认「多数派确认 + 落 journal」。
+    ///
+    /// <para>
+    /// 这个仓储里每一笔写几乎都是「已经回包给客户端」的写（扣金币、领奖励、发邮件）。
+    /// 驱动默认的 <c>w:1</c> 在 primary 崩掉时会丢掉最后一段已确认的写，而唯一副本就在
+    /// 那台机器的内存里 —— 玩家看到的是「钱扣了、东西没进包」，事后无从对账。
+    /// </para>
+    ///
+    /// <para>
+    /// 代价是每次写多一次跨节点往返并等 journal（约 w:1 的 1/2~1/3 吞吐）。
+    /// 单机 mongod 跑 <c>w:majority</c> 只会退化成 w:1 却仍然等 journal，
+    /// 那种环境请显式给 <see cref="WriteConcern.Acknowledged"/> —— 所以它是配置项，不是硬编码。
+    /// </para>
+    /// </summary>
+    public WriteConcern WriteConcern { get; init; } = DefaultWriteConcern;
+
+    /// <summary>默认写关注：<c>w:majority</c> 且要求落 journal。</summary>
+    public static WriteConcern DefaultWriteConcern => WriteConcern.WMajority.With(journal: true);
+
+    /// <summary>
+    /// 把「majority」/「1」这类配置字符串解成写关注。null 或空 = 没配（返回 null，由调用方用默认）。
+    /// 认不出来就抛：静默回退到默认会让「我明明配了 w:1」变成没法排查的谜。
+    /// </summary>
+    public static WriteConcern? ParseWriteConcern(string? text) => text?.Trim().ToLowerInvariant() switch
+    {
+        null or "" => null,
+        "majority" or "w:majority" => DefaultWriteConcern,
+        "1" or "w:1" or "local" or "acknowledged" => WriteConcern.Acknowledged,
+        _ => throw new ArgumentException($"写关注只认 majority / 1（local），收到的是 {text}"),
+    };
+
+    /// <summary>把池参数与写关注应用到驱动设置上。所有 <c>Create</c> 都要调，否则仓储之间行为不一致。</summary>
+    public void Apply(MongoClientSettings settings)
     {
         if (MaxConnectionPoolSize > 0) settings.MaxConnectionPoolSize = MaxConnectionPoolSize;
         if (MaxConnecting > 0) settings.MaxConnecting = MaxConnecting;
+        settings.WriteConcern = WriteConcern;
     }
 }
 
@@ -94,7 +127,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>
         settings.ConnectTimeout = options.OperationTimeout;
         settings.ServerSelectionTimeout = options.OperationTimeout;
         settings.SocketTimeout = options.OperationTimeout;
-        options.ApplyPool(settings);
+        options.Apply(settings);
 
         var client = new MongoClient(settings);
         var database = client.GetDatabase(options.Database);

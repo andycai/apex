@@ -54,7 +54,7 @@ public sealed class MongoAuditSink : IAuditSink
     {
         var settings = MongoClientSettings.FromConnectionString(options.ConnectionString);
         settings.ServerSelectionTimeout = options.OperationTimeout;
-        options.ApplyPool(settings);
+        options.Apply(settings);
         return new MongoAuditSink(
             new MongoClient(settings).GetDatabase(options.Database), collectionName, options.OperationTimeout);
     }

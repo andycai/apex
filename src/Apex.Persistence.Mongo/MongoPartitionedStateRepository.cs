@@ -108,7 +108,7 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateB
         settings.ConnectTimeout = options.OperationTimeout;
         settings.ServerSelectionTimeout = options.OperationTimeout;
         settings.SocketTimeout = options.OperationTimeout;
-        options.ApplyPool(settings);
+        options.Apply(settings);
 
         return new MongoPartitionedStateRepository<TState>(
             new MongoClient(settings).GetDatabase(options.Database),

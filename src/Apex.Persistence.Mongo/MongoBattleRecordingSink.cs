@@ -46,7 +46,7 @@ public sealed class MongoBattleRecordingSink : IBattleRecordingSink
         settings.ConnectTimeout = options.OperationTimeout;
         settings.ServerSelectionTimeout = options.OperationTimeout;
         settings.SocketTimeout = options.OperationTimeout;
-        options.ApplyPool(settings);
+        options.Apply(settings);
 
         var database = new MongoClient(settings).GetDatabase(options.Database);
         return new MongoBattleRecordingSink(database, collectionName);

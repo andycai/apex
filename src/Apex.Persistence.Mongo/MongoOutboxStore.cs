@@ -68,7 +68,7 @@ public sealed class MongoOutboxStore : IOutboxStore
     {
         var settings = MongoClientSettings.FromConnectionString(options.ConnectionString);
         settings.ServerSelectionTimeout = options.OperationTimeout;
-        options.ApplyPool(settings);
+        options.Apply(settings);
         return new MongoOutboxStore(
             new MongoClient(settings).GetDatabase(options.Database), collectionName, options.OperationTimeout);
     }
