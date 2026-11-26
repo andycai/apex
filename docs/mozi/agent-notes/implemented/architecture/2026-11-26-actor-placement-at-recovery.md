@@ -23,7 +23,7 @@ Status: implemented
 
 - 恢复写入阶段会重建**空集合**（`CreateCollectionAsync`）：drop 之后没人写它，不建就整个消失，而「集合不存在」与「集合存在但没有数据」在下游是两件事。
 - 宿主从生成物取节点身份：`NodeId = Topology.LocalNode`、`ClusterNodes = Topology.Nodes`（**仅当 `Topology.Nodes.Length > 1`**）。单节点时刻意不填：填了会让「未登记的 kind」从「单机不用管」变成「一律不归本地」，一个漏登记的新 kind 的定时器就永远不被装回来。同理单节点直接取 `ActorPlacement.Local`，不走「构造出来反正恒真」的两层。
-- 启动日志打一行 `[placement]`：整体归本机的 kind、归别的节点的 kind、哪些 kind 还要过 uid 环。用 `IsKindOwned` 而不是拿空 key 问 `IsLocal`——后者会把 player 报成「归别的节点」（空 key 解析不出 uid），比不打印更误导。
+- 启动日志打一行 `[placement]`：整体归本机的 kind、归别的节点的 kind、哪些 kind 还要过 uid 环。用 `ClassifyKinds` 而不是拿空 key 问 `IsLocal`——后者会把 player 报成「归别的节点」（空 key 解析不出 uid），比不打印更误导。
 - `TimerOptions.Placement`（`Func<ActorId, bool>?`，null = 全部本地）让 `RecoverAsync` 跳过不归本节点的定时器，`RecoveredSkipped` 把这个数字打进启动日志。
 - `OutboxRecovery.ReplayAsync` 增加 `isLocal` 并返回 `OutboxReplayResult(Owners, Skipped)`。**跳过的不删**：定时器可以按 due 时间重放，副作用删掉就是永久丢一次发奖。
 - 单节点部署下两个来源都给不出别的答案，默认行为不变。
@@ -55,3 +55,11 @@ Status: implemented
 这一片只做了「不该我装的不装」。真正要多实例跑还缺：租约与故障检测（`PlayerRouter.SetNodes` 至今无调用者，环是启动时固定的）、节点故障时的接管协议与 fencing token、`WrongNode` 带上目标地址让客户端能被重定向、登录阶段的归属互斥、以及跨节点幂等去重表。在这些补齐之前，README 里「多实例部署（当前不支持）」的结论不变。
 
 回归入口 `dotnet run --project samples/Server.Host` 的 `[87]` 用例：放置判定的 kind/uid/非数字 key 三档，定时器恢复只装归本节点的（含「全部不归本地时一条都不装」），outbox 恢复只投归本节点的属主且跳过的留在库里。
+
+## 还没解决的一条，先写在明处
+
+`PlayerRouter` 的节点集合来自 `Topology.Nodes`（全集群），而 zone 否决在 `IsLocal`
+第一层就返回。若将来 `owners[]` 登记了第二个 zone，环可能把 z1 的某个 uid 判给 z2 的
+节点，而该节点被 zone 层否掉、z1 的其它节点又被环否掉——那个玩家谁都恢复不了，且没有
+任何日志。当前拓扑只有 `z1/node-1` 且宿主走单节点分支，所以今天不可达。
+两条出路：宿主侧把环的节点集合按 zone 过滤，或在 `ActorPlacement` 里断言两者一致。
