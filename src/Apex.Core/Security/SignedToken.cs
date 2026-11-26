@@ -194,6 +194,44 @@ public sealed class SignedToken
     /// <summary>当前用于签发的编号。运维确认「新钥匙生效了吗」看的就是它。</summary>
     public string IssuingKid => _ring.IssuingKid;
 
+    /// <summary>
+    /// 从 base64 密钥构造：部署时密钥来自环境变量或挂载文件，不来自进程内随机。
+    ///
+    /// <para>
+    /// 为什么必须能外部注入：<see cref="CreateRandom"/> 每次启动换一把钥匙，
+    /// 于是「滚动发布」在客户端看来是全员被登出——重连要么失败，要么退化成重登，
+    /// 而重登在灰度和运维窗口里是最容易被误判成「服务挂了」的现象。
+    /// </para>
+    /// <para>
+    /// 为什么用 base64 而不是十六进制字符串：32 字节随机数写成十六进制是 64 个字符，
+    /// 运维复制粘贴时少一个字符不会被发现，而 base64 的长度是自校验的（解码后长度必须 ≥ 32）。
+    /// </para>
+    /// </summary>
+    /// <param name="keyBase64">base64 编码的密钥材料，解码后不少于 32 字节。</param>
+    /// <exception cref="ArgumentException">不是合法 base64，或解码后不足 32 字节（消息里带实际长度）。</exception>
+    public static SignedToken FromBase64(
+        string keyBase64, TimeSpan? clockSkew = null, TimeSpan? maxLifetime = null, IClock? clock = null,
+        TokenRevocations? revocations = null)
+    {
+        if (string.IsNullOrWhiteSpace(keyBase64))
+            throw new ArgumentException("签名密钥为空：部署时必须从环境变量或挂载文件注入", nameof(keyBase64));
+
+        byte[] material;
+        try
+        {
+            material = Convert.FromBase64String(keyBase64.Trim());
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException($"签名密钥不是合法的 base64（{ex.Message}）", nameof(keyBase64), ex);
+        }
+
+        if (material.Length < 32)
+            throw new ArgumentException($"签名密钥太短：解码后 {material.Length} 字节，至少要 32 字节", nameof(keyBase64));
+
+        return new SignedToken(material, clockSkew, maxLifetime, clock, revocations);
+    }
+
     public static SignedToken CreateRandom(
         TimeSpan? clockSkew = null, TimeSpan? maxLifetime = null, IClock? clock = null,
         TokenRevocations? revocations = null)

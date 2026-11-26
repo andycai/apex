@@ -180,6 +180,15 @@ internal static class Program
         InMemoryStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
         MySqlStateRepository<PlayerState>.DefaultTypeInfo = DemoJson.Default.PlayerState;
 
+        // 密钥的第二个来源是环境变量：命令行参数会出现在 `ps`、容器 spec 和 CI 日志里，
+        // 而密钥是这些东西里最不该留痕的一项。命令行仍优先（本地调试方便），
+        // 但两个来源都过一遍 SecretSource 的占位值检查——「配了 changeme」和「没配」一样危险。
+        bool secretFromCli = !string.IsNullOrEmpty(meshSecret);
+        meshSecret ??= SecretSource.Optional("APEX_MESH_SECRET");
+        if (secretFromCli)
+            meshSecret = SecretSource.Require("--secret", _ => meshSecret);   // 同一套占位值检查
+
+
         // 跨服探活：发一条成员表帧（同版本在语义上是幂等的，不会改变对端状态），
         // 打印成败与耗时。它和 --load 一样是纯客户端模式，不建服务端。
         if (meshPing is not null)
@@ -626,7 +635,11 @@ internal static class Program
         // 两条凭据路径都由宿主注入：handler 只认校验出来的 uid，不认客户端自报的账号。
         // 密码路径算 21 万轮 PBKDF2；票路径只验签，为的就是省掉那次哈希。
         LoginHandler.VerifyPassword = DemoAccounts.Verify;
+        // 先取一次 Tokens，让密钥来源定下来，再打印：放在赋值之后就不会出现「日志写 random、实际用的 env」
         LoginHandler.VerifyTicket = DemoAuth.Tokens.VerifyClaims;
+        Console.WriteLine(DemoAuth.TokenKeySource == "env"
+            ? "[token] 签名密钥来自 APEX_TOKEN_KEY（滚动发布不会踢人）"
+            : "[token] 签名密钥是进程内随机（仅限开发；生产请注入 APEX_TOKEN_KEY，否则每次重启全员重登）");
         // 恢复码用独立密钥做 HMAC 派生，不复用票据签名器：票据寿命上限 7 天，
         // 而恢复码要活几年；塞进同一个签发器只能靠放松上限，那会把票据的安全边界一起放松。
         LoginHandler.IssueRecoveryCode = RecoveryCodes.Of;
