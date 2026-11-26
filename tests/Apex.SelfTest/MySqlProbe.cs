@@ -63,6 +63,12 @@ public static class MySqlProbe
         // ── 首次写入：INSERT 分支 ──
         SelfTestSuite.CheckEq("首次写入（expectedVersion=0）返回 1",
             await repo.SaveAsync(key, new PlayerState { Uid = 9001, Coins = 10 }, 0, ct).ConfigureAwait(false), 1L);
+
+        // 状态字节数：真 JSON 长度（不是占位 0）。分区仓储的实现在另一处，
+        // 那条路径由 [103] 在内存假件上钉住语义，这里只验单文档这条真实现。
+        var estimated = repo.EstimateBytes(key, new PlayerState { Uid = 9001, Coins = 10 });
+        SelfTestSuite.Check("EstimateBytes 给出正的 JSON 长度（-1 = 没实现，0 = 骗人）",
+            estimated > 0, $"({estimated})");
         var first = await repo.LoadAsync(key, ct).ConfigureAwait(false);
         SelfTestSuite.CheckEq("读回版本 1", first?.Version, 1L);
         SelfTestSuite.CheckEq("读回状态（字段不丢）", first?.State.Coins, 10L);

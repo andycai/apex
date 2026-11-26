@@ -65,6 +65,13 @@ public static class MongoProbe
         SelfTestSuite.CheckEq("读回版本 1", first?.Version, 1L);
         SelfTestSuite.CheckEq("读回状态（字段不丢）", first?.State.Coins, 10L);
 
+        // ── 状态字节数：真 BSON 长度，不是占位 0 ──
+        // 这条必须跑在真库上：EstimateBytes 走的是 BSON 序列化，而装饰器转发、
+        // 默认接口成员这些坑只有「接上真实现」之后才会暴露。
+        var estimated = repo.EstimateBytes(key, new PlayerState { Uid = 9001, Coins = 10 });
+        SelfTestSuite.Check("EstimateBytes 给出正的 BSON 长度（-1 = 没实现，0 = 骗人）",
+            estimated > 0, $"({estimated})");
+
         // ── 同一 expectedVersion=0 再写：必须撞 _id 唯一索引并报冲突 ──
         var dup = await ExpectConflictAsync(
             () => repo.SaveAsync(key, new PlayerState { Coins = 20 }, 0, ct)).ConfigureAwait(false);
