@@ -331,6 +331,13 @@ dotnet run -- --mongo "mongodb://127.0.0.1:27017" --db apex_restore --restore-an
 
 单个进程是**硬前提**，不是「暂时够用」。跨过它的东西不是一件事，是三件，而且只有第一件有明显的报错：
 
+**已经做到的**（本轮）：按 `player` uid 的一致性哈希归属闸会在配了多节点拓扑时真正生效
+（此前 `ServerOptions.NodeId` / `ClusterNodes` 从未被宿主赋值，那道闸等于不存在），
+启动时打一行 `[placement]` 说明本机负责哪些 kind；定时器与 outbox 的恢复只装归本节点的部分
+（`src/Apex.Core/Distribution/ActorPlacement.cs`）。**没做到的**是下面三条，以及「归属判出来之后怎么办」——
+被判为别人的请求现在只回 `421` 加一句节点名，没有地址、没有接管，环也不会随节点增减变化
+（`PlayerRouter.SetNodes` 至今没有调用者）。
+
 1. **重发去重表在网络里没有副本。** `RequestDeduplicator` 是一张进程内 `Dictionary`，
    键是 `(Uid, ConnectionId, MsgId, RequestId)`（客户端带幂等键时是 `(Uid, MsgId, IdemToken)`，
    因此能跨重连——但同样只在本进程里）。客户端重发落到另一台机器，那张表不知道，
