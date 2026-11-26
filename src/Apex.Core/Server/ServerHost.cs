@@ -1012,6 +1012,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 节点级在途上限：拒绝比排队好——排队的请求最后一样超时，还占着连接与内存。
             if (!_inFlight.TryEnter())
             {
+                _metrics.Shed();
+                ApexTelemetry.Shed.Add(1);
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(inbound.RequestId, ErrorCodes.Unavailable,
                         $"本节点在途请求已达上限 {_options.MaxConcurrentHandlers}，请退避后重试").ConfigureAwait(false);

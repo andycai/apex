@@ -51,6 +51,13 @@ public static class ApexTelemetry
         Meter.CreateUpDownCounter<long>("apex.rpc.in_flight", unit: "{request}",
             description: "已发出但还没收到响应的 RPC 数");
 
+    /// <summary>
+    /// 节点级在途上限挡回去的请求数（503）。
+    /// 与 <see cref="RateLimited"/>（429）分开：一个要退避重试，一个要换节点或扩容。
+    /// </summary>
+    public static readonly Counter<long> Shed = Meter.CreateCounter<long>(
+        "apex.request.shed", unit: "{request}", description: "在途达上限被直接拒绝的请求数");
+
     public static readonly Counter<long> RateLimited =
         Meter.CreateCounter<long>("apex.session.rate_limited", unit: "{request}",
             description: "被限速拒绝的请求数");

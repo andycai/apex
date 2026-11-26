@@ -772,6 +772,7 @@ public static partial class SelfTestSuite
         await PersistenceResilienceAsync();
         await WaitCycleAsync();
         await IdempotencyLedgerAsync();
+        await HotMessageAsync();
         await CrossBackoffAsync();
         NodeTableAsync();
         await MembershipWireAsync();

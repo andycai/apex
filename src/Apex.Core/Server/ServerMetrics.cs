@@ -28,7 +28,9 @@ public sealed record ServerCounters(
     long RateLimited,
     long SlowConsumerDropped,
     long Frames = 0,
-    long AllocatedBytes = 0)
+    long AllocatedBytes = 0,
+    /// <summary>被节点级在途上限（<see cref="ServerOptions.MaxConcurrentHandlers"/>）挡回去的请求数。</summary>
+    long Shed = 0)
 {
     /// <summary>全零快照，给「还没启动」或测试用。</summary>
     public static ServerCounters Empty { get; } = new(0, 0, 0, 0, 0, 0);
@@ -51,6 +53,7 @@ internal sealed class ServerMetrics
     private long _rejectedOverflow;
     private long _rejectedUnauthenticated;
     private long _rateLimited;
+    private long _shed;
     private long _slowConsumerDropped;
     private long _frames;
 
@@ -78,6 +81,13 @@ internal sealed class ServerMetrics
 
     public void RateLimited() => Interlocked.Increment(ref _rateLimited);
 
+    /// <summary>
+    /// 记一次「在途已满，直接回 503」。
+    /// 和 <see cref="RateLimited"/> 分开：429 是「你太快」，503 是「我这边满了」，
+    /// 前者该退避重试，后者该换节点或等扩容——合在一起就分不清该调谁了。
+    /// </summary>
+    public void Shed() => Interlocked.Increment(ref _shed);
+
     public void SlowConsumerDropped() => Interlocked.Increment(ref _slowConsumerDropped);
 
     /// <summary>每处理一帧加一。分配归因的分母，没有它就只能看总量猜。</summary>
@@ -93,5 +103,6 @@ internal sealed class ServerMetrics
         Interlocked.Read(ref _frames),
         // 累计分配（含已经回收的垃圾）：栈上/池上的复用不改这个数字，所以它能看清「每帧造了多少垃圾」。
         // precise: true 是精确的托管分配计数，代价远小于一次 GC，但也不适合每帧调——只在快照时读。
-        GC.GetTotalAllocatedBytes(precise: true));
+        GC.GetTotalAllocatedBytes(precise: true),
+        Interlocked.Read(ref _shed));
 }
