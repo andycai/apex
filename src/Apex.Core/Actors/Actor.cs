@@ -553,8 +553,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 return;
             }
 
-            using var timer = new PeriodicTimer(_persistInterval);
-            var tick = TickAsync(timer, ct);
+            var tick = TickAsync(ct);
 
             await foreach (var item in _mailbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
@@ -616,10 +615,20 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         }
     }
 
-    private async Task TickAsync(PeriodicTimer timer, CancellationToken ct)
+    private async Task TickAsync(CancellationToken ct)
     {
         try
         {
+            // 首轮错开一点：一次重启会让成百上千个 actor 在同一刻一起落库
+            //（症状是「重启后头 5 秒 Mongo 被打满，然后自己恢复」）。
+            // 错开量取 [0, 周期)，之后恢复固定周期——落库间隔的平均值不变。
+            //
+            // 计时器必须在推迟之后再建：PeriodicTimer 的相位在构造那一刻就钉死了，
+            // 先建后等只会把「等待」塞进第一个周期里，所有 actor 仍然会在 1×周期 处撞在一起。
+            var jitter = Random.Shared.NextDouble() * _persistInterval.TotalMilliseconds;
+            if (jitter >= 1) await Task.Delay(TimeSpan.FromMilliseconds(jitter), ct).ConfigureAwait(false);
+
+            using var timer = new PeriodicTimer(_persistInterval);
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
                 try { await _mailbox.Writer.WriteAsync(new FlushItem(), ct).ConfigureAwait(false); }
