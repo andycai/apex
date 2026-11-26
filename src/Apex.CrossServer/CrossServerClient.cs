@@ -1,4 +1,5 @@
 using System;
+using Apex.Time;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -31,6 +32,19 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
     private readonly byte[] _secretBytes;
     private readonly ConcurrentDictionary<string, Link> _links = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _connectGates = new();
+
+    /// <summary>
+    /// 每个节点「到什么时候为止别再连」。值是 <see cref="MonotonicTimer.GetTimestamp"/> 的时间戳（不是毫秒）。
+    /// <para>
+    /// 为什么需要：对端进程挂了之后，每一次跨节点调用都要付一次 <c>ConnectTimeout</c>（默认 2s）
+    /// 才会失败。一次战斗里对同一个死节点发 200 条消息，就是 200 次 2s——比直接拒绝慢两个数量级。
+    /// 这里只做「短时间记住它不通」，不做熔断计数：跨节点调用本身有业务级重试，多一层计数只会互相掩盖。
+    /// </para>
+    /// </summary>
+    private readonly ConcurrentDictionary<string, long> _downUntil = new();
+
+    /// <summary>失败后多久内不再尝试连接。取 2s：比一次 <c>ConnectTimeout</c> 略长，快速失败才划算。</summary>
+    private const long UnreachableBackoffMs = 2000;
     private int _disposed;
 
     public CrossServerClient(CrossServerOptions options, IEndpointResolver resolver)
@@ -105,6 +119,15 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
     {
         if (_links.TryGetValue(node, out var existing) && existing.IsAlive) return existing;
 
+        if (_downUntil.TryGetValue(node, out long until))
+        {
+            long now = MonotonicTimer.GetTimestamp();
+            if (now < until)
+                throw new IOException(
+                    $"节点「{node}」{UnreachableBackoffMs}ms 内刚失败过，跳过重连（退避中）");
+            _downUntil.TryRemove(node, out _);
+        }
+
         // 同一条链路只允许一个调用者执行握手：两个调用同时握手会让对端收到两次 Hello，
         // 后一个被当成「已认证后又发握手」而断链，症状是"并发第一调用偶发失败"。
         var gate = _connectGates.GetOrAdd(node, _ => new SemaphoreSlim(1, 1));
@@ -114,10 +137,22 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
             if (_links.TryGetValue(node, out existing) && existing.IsAlive) return existing;
             if (existing is not null) _links.TryRemove(node, out _);
 
-            var link = await Link.ConnectAsync(_options, _secretBytes, address, this, node, ct)
-                .ConfigureAwait(false);
-            _links[node] = link;
-            return link;
+            try
+            {
+                var link = await Link.ConnectAsync(_options, _secretBytes, address, this, node, ct)
+                    .ConfigureAwait(false);
+                _links[node] = link;
+                _downUntil.TryRemove(node, out _);
+                return link;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 只有「连不上/握不上手」才记退避；连上后发送失败由链路自身关闭处理，
+                // 把它也算进退避会让一次网络抖动封掉一个健康节点 2s。
+                _downUntil[node] = MonotonicTimer.GetTimestamp()
+                    + (long)(UnreachableBackoffMs * System.Diagnostics.Stopwatch.Frequency / 1000.0);
+                throw;
+            }
         }
         finally
         {
