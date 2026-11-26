@@ -58,6 +58,44 @@ public sealed class CrossServerClient : ICrossServerCall, IAsyncDisposable
     /// <summary>当前缓存的链路数。断链后应回到 0，用于「本地不受影响、跨服连接确实清掉了」这类断言。</summary>
     public int LinkCount => _links.Count;
 
+    /// <summary>
+    /// 一个对端此刻的样子。<see cref="BackoffRemainingMs"/> 为 0 表示没在退避窗口里。
+    /// </summary>
+    /// <param name="Node">对端节点名。</param>
+    /// <param name="Connected">此刻有一条活着（已握手、读循环未结束）的链路。</param>
+    /// <param name="BackoffRemainingMs">还要等多久才会再试连，0 = 不等待。</param>
+    public readonly record struct PeerHealth(string Node, bool Connected, long BackoffRemainingMs)
+    {
+        /// <summary>可以立刻把请求交给它（不必付一次连接失败）。</summary>
+        public bool Usable => Connected || BackoffRemainingMs == 0;
+    }
+
+    /// <summary>
+    /// 本进程此刻对每个对端的连接状态，按节点名排序（顺序固定，方便断言与肉眼比对）。
+    /// <para>
+    /// 只报「已经被碰过」的节点：没调用过的节点在这里既不 up 也不 down——它只是没被用过，
+    /// 把「没连过」报成「坏了」会让健康检查在刚启动时对着空图报警。
+    /// </para>
+    /// </summary>
+    public IReadOnlyList<PeerHealth> Health()
+    {
+        long now = MonotonicTimer.GetTimestamp();
+        var nodes = new SortedSet<string>(StringComparer.Ordinal);
+        nodes.UnionWith(_links.Keys);
+        nodes.UnionWith(_downUntil.Keys);
+
+        var result = new List<PeerHealth>(nodes.Count);
+        foreach (string node in nodes)
+        {
+            bool connected = _links.TryGetValue(node, out var link) && link.IsAlive;
+            long remaining = 0;
+            if (_downUntil.TryGetValue(node, out long until) && until > now)
+                remaining = (long)Math.Ceiling((until - now) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            result.Add(new PeerHealth(node, connected, remaining));
+        }
+        return result;
+    }
+
     public async ValueTask<CrossServerReply> CallAsync(
         CrossServerRequest request, CancellationToken ct = default)
     {

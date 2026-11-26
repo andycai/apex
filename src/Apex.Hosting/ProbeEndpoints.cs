@@ -20,6 +20,36 @@ public sealed class HealthOptions
     /// <c>/metrics</c> 给人（偶尔 curl 一次），后者的计算量不该压在前者身上。
     /// </summary>
     public MetricsCollector? Metrics { get; init; }
+
+    /// <summary>
+    /// 跨节点健康快照，给了就把 <c>mesh</c> 段并进 <c>/healthz</c>。
+    /// <para>
+    /// 典型实现是 <c>() =&gt; client.Health().Select(p =&gt; new MeshPeer(p.Node, p.Connected, p.BackoffRemainingMs)).ToArray()</c>
+    /// ——投影写在这里而不是直接吃 <c>CrossServerClient</c>，是为了让宿主层不反向依赖集群层：
+    /// 探针只认得「节点名 + 通不通」，认不认得跨服协议是别人的事。单服不给，响应体就与以前完全一致。
+    /// </para>
+    /// <para>
+    /// 它只影响响应体，<b>不影响状态码</b>：单个对端不可达不该让本节点被负载均衡摘掉，
+    /// 否则集群降级时摘掉的正是还活着的那部分容量。要不要因此报警由告警规则决定（读 <c>mesh.down</c>），
+    /// 不由探针替运维拍板。
+    /// </para>
+    /// </summary>
+    public Func<IReadOnlyList<MeshPeer>>? Mesh { get; init; }
+}
+
+/// <summary>
+/// 一个对端在探针里的样子。<see cref="BackoffMs"/> 是「还要等多久才重试」，0 = 不等。
+/// <para>
+/// 只带两个字段是刻意的：探针要回答的是「我的对端通不通」，不是「跨服协议怎么实现」。
+/// </para>
+/// </summary>
+/// <param name="Node">对端节点名。</param>
+/// <param name="Connected">此刻有一条已握手的活链路。</param>
+/// <param name="BackoffMs">退避剩余毫秒，0 = 可以立刻重试。</param>
+public readonly record struct MeshPeer(string Node, bool Connected, long BackoffMs)
+{
+    /// <summary>连得上，或者虽然断了但已过退避窗口（下次调用会真的去连）。</summary>
+    public bool Usable => Connected || BackoffMs == 0;
 }
 
 /// <summary>
@@ -81,7 +111,7 @@ public static class HealthProbe
                 // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
                 bool draining = host.IsDraining;
                 var body = healthPath
-                    ? Json(host.Snapshot(), gamePort, draining)
+                    ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke())
                     : metricsPath
                         ? MetricsJson(opts.Metrics!.Snapshot())
                         : "{\"error\":\"not found\"}";
@@ -111,14 +141,54 @@ public static class HealthProbe
     public static int StatusFor(bool draining) => draining ? 503 : 200;
 
     /// <summary>探针响应体。字段顺序固定，方便测试做字符串比较。</summary>
-    public static string Json(ServerCounters c, int gamePort, bool draining) =>
-        $"{{\"ok\":{(draining ? "false" : "true")},\"draining\":{(draining ? "true" : "false")}," +
-        $"\"gamePort\":{gamePort}," +
-        $"\"connections\":{c.Connections},\"accepted\":{c.Accepted}," +
-        $"\"rejectedOverflow\":{c.RejectedOverflow},\"rejectedUnauthenticated\":{c.RejectedUnauthenticated}," +
-        $"\"rateLimited\":{c.RateLimited},\"slowConsumerDropped\":{c.SlowConsumerDropped}," +
+    /// <param name="c">服务端计数。</param>
+    /// <param name="gamePort">游戏端口，原样报出去。</param>
+    /// <param name="draining">是否在摘流。</param>
+    /// <param name="mesh">跨节点快照；null 表示单服，<c>mesh</c> 段整个不出现。</param>
+    public static string Json(
+        ServerCounters c, int gamePort, bool draining, IReadOnlyList<MeshPeer>? mesh = null)
+    {
+        var sb = new StringBuilder(320);
+        sb.Append("{\"ok\":").Append(draining ? "false" : "true");
+        sb.Append(",\"draining\":").Append(draining ? "true" : "false");
+        sb.Append(",\"gamePort\":").Append(gamePort);
+        sb.Append(",\"connections\":").Append(c.Connections).Append(",\"accepted\":").Append(c.Accepted);
+        sb.Append(",\"rejectedOverflow\":").Append(c.RejectedOverflow)
+          .Append(",\"rejectedUnauthenticated\":").Append(c.RejectedUnauthenticated);
+        sb.Append(",\"rateLimited\":").Append(c.RateLimited)
+          .Append(",\"slowConsumerDropped\":").Append(c.SlowConsumerDropped);
         // frames 与 allocatedBytes 给分配归因用：服务端在另一个进程里跑时，只有这一处能读到它的数字
-        $"\"frames\":{c.Frames},\"allocatedBytes\":{c.AllocatedBytes}}}";
+        sb.Append(",\"frames\":").Append(c.Frames).Append(",\"allocatedBytes\":").Append(c.AllocatedBytes);
+        if (mesh is not null)
+        {
+            // down 只数「连不上且还在退避」的：一个从没被调用过的对端不算坏（见 PeerHealth 的注释）。
+            int down = 0;
+            for (int i = 0; i < mesh.Count; i++) if (!mesh[i].Usable) down++;
+            sb.Append(",\"mesh\":{\"peers\":").Append(mesh.Count)
+              .Append(",\"up\":").Append(mesh.Count - down)
+              .Append(",\"down\":").Append(down)
+              .Append(",\"degraded\":").Append(down > 0 ? "true" : "false")
+              .Append(",\"links\":[");
+            for (int i = 0; i < mesh.Count; i++)
+            {
+                if (i != 0) sb.Append(',');
+                var p = mesh[i];
+                sb.Append("{\"node\":\"").Append(Escape(p.Node)).Append("\"")
+                  .Append(",\"connected\":").Append(p.Connected ? "true" : "false")
+                  .Append(",\"backoffMs\":").Append(p.BackoffMs).Append('}');
+            }
+            sb.Append("]}");
+        }
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    /// <summary>节点名来自配置，理论上干净；探针输出是给人看的 JSON，坏一个引号就整段不可解析。</summary>
+    private static string Escape(string value)
+    {
+        if (value.AsSpan().IndexOfAny('"', '\\') < 0) return value;
+        return value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
 
     /// <summary>指标尾部。按 p99 降序，第一个就是「最慢的那个」。</summary>
     public static string MetricsJson(MetricsReport report)

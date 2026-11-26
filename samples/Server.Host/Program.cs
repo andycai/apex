@@ -792,8 +792,19 @@ internal static class Program
             }
 
             using var metrics = new MetricsCollector();
-            using var health = HealthProbe.Start(server, boundPort,
-                new HealthOptions { Port = healthPort, Log = Console.WriteLine, Metrics = metrics });
+            using var health = HealthProbe.Start(server, boundPort, new HealthOptions
+            {
+                Port = healthPort,
+                Log = Console.WriteLine,
+                Metrics = metrics,
+                // 跨节点健康并进同一个探针：运维只该有一个「这台机器还好吗」的地址。
+                // 投影写成这里而不是让 Hosting 依赖集群层——探针只认「通不通」。
+                Mesh = meshClient is null
+                    ? null
+                    : () => meshClient.Health()
+                        .Select(p => new MeshPeer(p.Node, p.Connected, p.BackoffRemainingMs))
+                        .ToArray(),
+            });
             // 去重表的两个失效计数也挂到这行：它们是「偶发双扣」唯一的前兆，
             // 而没人 curl 的部署只有日志尾部能看出趋势。
             using var stats = StatsReporter.Start(server, Console.WriteLine, TimeSpan.FromSeconds(10), metrics.Snapshot);
