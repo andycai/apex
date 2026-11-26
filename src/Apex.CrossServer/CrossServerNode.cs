@@ -128,6 +128,12 @@ public sealed class CrossServerNode : IAsyncDisposable
     private long _frameRejects;
     private int _disposed;
 
+    /// <summary>
+    /// 框架事件的最小出口（换表、拒帧）。形态选 <c>Action&lt;string&gt;</c> 而不是引入日志框架：
+    /// 核心库零依赖，而这一行恰恰是「对端到底收没收到」唯一能被运维看到的证据。
+    /// </summary>
+    public Action<string>? Log { get; set; }
+
     /// <summary>master 下发的运行期节点表。单节点部署时它一直是空表。</summary>
     public NodeTable Membership { get; } = new();
 
@@ -147,7 +153,12 @@ public sealed class CrossServerNode : IAsyncDisposable
         // 于是真正的推送失败被淹没在噪声里。
         if (version <= Membership.Version)
             return version == Membership.Version;
-        return Membership.TryApply(version, entries);
+
+        if (!Membership.TryApply(version, entries)) return false;
+        // 与 master 侧「推给 N 个」对应：这一行是接收方的视角。
+        // 只有发送方计数时，出问题没人能从对端证明自己收到过表。
+        Log?.Invoke($"[membership] v{version} nodes={Membership.Count}");
+        return true;
     }
 
     public CrossServerNode(CrossServerOptions options)

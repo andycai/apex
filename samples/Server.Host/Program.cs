@@ -746,10 +746,14 @@ internal static class Program
                     Port = meshPort,
                     ListenAddress = bindAddress,
                 };
-                meshNode = new CrossServerNode(meshOptions);
+                meshNode = new CrossServerNode(meshOptions) { Log = Console.WriteLine };
                 // 表的初值来自命令行，之后由 master 推来的版本覆盖：
                 // 编译期常量表在运维换机器时是错的，而错法很安静（连得上但打错机器）。
-                meshNode.Membership.TryApply(1, ParsePeers(meshPeers, self, meshPort == 0 ? meshNode.Port : meshPort, bindAddress));
+                // master 的初值用 v2：各节点从 --peers 拿到的都是 v1，若 master 也取 v1，
+                // 第一次广播就是「同版本重放」——语义上没错，但接收方不会换表、也不会留日志，
+                // 于是「表到底推过去没有」只能靠发送方的计数自证。高一个版本让第一次广播是真实变更。
+                int seedVersion = string.Equals(meshMaster, self, StringComparison.Ordinal) ? 2 : 1;
+                meshNode.Membership.TryApply(seedVersion, ParsePeers(meshPeers, self, meshPort == 0 ? meshNode.Port : meshPort, bindAddress));
                 meshClient = new CrossServerClient(meshOptions, meshNode.Membership);
                 await meshNode.StartAsync().ConfigureAwait(false);
                 Console.WriteLine($"[mesh] 节点 {self} 监听 {meshNode.Port}，表内 {meshNode.Membership.Count} 个节点，master={meshMaster ?? "无"}");

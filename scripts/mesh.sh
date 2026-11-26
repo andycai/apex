@@ -69,7 +69,8 @@ check() { # 名称 条件命令
 check "master 打印了网格装配行" "grep -q '\[mesh\] 节点 logic-a' '$LOG_A'"
 check "master 表内有 2 个节点" "grep -q '表内 2 个节点' '$LOG_A'"
 check "对端在推表之后仍健康" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17312/healthz)\" = 200 ]"
-check "master 把表推到了对端" "grep -q '推送 v1：成功 1/1' '$LOG_A'"
+check "master 把表推到了对端" "grep -q '推送 v2：成功 1/1' '$LOG_A'"
+check "对端记下了收到的表（接收方视角）" "grep -q '\[membership\] v2 nodes=2' '$LOG_B'"
 check "对端日志没有异常" "! grep -qE '\[error\]|Unhandled exception' '$LOG_B'"
 
 echo "== kill 掉对端 =="
@@ -92,7 +93,8 @@ echo "== 摘流 =="
 kill -TERM "$PID_A" 2>/dev/null
 kill -TERM "$PID_B" 2>/dev/null
 wait "$PID_A"; CODE_A=$?
-wait "$PID_B"; CODE_B=$?
+# 对端可能在上面的 kill 分支里已经被收走了，这里不能再 wait 一次。
+[ -n "${PID_B:-}" ] && { wait "$PID_B"; } 2>/dev/null
 unset PID_A PID_B
 
 check "master 退出码 0" "[ ${CODE_A} -eq 0 ]"
