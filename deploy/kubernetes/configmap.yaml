@@ -1,0 +1,20 @@
+# 非机密配置。放这里的每一个值都会出现在 etcd 明文与 `kubectl describe` 里，
+# 所以「像密钥的东西」一律不许进这个文件——它应该进 Secret（并且真的被引用）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apex-game-config
+  labels:
+    app.kubernetes.io/name: apex-game
+data:
+  # 摘流观察窗：SIGTERM 之后先让 LB 停止发新连接，再开始排空。
+  # 0 = 不等（只适合单机调试）。它是「滚动发布时有多少客户端被重置」的直接乘数。
+  DRAIN_GRACE_MS: "5000"
+
+  # 探针端口。框架不认识它意味着什么，只有宿主读它。
+  HEALTHZ_PORT: "8080"
+
+  # 拓扑与持久化：这里给的是「默认安全」的形状——单节点、内存仓储。
+  # 真上生产时改成 --mongo/--mysql 并放进各自的 ConfigMap/Secret：
+  # 连接串属于机密（键名里带 conn 会被 /debug/config 打码，但它仍然是机密）。
+  # 注意：内存仓储在重启时丢全部状态，生产环境必须换成真库。

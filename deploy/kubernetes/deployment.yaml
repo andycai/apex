@@ -1,0 +1,126 @@
+# 游戏服的一个副本 = 一个 Pod。
+#
+# 这里每一行都对应一次真实集群上的事故模式，注释写的是「为什么」而不是「是什么」：
+#  - readiness 打 /healthz：摘流中该端点回 503，于是新连接不再进来（这是摘流的**唯一**机制）；
+#  - liveness 打 TCP 而不是 /healthz：这个区别是整份清单最重要的地方，见下面的注释；
+#  - terminationGracePeriodSeconds 必须大于「摘流观察窗 + 排空预算」，
+#    否则 kubelet 会在进程还在排空时 SIGKILL，客户端看到的是连接被重置而不是正常关闭。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apex-game
+  labels:
+    app.kubernetes.io/name: apex-game
+spec:
+  # 两个副本起步：单副本时任何一个「滚动发布」都是一次完全停机。
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # 先起新的、再停旧的：maxUnavailable=0 保证摘流期间容量不掉到 1 以下。
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apex-game
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: apex-game
+      annotations:
+        # 让 Prometheus 自动发现：没有这条注解，指标就是「配了但没人抓」。
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics?format=prometheus"
+    spec:
+      # 摘流观察窗（DRAIN_GRACE_MS=5000）+ 排空（框架 10s 预算）+ 停机收尾的余量。
+      # 低于 20s 时，滚动发布会稳定地出现「少量客户端连接被重置」。
+      terminationGracePeriodSeconds: 30
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        # 根文件系统只读：进程被拿下后改不了自己的二进制，也写不了计划任务。
+        # 需要可写的地方只有 /tmp（下面用 emptyDir 顶上）。
+        readOnlyRootFilesystem: true
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: game
+          image: apex-game:latest
+          imagePullPolicy: IfNotPresent
+          args: ["--port", "7101"]
+          ports:
+            - name: game
+              containerPort: 7101
+              protocol: TCP
+            - name: health
+              containerPort: 8080
+              protocol: TCP
+
+          envFrom:
+            - configMapRef:
+                name: apex-game-config
+          env:
+            # 密钥只经 Secret 注入，不写 ConfigMap、不写命令行参数：
+            # 命令行会出现在 `ps`、容器 spec 和 CI 日志里。
+            - name: APEX_TOKEN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: apex-game-secrets
+                  key: token-key
+            - name: APEX_MESH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: apex-game-secrets
+                  key: mesh-secret
+                  optional: true
+
+          # readiness：/healthz 在摘流中回 503 —— 这是「不再有新连接进来」的唯一开关。
+          # periodSeconds 压到 2s：客户端连上就被重置的窗口，和这个值成正比。
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 2
+
+          # liveness：**用 TCP 而不是 /healthz**。
+          # /healthz 在摘流期间故意回 503；如果 liveness 也打它，正常停机会被判成「进程死了」，
+          # kubelet 会在排空途中直接 SIGKILL —— 于是「优雅停机」在集群上从未真正发生过。
+          # liveness 要回答的是「进程还活着吗」，不是「它还愿意接新连接吗」。
+          livenessProbe:
+            tcpSocket:
+              port: game
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              # 内存限额必须高于稳态 RSS（README 的 2000 Actor 基准是 739MB，
+              # 但那是调试构建 + 100KB 状态；生产按实际状态大小留一倍余量）。
+              cpu: "2"
+              memory: 2Gi
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}

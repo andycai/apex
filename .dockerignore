@@ -1,0 +1,13 @@
+# 只送构建真正需要的东西进上下文。
+# 不排除 bin/obj 的后果不是「慢」而是「错」：远端构建机会拿宿主机编译出来的
+# 中间产物去链接，报的却是源文件里的错（或者更糟：静默链接到旧产物）。
+.git
+.gitignore
+**/bin
+**/obj
+**/artifacts
+node_modules
+docs
+.mozi
+deploy/kubernetes/*.local.yaml
+*.DS_Store

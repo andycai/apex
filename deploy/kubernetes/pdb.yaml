@@ -1,0 +1,15 @@
+# 每台机器至少要留一个副本在服务。
+#
+# 没有 PDB 时，节点排水（升级内核、缩容）会一次性把两个副本都摘掉——
+# 客户端的表现是「整个服短暂不可用」，而日志里没有任何错误（因为它根本不是错误）。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: apex-game
+  labels:
+    app.kubernetes.io/name: apex-game
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apex-game

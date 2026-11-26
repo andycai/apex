@@ -1,0 +1,37 @@
+# 游戏端口用 ClusterIP：客户端通过它（或它前面的四层 LB）接入。
+#
+# 不要把 7101 直接暴露成 NodePort/LoadBalancer 而让 8080 也一起暴露：
+# 探针端口是给 kubelet 和抓取端用的，暴露到公网等于把「哪台机器有几个 Actor」
+# 这类情报免费送出去（/debug/actors 会告诉你谁在忙、忙了多久）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: apex-game
+  labels:
+    app.kubernetes.io/name: apex-game
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: apex-game
+  ports:
+    - name: game
+      port: 7101
+      targetPort: game
+      protocol: TCP
+---
+# 探针与指标单独一个 Service：让抓取端按名字找得到，同时不混进游戏流量的入口。
+apiVersion: v1
+kind: Service
+metadata:
+  name: apex-game-metrics
+  labels:
+    app.kubernetes.io/name: apex-game
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: apex-game
+  ports:
+    - name: health
+      port: 8080
+      targetPort: health
+      protocol: TCP
