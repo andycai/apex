@@ -7,6 +7,7 @@ using System.Text.Json;
 using Google.Protobuf;
 using NextBattle;
 using Apex.Actors;
+using Apex.CrossServer;
 using Apex.Demo.Generated;
 using Apex.Diagnostics;
 using Apex.Distribution;
@@ -107,6 +108,12 @@ internal static class Program
         int loadSeconds = 20;
         int loadClients = 8;
         string? loadTokens = null;
+        // 跨服网格：不给 --node 就完全不装配（单服部署不付任何代价，也不用配 secret）。
+        string? meshNodeName = null;
+        string? meshPeers = null;
+        string? meshMaster = null;
+        string? meshSecret = null;
+        int meshPort = 0;
         for (int i = 0; i + 1 < args.Length; i++)
         {
             if (args[i] == "--mongo") mongo = args[i + 1];
@@ -138,6 +145,11 @@ internal static class Program
                 bindAddress = parsed;
             }
             if (args[i] == "--port") bindPort = Number(name: "--port", text: args[i + 1]);
+            if (args[i] == "--node") meshNodeName = args[i + 1];
+            if (args[i] == "--peers") meshPeers = args[i + 1];
+            if (args[i] == "--master") meshMaster = args[i + 1];
+            if (args[i] == "--secret") meshSecret = args[i + 1];
+            if (args[i] == "--node-port") meshPort = Number(name: "--node-port", text: args[i + 1]);
         }
 
         // 上限是「积压多少条时拒绝启动」的判据，读不出来的数字绝不能悄悄变成 0 或默认值：
@@ -678,6 +690,53 @@ internal static class Program
             // 运维面：只读探针 + 每 10 秒一行统计。
             // 探针起不来（端口被占）只打一行日志——卫生检查坏了不该让游戏服起不来。
             // 指标收集器跟探针同一寿命：它在进程内累计分位数，没人看也没关系（固定 512 样本/桶）。
+            // 跨服网格。装配顺序是表 → 节点 → 客户端 → 推送器，因为后者的依赖在前者身上：
+            // 客户端拿表解析地址，推送器把同一张表推给别人。反过来的话，第一轮调用会解不出地址。
+            CrossServerNode? meshNode = null;
+            CrossServerClient? meshClient = null;
+            MembershipPublisher? meshPublisher = null;
+            if (meshNodeName is { } self)
+            {
+                if (string.IsNullOrEmpty(meshSecret))
+                    throw new ArgumentException(
+                        "--node 需要 --secret：跨服帧的完整性靠逐帧 HMAC，没有密钥的对端等于任何人都能冒充。",
+                        nameof(args));
+
+                var meshOptions = new CrossServerOptions
+                {
+                    NodeId = self,
+                    Secret = meshSecret,
+                    Port = meshPort,
+                    ListenAddress = bindAddress,
+                };
+                meshNode = new CrossServerNode(meshOptions);
+                // 表的初值来自命令行，之后由 master 推来的版本覆盖：
+                // 编译期常量表在运维换机器时是错的，而错法很安静（连得上但打错机器）。
+                meshNode.Membership.TryApply(1, ParsePeers(meshPeers, self, meshPort == 0 ? meshNode.Port : meshPort, bindAddress));
+                meshClient = new CrossServerClient(meshOptions, meshNode.Membership);
+                await meshNode.StartAsync().ConfigureAwait(false);
+                Console.WriteLine($"[mesh] 节点 {self} 监听 {meshNode.Port}，表内 {meshNode.Membership.Count} 个节点，master={meshMaster ?? "无"}");
+
+                if (meshMaster is { } master)
+                {
+                    // 只有 master 推表：多个人推同一张表会让版本号互相覆盖，
+                    // 表现是「有的节点永远慢一拍」，而这种偏差不会报错。
+                    if (!string.Equals(master, self, StringComparison.Ordinal))
+                        throw new ArgumentException($"本节点是 {self}，却声明 master={master}：--master 要填自己的节点名。", nameof(args));
+
+                    meshPublisher = new MembershipPublisher(
+                        meshNode.Membership,
+                        async (target, msgId, payload, ct) =>
+                        {
+                            var reply = await meshClient.CallAsync(
+                                new CrossServerRequest(target, msgId, 0L, payload), ct).ConfigureAwait(false);
+                            return reply.IsSuccess;
+                        },
+                        node => !string.Equals(node, self, StringComparison.Ordinal));
+                    await meshPublisher.PublishAsync().ConfigureAwait(false);
+                }
+            }
+
             using var metrics = new MetricsCollector();
             using var health = HealthProbe.Start(server, boundPort,
                 new HealthOptions { Port = healthPort, Log = Console.WriteLine, Metrics = metrics });
@@ -692,6 +751,11 @@ internal static class Program
                 Log = Console.WriteLine,
             });
             int exitCode = await gameHost.RunUntilShutdownAsync().ConfigureAwait(false);
+            // 先停推（还没人对着一张即将消失的表做决定），再断链，最后关监听：
+            // 反过来的话，最后几毫秒里对端会看到「连着但没人应答」，那不是停机信号。
+            meshPublisher?.Dispose();
+            if (meshClient is not null) await meshClient.DisposeAsync().ConfigureAwait(false);
+            if (meshNode is not null) await meshNode.DisposeAsync().ConfigureAwait(false);
             // 这一行是外部契约：scripts/drain.sh 靠它判断排空是否走完。
             Console.WriteLine(exitCode == HostExitCodes.Ok
                 ? "== 排空完成 =="
@@ -708,6 +772,30 @@ internal static class Program
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{failures} 项 ==");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// 解析 <c>--peers a=127.0.0.1:7001,b=127.0.0.1:7002</c>。本节点自动补进去——
+    /// 少了它，master 推表时对端会把自己当未知节点，而「未知节点」表现为调用超时而不是报错。
+    /// </summary>
+    private static List<KeyValuePair<string, EndpointAddress>> ParsePeers(
+        string? text, string self, int selfPort, IPAddress? listen)
+    {
+        var peers = new List<KeyValuePair<string, EndpointAddress>>
+        {
+            new(self, new EndpointAddress((listen ?? IPAddress.Loopback).ToString(), selfPort)),
+        };
+        if (string.IsNullOrWhiteSpace(text)) return peers;
+
+        foreach (var entry in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int eq = entry.IndexOf('=');
+            if (eq <= 0 || !EndpointAddress.TryParse(entry[(eq + 1)..], out var address) || !address.IsValid)
+                throw new ArgumentException(
+                    $"--peers 的项要写成 名字=主机:端口：{entry}", nameof(text));
+            peers.Add(new KeyValuePair<string, EndpointAddress>(entry[..eq], address));
+        }
+        return peers;
     }
 
     /// <summary>跑一个单用例并按失败数取退出码。</summary>
