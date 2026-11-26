@@ -33,6 +33,15 @@ public interface IActor
     /// </para>
     /// </summary>
     bool TryTell(object message) => false;
+
+    /// <summary>
+    /// 当前正在处理的那条消息的开始时刻（<see cref="MonotonicTimer"/> 时间戳），0 = 空闲。
+    /// 看门狗靠它判断「这个 Actor 是不是卡住了」，不看它就只能看日志里有没有心跳。
+    /// </summary>
+    long InFlightSince => 0;
+
+    /// <summary>正在处理的消息类型名，没有则为 null。看门狗报告里带它，才能直接定位到 handler。</summary>
+    string? InFlightMessage => null;
     ValueTask<TResp> AskAsync<TResp>(object message, TimeSpan? timeout = null, CancellationToken ct = default);
     Task StopAsync();
 
@@ -540,6 +549,21 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         }
     }
 
+    /// <summary>看门狗读的两个字段：只在主循环里写，读方无锁。</summary>
+    private long _inFlightSince;
+    private string? _inFlightMessage;
+
+    public long InFlightSince => Volatile.Read(ref _inFlightSince);
+
+    public string? InFlightMessage => Volatile.Read(ref _inFlightMessage);
+
+    private static string Describe(WorkItem item) => item switch
+    {
+        TellItem tell => tell.Message.GetType().Name,
+        AskItem ask => ask.Message.GetType().Name,
+        _ => item.GetType().Name,
+    };
+
     private static void RecordPersist(long startedAt, string outcome)
         => ApexTelemetry.PersistDuration.Record(
             MonotonicTimer.ElapsedMs(startedAt, MonotonicTimer.GetTimestamp()),
@@ -583,6 +607,8 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                     continue;
                 }
                 LastActiveUtc = _clock.UtcNow.UtcDateTime;
+                Volatile.Write(ref _inFlightSince, MonotonicTimer.GetTimestamp());
+                Volatile.Write(ref _inFlightMessage, Describe(item));
                 try
                 {
                     // 定时器走独立钩子而不是塞进 HandleAsync：业务的 switch 分支里
@@ -608,6 +634,12 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                     if (item is AskItem ask) ask.Tcs.TrySetException(ex);
                     // Tell 的异常不吞掉业务问题，交给 Error 钩子由宿主记录
                     OnHandlerError(ex);
+                }
+                finally
+                {
+                    // 收尾必须清掉：留着不清的后果是「已经处理完的 Actor」被看门狗当成卡死，
+                    // 于是一个真卡死的实例会淹没在一堆假警报里。
+                    Volatile.Write(ref _inFlightSince, 0);
                 }
             }
 

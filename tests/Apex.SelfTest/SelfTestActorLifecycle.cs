@@ -8,6 +8,7 @@ public static partial class SelfTestSuite
 {
     private static async Task ActorLifecycleAsync()
     {
+        await StuckWatchdogAsync().ConfigureAwait(false);
         var repo = new LifecycleRepository();
         var actor = new FlushProbeActor(ActorId.Player(12345), repo, SystemClock.Instance,
             persistInterval: TimeSpan.FromHours(1));
@@ -280,5 +281,51 @@ public static partial class SelfTestSuite
             => ValueTask.FromResult((T)(object)_number);
         public async Task StopAsync()
         { if (_number == 1) { _entered.TrySetResult(); await _release.Task; } }
+    }
+
+
+    /// <summary>
+    /// 卡死看门狗：一条消息在 Actor 里住太久，必须被点名（ActorId + 消息类型 + 时长）。
+    /// 没有它，「某个 handler 里一次同步等待」的唯一症状是玩家投诉，进程照常活着、CPU 也许只有 5%。
+    /// </summary>
+    private static async Task StuckWatchdogAsync()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reported = new TaskCompletionSource<(ActorId Id, string Message, long Elapsed)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var system = new ActorSystem(
+            (id, c) => new StuckProbeActor(id, new InMemoryStateRepository<PlayerState>(), c, gate.Task),
+            clock: SystemClock.Instance,
+            stuckThreshold: TimeSpan.FromMilliseconds(100));
+        system.ActorStuck += (id, message, elapsed) => reported.TrySetResult((id, message, elapsed));
+
+        var id = ActorId.Player(9911);
+        await system.TellAsync(id, new StuckMessage(), CancellationToken.None).ConfigureAwait(false);
+
+        var hit = await reported.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        CheckEq("[89] 看门狗点名的是卡住的那个 Actor", hit.Id, id);
+        CheckEq("[89] 报告里带正在处理的消息类型", hit.Message, nameof(StuckMessage));
+        Check($"[89] 报告里带住留时长（实测 {hit.Elapsed}ms）", hit.Elapsed >= 100);
+        CheckEq("[89] 同一段卡死只报一次，不刷屏", system.StuckDetections, 1L);
+
+        gate.TrySetResult();
+    }
+
+    private sealed record StuckMessage;
+
+    private sealed class StuckProbeActor : ActorBase<PlayerState>
+    {
+        private readonly Task _gate;
+
+        public StuckProbeActor(ActorId id, IStateRepository<PlayerState> repository, IClock clock, Task gate)
+            : base(id, repository, clock)
+            => _gate = gate;
+
+        protected override async ValueTask<object?> HandleAsync(object message, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            return null;
+        }
     }
 }

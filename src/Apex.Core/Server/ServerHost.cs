@@ -44,6 +44,16 @@ public sealed class ServerOptions
     /// </summary>
     public int ActorMaxCount { get; init; }
 
+    /// <summary>
+    /// 一条消息在 Actor 里待多久算「卡住」（默认 30s）。看门狗按它的三分之一扫描，
+    /// 点名时带 ActorId + 消息类型 + 时长。
+    /// <para>
+    /// 不要为了「少刷日志」把它调大：卡死本来就该是罕见的，罕见事件值得报得早。
+    /// 真正的长任务（一次全服结算）应该在 handler 里切块，而不是靠放宽这个阈值来掩盖。
+    /// </para>
+    /// </summary>
+    public TimeSpan ActorStuckThreshold { get; init; } = TimeSpan.FromSeconds(30);
+
     /// <summary>每轮停服等待原消费链的上限；超时抛错并保留 Actor，调用方可重试。</summary>
     public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
@@ -407,7 +417,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
             ? null
-            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock, _options.ActorMaxCount);
+            : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock, _options.ActorMaxCount,
+                _options.ActorStuckThreshold);
         // 这里就是「handler 的依赖从哪来」的唯一答案。故意不登记 ServerHost 自己：
         // 登记了等于把 session.Server 那条后门换个门牌重新开出来。
         Services = new ServerServices()

@@ -108,6 +108,14 @@ public static class ApexTelemetry
             description: "后台落库失败次数（内存状态可能已领先于库，数据正在丢）");
 
     /// <summary>
+    /// 被看门狗点名的 Actor 次数（一条消息在一个 Actor 里待超过阈值）。
+    /// 正常恒为 0；上升 = 某个 handler 里有同步等待、死循环，或者一次查询慢到 30s 以上。
+    /// </summary>
+    public static readonly Counter<long> ActorStuck =
+        Meter.CreateCounter<long>("apex.actor.stuck", unit: "{actor}",
+            description: "一条消息在 Actor 内停留超过看门狗阈值的次数");
+
+    /// <summary>
     /// 客户端上报的战斗摘要与服务端重算不一致的次数。正常恒为 0；
     /// 一旦上升，要么是客户端改了数值，要么是两端规则/定点实现已经开始漂移——
     /// 后者的表现与前者完全一样，所以这个计数器必须能单独看到，不能只看日志。

@@ -581,6 +581,11 @@ internal static class Program
             // 落库失败以前是彻底静默的：容器没接上 Actor.PersistError，业务方也没接，
             // 于是「数据在丢」和「一切正常」在日志上长得一模一样。
             // 首次立刻打，之后每 100 次打一次——成片失败时逐条打只会把日志打满。
+            // 卡死点名：一个 handler 里的同步等待 / 死循环 / 30s 的慢查询，
+            // 症状都是「这批请求不回了」而进程看起来一切正常。这条日志是唯一的现场。
+            server.Actors.ActorStuck += (id, message, elapsedMs) =>
+                Console.Error.WriteLine($"[actor-stuck] {id} 在 {message} 上已停 {elapsedMs}ms（阈值 {server.Actors.StuckThreshold.TotalSeconds:0}s）");
+
             long persistFailures = 0;
             server.Actors.PersistError += (id, ex) =>
             {

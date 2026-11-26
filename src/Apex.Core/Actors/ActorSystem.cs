@@ -12,6 +12,8 @@ public sealed class ActorSystem : IAsyncDisposable
         public readonly Lazy<IActor> Actor;
         public readonly SemaphoreSlim Gate = new(1, 1);
         public int Users;
+        /// <summary>已上报过的那次「卡住」的起始时间戳：同一段卡死只报一次，否则每轮扫描都刷一条。</summary>
+        public long ReportedSince;
         public Slot(Func<IActor> factory) { Actor = new Lazy<IActor>(factory); }
     }
 
@@ -21,6 +23,9 @@ public sealed class ActorSystem : IAsyncDisposable
     private readonly int _maxActors;
     private readonly IClock _clock;
     private readonly Task _sweeper;
+    private readonly Task _watchdog;
+    private readonly TimeSpan _stuckThreshold;
+    private long _stuckDetections;
     private readonly CancellationTokenSource _stopCts = new();
     private readonly SemaphoreSlim _stopGate = new(1, 1);
     private readonly object _admission = new();
@@ -49,6 +54,57 @@ public sealed class ActorSystem : IAsyncDisposable
     public int Count => _actors.Count;
 
     /// <summary>
+    /// 卡死点名：Actor、正在处理的消息类型、已经住了多少毫秒。
+    /// <para>
+    /// 为什么需要它：业务 handler 里一次同步等待、一次慢查询、一个死循环，
+    /// 表现都是「这个玩家的请求不回了」，而进程还活着、CPU 也许只有 5%。
+    /// 没有看门狗时唯一的现场是玩家投诉；有它时是日志里一行带 ActorId 与消息类型的告警。
+    /// </para>
+    /// </summary>
+    public event Action<ActorId, string, long>? ActorStuck;
+
+    /// <summary>被看门狗点名的次数（累计）。正常恒为 0。</summary>
+    public long StuckDetections => Interlocked.Read(ref _stuckDetections);
+
+    /// <summary>超过多久算卡住（默认 30s）。</summary>
+    public TimeSpan StuckThreshold => _stuckThreshold;
+
+    private async Task WatchdogLoopAsync(CancellationToken ct)
+    {
+        // 扫描间隔取阈值的一半，最短 200ms：太密只是空转，太疏则「卡 30s」要 45s 才被发现。
+        var interval = TimeSpan.FromTicks(Math.Max(
+            TimeSpan.FromMilliseconds(200).Ticks, _stuckThreshold.Ticks / 2));
+        using var timer = new PeriodicTimer(interval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                foreach (var kv in _actors)
+                {
+                    var slot = kv.Value;
+                    if (!slot.Actor.IsValueCreated) continue;
+                    long since = slot.Actor.Value.InFlightSince;
+                    if (since == 0)
+                    {
+                        Volatile.Write(ref slot.ReportedSince, 0);
+                        continue;
+                    }
+                    // 同一段卡死只报一次：每轮都报的话，一个真卡死会被自己的告警刷没。
+                    if (Volatile.Read(ref slot.ReportedSince) == since) continue;
+                    long elapsed = (long)MonotonicTimer.ElapsedMs(since, MonotonicTimer.GetTimestamp());
+                    if (elapsed < (long)_stuckThreshold.TotalMilliseconds) continue;
+
+                    Volatile.Write(ref slot.ReportedSince, since);
+                    Interlocked.Increment(ref _stuckDetections);
+                    ApexTelemetry.ActorStuck.Add(1, new KeyValuePair<string, object?>("apex.kind", kv.Key.Kind));
+                    ActorStuck?.Invoke(kv.Key, slot.Actor.Value.InFlightMessage ?? "?", elapsed);
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>
     /// 因容器满而被退休的实例数。它上涨 = 同时在内存里的玩家比 MaxActors 多，
     /// 该调的是内存预算或 MaxActors，而不是把缓存 TTL 改小。
     /// </summary>
@@ -68,7 +124,8 @@ public sealed class ActorSystem : IAsyncDisposable
         Func<ActorId, IClock, IActor> factory,
         TimeSpan? idleTimeout = null,
         IClock? clock = null,
-        int maxActors = 0)
+        int maxActors = 0,
+        TimeSpan? stuckThreshold = null)
     {
         _factory = factory;
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
@@ -76,7 +133,11 @@ public sealed class ActorSystem : IAsyncDisposable
         _maxActors = maxActors < 0
             ? throw new ArgumentOutOfRangeException(nameof(maxActors), "Actor 上限不能为负（不限请用 0）")
             : maxActors;
+        _stuckThreshold = stuckThreshold is null || stuckThreshold <= TimeSpan.Zero
+            ? TimeSpan.FromSeconds(30)
+            : stuckThreshold.Value;
         _sweeper = SweepLoopAsync(_stopCts.Token);
+        _watchdog = WatchdogLoopAsync(_stopCts.Token);
     }
 
     /// <summary>
@@ -353,6 +414,7 @@ public sealed class ActorSystem : IAsyncDisposable
         // StopAll 后容器仍可复用，只有 Dispose 才终止空闲回收循环。
         _stopCts.Cancel();
         await _sweeper.ConfigureAwait(false);
+        await _watchdog.ConfigureAwait(false);
         // 失败不会标成完成；调用方修复仓储后可再次 Dispose/StopAll 重试。
         await StopAllAsync().ConfigureAwait(false);
         lock (_admission) _disposeComplete = true;
