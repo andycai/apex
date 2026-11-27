@@ -4,6 +4,8 @@ C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反
 
 借鉴 Fantasy 框架的「零反射 + 源生成 + 契约即路由」思路，但不搬它的 ECS / FTask / Roaming / Control Center —— 那套是重型分布式范式，和轻量单进程路线不匹配。
 
+> 上手怎么用（跑起来 / 加消息 / 加 Actor / 验证 / 部署 / 排障）：见 **[USAGE.md](USAGE.md)**。本文讲的是为什么这样设计。
+
 ```
 协议契约  proto/msg_id.json（编号 + 角色 + 号段）+ proto/*.proto（消息形状）
               │  Roslyn Source Generator（编译期）
