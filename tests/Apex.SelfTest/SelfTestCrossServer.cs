@@ -246,12 +246,15 @@ public static partial class SelfTestSuite
 
         var resolver = new MapResolver();
         resolver.Set("arbiter", new EndpointAddress("127.0.0.1", node.Port));
+        // 判据 4 那条断言（「失败立刻返回」）用这个超时的一半做上界，所以它得是个具名常量：
+        // 抄两遍字面量，改一处忘一处就会把判据变成「永远成立」或「永远不成立」。
+        const int CallTimeoutMs = 2000;
         await using var client = new CrossServerClient(
             new CrossServerOptions
             {
                 NodeId = "logic-a",
                 Secret = CrossSecret,
-                CallTimeout = TimeSpan.FromSeconds(2),
+                CallTimeout = TimeSpan.FromMilliseconds(CallTimeoutMs),
             }, resolver);
 
         try
@@ -274,8 +277,11 @@ public static partial class SelfTestSuite
             sw.Stop();
 
             Check("[80] 跨服服已关闭时调用失败而不是挂住", !dead.IsSuccess, "(调用成功了，说明它连到了不该连的对端)");
-            Check("[80] 失败在 2s 内返回（不是等满超时）", sw.ElapsedMilliseconds < 2000,
-                $"实际 {sw.ElapsedMilliseconds}ms");
+            // 原判据是 <2000ms 的硬上界，而 CallTimeout 本身就是 2s：机器一忙（load 100+）
+            // 就把整轮打成失败，B 六次整跑撞到一次。要证明的是「立即失败而不是等满超时」，
+            // 所以判据改成「远小于超时」——一半的余量足够区分这两件事，也不会被调度抖动打成红。
+            Check("[80] 失败立刻返回（不是等满 2s 超时）", sw.ElapsedMilliseconds < CallTimeoutMs / 2,
+                $"实际 {sw.ElapsedMilliseconds}ms（超时 {CallTimeoutMs}ms）");
             CheckEq("[80] 断链后链路缓存被清掉", client.LinkCount, 0);
 
             // 判据 4 的正题：本地业务不受影响

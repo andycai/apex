@@ -300,6 +300,9 @@ public static class MySqlProbe
         await DropTableAsync(options, repo.Table).ConfigureAwait(false);
         await DropTableAsync(options, outbox.Table).ConfigureAwait(false);
         await DropTableAsync(options, timers.Table).ConfigureAwait(false);
+        // 版本账本表也是这个探针建的：漏掉它，跑完就在探针库里留一张 apex_probe_schema，
+        // 与「跑完再 DROP」的承诺不符，而且下一轮 --reset-store 之前会一直是脏的。
+        await DropTableAsync(options, $"{ProbePrefix}_schema").ConfigureAwait(false);
     }
 
     /// <summary>

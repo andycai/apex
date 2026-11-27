@@ -81,7 +81,17 @@ internal static class Program
     {
         // 纯开关一律在这里读：下面的参数循环是 `i + 1 < args.Length`（成对参数用），
         // 读不到「放在最后、后面没有值」的开关——B 在 --no-lease 上踩过同一个坑。
-        bool resetStore = Array.IndexOf(args, "--reset-store") >= 0;
+        // --reset-store 现在要**带值**（复述库名）：只清「你点名的那一个库」，
+        // 因为名字里带 probe 的库不止一种（prod_probe / probe_prod / 团队共享的 apex_probe）。
+        string? resetStoreFor = null;
+        int resetStoreAt = Array.IndexOf(args, "--reset-store");
+        if (resetStoreAt >= 0)
+        {
+            if (resetStoreAt + 1 >= args.Length)
+                throw new ArgumentException("--reset-store 后面要跟库名（复述连接串里的库名），例如 --reset-store apex_probe", "args");
+            resetStoreFor = args[resetStoreAt + 1];
+        }
+        bool resetStore = resetStoreFor is not null;
 
         // 单用例入口：CI 按片重跑时用。断言在套件里，这里只负责挑一个跑、按失败数退出。
         if (Array.IndexOf(args, "--mongo-cancellation-only") >= 0)
@@ -619,9 +629,11 @@ internal static class Program
 
         // 结构变更在所有仓储都登记完之后、任何仓储被真正使用之前执行。
         // 晚于它，第一笔写就会打到不存在的表上（MySQL 报 Table doesn't exist，Mongo 静默建出无索引的集合）。
-        // 清库排在迁移之前：迁移会写版本账本，清库会把它一起删掉——反过来就会留下「账本说 v2、
-        // 表还是空的」这种自相矛盾的状态。
-        if (resetStore) await StoreReset.RunAsync(mongo, mysqlOptions, CancellationToken.None).ConfigureAwait(false);
+        // 清库排在迁移之前：清掉版本账本表之后，迁移必须重新从头登记一遍。
+        // 代价写在这里而不是文档里：这一次运行里「库比代码新」的检查必然失效
+        // （账本被删了，看起来永远比代码旧），探针库若跑过更新的分支会被静默降级重建。
+        if (resetStore)
+            await StoreReset.RunAsync(mongo, mysqlOptions, resetStoreFor!, CancellationToken.None).ConfigureAwait(false);
 
         await SchemaSetup.RunAsync(mysqlOptions, mongo, mysqlSchemaParts, mongoSchemaParts)
             .ConfigureAwait(false);
@@ -1086,8 +1098,10 @@ internal static class Program
                     // 围栏计数进 config：它是「这个节点正在被拒绝写入」的唯一运行时可观察量，
                     // README 指到这里，那就得真的有。
                     new("fenced", server.FencedWrites.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                    new("mongoConnection", mongo),
-                    new("mysqlConnection", mysqlOptions?.ConnectionString),
+                    // 没配就打 empty：Config 的值类型是 string（不是 string?），
+                    // 而「这一项没配」本来就该在探针里看得见，不该靠 null 表达。
+                    new("mongoConnection", mongo ?? string.Empty),
+                    new("mysqlConnection", mysqlOptions?.ConnectionString ?? string.Empty),
                 ],
                 Mesh = meshClient is null
                     ? null
@@ -1163,7 +1177,9 @@ internal static class Program
                 usingDurableStore: mongo is not null || mysqlOptions is not null)
             .ConfigureAwait(false);
         await server.DisposeAsync().ConfigureAwait(false);
-        Console.WriteLine(failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{failures} 项 ==");
+        // 跳过数写进结论行：真库模式下少跑的断言不是「通过」，但也不能凭空消失。
+        var skippedNote = SelfTestSuite.Skipped == 0 ? string.Empty : $"（跳过 {SelfTestSuite.Skipped} 条）";
+        Console.WriteLine(failures == 0 ? $"== 自测通过 =={skippedNote}" : $"== 自测失败：{failures} 项 ==");
         return failures == 0 ? 0 : 1;
     }
 

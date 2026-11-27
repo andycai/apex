@@ -172,7 +172,7 @@ cd samples/Server.Host
 dotnet run                                  # 默认 InMemory 仓储，零外部服务
 dotnet run -- --mongo mongodb://localhost:27017   # 切 MongoDB
 dotnet run -- --mysql "Server=127.0.0.1;Port=3306;User ID=root;Database=apex"   # 切 MySQL
-dotnet run -- --mysql "…Database=apex_probe" --reset-store                        # 先清库（自测可重复跑）
+dotnet run -- --mysql "…Database=apex_probe" --reset-store apex_probe             # 先清库（自测可重复跑）
 dotnet run -- --serve                             # 联调模式：不跑自测，打印端口与一张演示票后一直服务
 dotnet run -- --serve --ws                        # 同上，但换 WebSocket 传输（端点 ws://127.0.0.1:PORT/ws/）
 dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输（端点 kcp://127.0.0.1:PORT）
@@ -592,11 +592,12 @@ dotnet run --project samples/Server.Host -- --serve --mongo "mongodb://127.0.0.1
 
 ## 验证
 
-一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build Apex.sln` → 端到端自测 → 仓储实测）。
+一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build Apex.sln` → 端到端自测 →
+MongoDB 仓储与备份演练 → MySQL 仓储 → **整套自测跑在 MySQL 上**（设 `APEX_MYSQL_URL` 时）→ 战斗确定性 → 黄金向量）。
 第 5 步需要一个真 mongod（`APEX_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
-已实测覆盖（`samples/Server.Host` 自测 `[0]`–`[114]`，约 1140 条）：契约元数据与 proto 对齐、粘包/半包拆帧、
+已实测覆盖（`samples/Server.Host` 自测 `[0]`–`[116]`，三传输各 1207 条）：契约元数据与 proto 对齐、粘包/半包拆帧、
 推送、并发 Actor 串行、断线重连、空闲回收重建、热更、RPC 超时、仓储快照、
 激活失败不僵尸、RPC 响应对不上 MsgId 时拒绝、停服排空在途写入、
 邮箱/入站队列的有界与背压、连接数上限、内部错误不回灌、令牌身份、落库版本冲突、单连接限速、重发去重、
@@ -789,8 +790,8 @@ SIGTERM 后进程自己退出（退出码 0）、在线连接回落到 0。延�
 | --- | --- | --- |
 | 产物 | `bin/Release/net8.0/` 目录 243MB | 单文件 31MB |
 | 自测断言 | 726 条全绿 | 726 条全绿（同一套） |
-| MySQL 仓储实测 | 92 条全绿 | 92 条全绿（同一套，需 `APEX_MYSQL_URL`） |
-| 整套自测跑在 MySQL 上 | `[mysql] PASS 1204` | 同上 |
+| MySQL 仓储实测 | 114 条全绿 | 同上（需 `APEX_MYSQL_URL`，`--optional` 时缺 mysqld 会 skip） |
+| 整套自测跑在 MySQL 上 | `[mysql] PASS 1204` + 3 条 `[skip]` | 同上（`verify.sh` 的 6b 步） |
 | 8 连接浸泡吞吐（早前一轮实测） | 8.6 万 msg/s | 28 万 msg/s |
 
 AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射式 `System.Text.Json` 关掉，

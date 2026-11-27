@@ -84,6 +84,21 @@ public static partial class SelfTestSuite
     /// <summary>失败条数。宿主用它决定退出码，测试套件自己不返回退出码。</summary>
     public static int Failures => _failures;
 
+    private static int _skipped;
+
+    /// <summary>
+    /// 因为「换了存储实现」而没跑的断言数。它不是通过，也不是失败——但必须能被数出来：
+    /// 真库模式下少跑几条，只印 PASS 数的话没人会发现少的是哪几条。
+    /// </summary>
+    public static int Skipped => _skipped;
+
+    /// <summary>记一条跳过（带标签与理由），并立刻打出来。</summary>
+    public static void Skip(string label, string reason)
+    {
+        Interlocked.Increment(ref _skipped);
+        Console.WriteLine($"  [skip] {label}：{reason}");
+    }
+
     /// <summary>宿主交给自测的归属闸门（自测模式下是一枚可切换的假闸门，见 SelfTestLease）。</summary>
     public static SwitchableOwnershipGuard OwnershipGuard { get; } = new();
 
@@ -676,7 +691,11 @@ public static partial class SelfTestSuite
             // 「MySQL 模式全绿」与「那 3 条压根没跑」在输出上长得一模一样。
             // 这三条由仓储实测（verify_mysql.sh / verify_mongo.sh）用真库覆盖——那里能直接
             // 读到 version 与落库内容，而且不依赖自测持有的那份仓储引用。
-            Console.WriteLine("  [skip] [9] 仓储快照 coins / loginCount / 版本号：durable store 模式下由仓储实测覆盖");
+            // 一条断言一行：verify.sh 的 6b 步用 `PASS + [skip] == tcp 的条数` 做等价检查，
+            // 三合一写成一行会让这个等式永远差 2，然后被当成噪音忽略。
+            Skip("[9] 仓储快照 coins", "durable store 模式下由仓储实测覆盖");
+            Skip("[9] 仓储快照 loginCount", "durable store 模式下由仓储实测覆盖");
+            Skip("[9] 仓储快照 版本号", "durable store 模式下由仓储实测覆盖");
         }
 
         await StateKeyIsContractAsync().ConfigureAwait(false);

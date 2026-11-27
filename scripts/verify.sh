@@ -71,18 +71,39 @@ fi
 step "6b/8 自测（MySQL 仓储）"
 if [ -n "${APEX_MYSQL_URL:-}" ]; then
     out=$(mktemp)
-    # --reset-store：自测用的 uid 是固定常量，脏库会让第二遍跑出「预期 10，实际 20」。
-    # 它只清库名里带 probe 的库（指错库会直接拒绝启动）。
-    if ! dotnet run --project samples/Server.Host --no-build -- --mysql "$APEX_MYSQL_URL" --reset-store >"$out" 2>&1; then
+    # --reset-store <库名>：自测用的 uid 是固定常量，脏库会让第二遍跑出「预期 10，实际 20」。
+    # 要复述库名（只清你点名的那一个库），且库名必须带 probe——指错库会一句话拒绝回来。
+    db=$(printf '%s' "$APEX_MYSQL_URL" | sed -n 's/.*[Dd]atabase=\([^;]*\).*/\1/p')
+    if [ -z "$db" ]; then
+        echo "APEX_MYSQL_URL 里读不出 Database=，6b 需要它来做 --reset-store 的库名复述"
+        rm -f "$out"
+        exit 1
+    fi
+    if ! dotnet run --project samples/Server.Host --no-build -- --mysql "$APEX_MYSQL_URL" --reset-store "$db" >"$out" 2>&1; then
         echo "MySQL 仓储下的自测失败："
         tail -40 "$out"
         rm -f "$out"
         exit 1
     fi
-    echo "[mysql] PASS $(grep -cE '^  PASS' "$out")"
+    skip=$(grep -cE '^  \[skip\]' "$out")
+    pass=$(grep -cE '^  PASS' "$out")
+    echo "[mysql] PASS ${pass}（另有 ${skip} 条 [skip]：真库模式下由第 6 步的仓储实测覆盖）"
+    # 与 tcp 的条数对不上时要说得出来差在哪：真库模式会跳过 3 条内存快照断言，
+    # 只印一个 PASS 数字的话「少了 3 条」会被当成噪音忽略——那正是之前的形态。
+    if [ "$((pass + skip))" != "$baseline" ]; then
+        grep -E '^  \[skip\]' "$out" || true
+        echo "[mysql] PASS+skip = $((pass + skip))，与 tcp 的 $baseline 不一致：有断言在两条路径上条数不同"
+        rm -f "$out"
+        exit 1
+    fi
     rm -f "$out"
 else
-    echo "[skip] 未设 APEX_MYSQL_URL：只跑了仓储契约（第 6 步），整套自测仍跑在内存仓储上"
+    # CI 里「没配就跳过」等于永远没验过——口径与第 5/6 步一致：确要放过设 APEX_MYSQL_ALLOW_SKIP=1。
+    if [ -n "${CI:-}${GITHUB_ACTIONS:-}" ] && [ "${APEX_MYSQL_ALLOW_SKIP:-}" != "1" ]; then
+        echo "CI 里没设 APEX_MYSQL_URL：整套自测从没在 MySQL 上跑过（确要放过设 APEX_MYSQL_ALLOW_SKIP=1）"
+        exit 1
+    fi
+    echo "[skip] 未设 APEX_MYSQL_URL：只跑了仓储契约（第 6 步），整套自测仍跑在内存仓储上（设 APEX_MYSQL_ALLOW_SKIP=1 可显式放过这条检查）"
 fi
 
 # 战斗确定性不能只靠自测里的那 100 次：它要拦的是「把 Round() 换成 (int)」
