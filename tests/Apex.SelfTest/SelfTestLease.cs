@@ -66,6 +66,28 @@ public static class SelfTestLease
     /// 这类失败抛的仍是 <see cref="OperationCanceledException"/>，但取消的原因是这个类自己给的到期上界，
     /// 不是「进程要停机」；两者混在一起处理，续租循环就会静默退出而闸门还开着。
     /// </summary>
+    /// <summary>
+    /// 「写生效了、响应丢了」：第一次续租写库真正落地，但接口抛出版本冲突。
+    /// 这是分布式存储里最常见的假冲突——把它的当成本地被接手，等于让一个健康节点自己下线。
+    /// </summary>
+    private sealed class ConflictOnceStore(IStateRepository<LeaseState> inner) : IStateRepository<LeaseState>
+    {
+        public int Armed;
+
+        public Task<StateEnvelope<LeaseState>?> LoadAsync(StateKey key, CancellationToken ct)
+            => inner.LoadAsync(key, ct);
+
+        public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
+        {
+            var written = await inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);
+            if (expectedVersion > 0 && Interlocked.Exchange(ref Armed, 0) == 1)
+                throw new StateConflictException(key, expectedVersion, written);
+            return written;
+        }
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => inner.DeleteAsync(key, ct);
+    }
+
     private sealed class HangingStore(IStateRepository<LeaseState> inner) : IStateRepository<LeaseState>
     {
         public bool Hang { get; set; }
@@ -189,8 +211,11 @@ public static class SelfTestLease
 
         // ── 4) 旧进程再想续租：CAS 失败 → 立刻关闸 ──
         clock.Advance(TimeSpan.FromSeconds(6));
+        // 等 LostReason 而不是等 !IsHeld：IsHeld 现在还看时钟，过期本身就会让它变假，
+        // 那样子后面那句「原因里带节点名」会在续租循环还没跑到 CAS 之前就去读 null。
         SelfTestSuite.Check("[109] 租约被别人接手后旧进程立刻停止服务",
-            await WaitUntilAsync(() => !first.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+            await WaitUntilAsync(() => first.LostReason is not null, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
+            && !first.IsHeld);
         SelfTestSuite.Check("[109] 失去归属的原因里带节点名（运维要找得到）",
             first.LostReason?.Contains("node-1", StringComparison.Ordinal) == true, $"（实际：{first.LostReason}）");
 
@@ -234,7 +259,7 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 还没到期时写库卡住不掉闸门（一次存储超时不等于失去归属）", victim.IsHeld);
         breakClock.Advance(TimeSpan.FromMilliseconds(1200)); // 跨过到期点，那次写库还挂着
         SelfTestSuite.Check("[109] 写库卡到过了到期点，闸门必须关上（不能静默退出续租循环）",
-            await WaitUntilAsync(() => !victim.IsHeld, TimeSpan.FromSeconds(10)).ConfigureAwait(false),
+            await WaitUntilAsync(() => victim.LostReason is not null, TimeSpan.FromSeconds(10)).ConfigureAwait(false),
             $"（尝试 {victim.RenewAttempts} 次，失败 {victim.RenewFailures} 次，原因 {victim.LostReason}）");
         SelfTestSuite.Check("[109] 关闸原因说的是「一直失败」，而不是「被接手」",
             victim.LostReason is not null && victim.LostReason.Contains("一直失败", StringComparison.Ordinal),
@@ -253,30 +278,67 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 传外部令牌启动时照常拿到租约", tokenVictim.IsHeld);
         external.Cancel();
         SelfTestSuite.Check("[109] 外部令牌取消后续租停了，闸门也必须关（不能静默退出）",
-            await WaitUntilAsync(() => !tokenVictim.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+            await WaitUntilAsync(() => tokenVictim.LostReason is not null, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
             tokenVictim.LostReason ?? "（null）");
 
         // ── 7e) 续租循环异常退出（日志 sink 抛 IOException）也必须关闸 ──
-        // 循环体只接住存储失败；日志 sink 在生产里是 Console.WriteLine，输出管道关闭时会抛 IOException。
-        // 任务一旦 faulted 而没人观测，续租就停了而闸门还开着——同一类致命的静默。
+        // 关键在时机：必须让循环在**租约还没到期**的时候 faulted。否则时钟一过到期点，
+        // IsHeld 本来就为 false，断言「闸门关上了」与循环到底有没有 faulted 无关——那是假绿。
+        // 所以这里用 ttl=30s、续租 1s，时钟只推 1.5s：唯一的出路就是异常。
         var noisyInner = new InMemoryStateRepository<LeaseState>();
         var noisy = new BreakingStore(noisyInner);
         var noisyClock = new ManualClock(DateTimeOffset.UnixEpoch);
         await using var noisyVictim = new ClusterLeaseKeeper(
-            noisy, "node-3x", "host-i:9", TimeSpan.FromSeconds(1), noisyClock,
+            noisy, "node-3x", "host-i:9", TimeSpan.FromSeconds(30), noisyClock,
             log: message =>
             {
                 if (message.Contains("续租失败", StringComparison.Ordinal))
                     throw new IOException("模拟：日志管道已关闭");
             },
-            renewEvery: TimeSpan.FromMilliseconds(80));
+            renewEvery: TimeSpan.FromSeconds(1));
         await noisyVictim.StartAsync().ConfigureAwait(false);
         noisy.Break = true;
-        noisyClock.Advance(TimeSpan.FromSeconds(3));
+        noisyClock.Advance(TimeSpan.FromMilliseconds(1500)); // 远未到期：闸门只能靠异常这条路关上
         SelfTestSuite.Check("[109] 续租循环异常退出后闸门也关上（任务 faulted 不能静默）",
-            await WaitUntilAsync(() => !noisyVictim.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+            await WaitUntilAsync(() => noisyVictim.LostReason is not null, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+            noisyVictim.LostReason ?? "（null）");
+        SelfTestSuite.Check("[109] 关闸原因说的是「异常退出」，而不是到期或接手",
+            noisyVictim.LostReason is not null
+            && noisyVictim.LostReason.Contains("异常退出", StringComparison.Ordinal),
             noisyVictim.LostReason ?? "（null）");
         noisy.Break = false;
+
+        // ── 7f) 到期时间到了但续租 tick 还没跑：IsHeld 必须立刻回答 false ──
+        // tick 会迟到（线程池饥饿、一次长 GC），而库里的租约到点就失效。只看「拿到过」的
+        // 实现会在这段时间里继续对外宣称自己是主人。
+        var stalledInner = new InMemoryStateRepository<LeaseState>();
+        var stalledClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var stalled = new ClusterLeaseKeeper(
+            stalledInner, "node-3s", "host-j:10", TimeSpan.FromSeconds(1), stalledClock,
+            renewEvery: TimeSpan.FromMilliseconds(500)); // 真实计时器 500ms 才 tick 一次，断言在此之前跑完
+        await stalled.StartAsync().ConfigureAwait(false);
+        SelfTestSuite.Check("[109] 到期前算持有", stalled.IsHeld);
+        stalledClock.Advance(TimeSpan.FromSeconds(2)); // 跨过到期点，但没有任何 tick 发生
+        SelfTestSuite.Check("[109] 到期后即使续租 tick 没跑，也不算持有（库里那份已经可以被人接手）",
+            !stalled.IsHeld);
+
+        // ── 7g) 「写生效了但响应丢了」不是被接手 ──
+        var lostAckInner = new InMemoryStateRepository<LeaseState>();
+        var lostAck = new ConflictOnceStore(lostAckInner);
+        var lostAckClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var survivor = new ClusterLeaseKeeper(
+            lostAck, "node-3c", "host-k:11", TimeSpan.FromSeconds(2), lostAckClock,
+            renewEvery: TimeSpan.FromSeconds(1));
+        await survivor.StartAsync().ConfigureAwait(false);
+        lostAck.Armed = 1;
+        lostAckClock.Advance(TimeSpan.FromMilliseconds(1200));
+        SelfTestSuite.Check("[109] 续租写生效但响应丢了，不判成被接手",
+            await WaitUntilAsync(() => survivor.RenewFailures > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false)
+            && survivor.IsHeld,
+            $"（失败 {survivor.RenewFailures} 次，held={survivor.IsHeld}，原因 {survivor.LostReason}）");
+        SelfTestSuite.Check("[109] 假冲突之后还能接着续租（读回了自己的记录）",
+            await WaitUntilAsync(() => survivor.RenewAttempts > 2, TimeSpan.FromSeconds(3)).ConfigureAwait(false)
+            && survivor.IsHeld);
 
         // ── 7b) 失去归属要能被外部听见：宿主靠它让进程退出，而不是继续回 503 ──
         // 用一个全新的 keeper：上面那个已经失去过归属了，拿它测「恰好一次」只会测到「早就发过了」。
@@ -315,7 +377,7 @@ public static class SelfTestLease
         lateC.Break = true;
         lateClock.Advance(TimeSpan.FromSeconds(3)); // 一步跨过到期点：续租再也没机会成功
         SelfTestSuite.Check("[109] 一步跨过到期点时关闸，原因说的是「还没赶上」",
-            await WaitUntilAsync(() => !late.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
+            await WaitUntilAsync(() => late.LostReason is not null, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
             && late.LostReason is not null
             && late.LostReason.Contains("还没赶上", StringComparison.Ordinal),
             late.LostReason ?? "（null）");

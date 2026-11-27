@@ -157,7 +157,13 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     /// false，否则一个压根没去抢租约的进程也会对外声称自己是主人——那正是这道闸门要防的第一种情形。
     /// </para>
     /// </summary>
-    public bool IsHeld => Volatile.Read(ref _held);
+    /// <remarks>
+    /// 除了「拿到过且没被夺走」，还必须「还没到期」。只看 <c>_held</c> 时，
+    /// 到期这件事只有下一个续租 tick 才会被发现；线程池饥饿或一次长 GC 就能让 tick 迟到，
+    /// 而库里那份租约到点即失效、别人接手以后照样生效——那段时间里本进程会一直宣称自己是主人。
+    /// 这个判断在请求热路径上，只多一次比较。
+    /// </remarks>
+    public bool IsHeld => Volatile.Read(ref _held) && _clock.UtcNow < ExpiresAtUtc;
 
     public string? LostReason => Volatile.Read(ref _lostReason);
 
@@ -222,7 +228,9 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 catch (Exception inner) { Interlocked.Increment(ref _renewFailures); _ = inner; }
             },
             CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
+            // 不要 ExecuteSynchronously：这个 continuation 会调 Lose → 宿主 RequestShutdown →
+            // 停机链路，而它可能正跑在续租线程上。让它在默认调度器上跑，把停机链路移出那条栈。
+            TaskContinuationOptions.None,
             TaskScheduler.Default);
 
     /// <summary>释放租约（把到期时间推到过去），让别的进程立刻能接手，不必等 TTL。</summary>
@@ -261,7 +269,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 catch (Exception ex)
                 {
                     // 循环已经 faulted 且被 ObserveLoop 关过闸：这里再抛一次只会让停机也失败。
-                    _log?.Invoke($"[lease] 续租循环带着异常结束：{ex.Message}");
+                    SafeLog($"[lease] 续租循环带着异常结束：{ex.Message}");
                 }
             }
         }
@@ -282,11 +290,11 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             }, _version, ct).ConfigureAwait(false);
             Volatile.Write(ref _held, false);
             Volatile.Write(ref _lostReason, ReleasedReason);
-            _log?.Invoke($"[lease] 已释放节点「{_nodeId}」的租约（term={Term}），别的进程可以立刻接手");
+            SafeLog($"[lease] 已释放节点「{_nodeId}」的租约（term={Term}），别的进程可以立刻接手");
         }
         catch (StateConflictException)
         {
-            _log?.Invoke($"[lease] 释放时发现节点「{_nodeId}」已被别人接手，跳过释放");
+            SafeLog($"[lease] 释放时发现节点「{_nodeId}」已被别人接手，跳过释放");
         }
         catch (Exception ex)
         {
@@ -294,8 +302,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             // 释放失败只能靠 TTL 兜底，记一笔就够，不该让停机流程因此失败。
             // 连 OperationCanceledException 也接：它在这里的代表是「存储层这一次调用超时」，
             // 而停机路径上抛异常的含义是「数据库连不上时进程关不掉」——正是最需要它退出的那一刻。
-            _log?.Invoke(
-                $"[lease] 释放失败（第 {ReleaseFailures} 次，将等租约自然到期）：{ex.Message}");
+            SafeLog($"[lease] 释放失败（第 {ReleaseFailures} 次，将等租约自然到期）：{ex.Message}");
         }
     }
 
@@ -460,7 +467,9 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                if (!IsHeld) return;
+                // 这里读裸标志而不是 IsHeld：IsHeld 还看时钟，用它当「循环该不该继续」的条件，
+                // 到期那一刻循环会静默 return，连「为什么停」都留不下来。到期由下面 remaining<=0 那条处理。
+                if (!Volatile.Read(ref _held)) return;
                 Interlocked.Increment(ref _renewAttempts);
                 try
                 {
@@ -489,7 +498,20 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 catch (StateConflictException)
                 {
                     Interlocked.Increment(ref _renewFailures);
-                    // 被接手：任期已经过去，此刻起不能再服务任何人。
+                    // 「版本冲突」不等于「被接手」：写生效了但响应超时，本地没有 Adopt，
+                    // 库里那份其实还写着我们自己的 holder（holder 带随机尾巴，判等是精确的）。
+                    // 这种情形直接退出 3，等于让一个健康节点自己下线、还让编排以为发生了劫持。
+                    var current = await _store.LoadAsync(KeyOf(_nodeId), CancellationToken.None)
+                        .ConfigureAwait(false);
+                    if (current is not null
+                        && string.Equals(current.Value.State.Holder, _holder, StringComparison.Ordinal))
+                    {
+                        Adopt(current.Value.State.Term, current.Value.Version, current.Value.State.ExpiresAtUtc);
+                        SafeLog($"[lease] 节点「{_nodeId}」的续租响应超时但写已生效，读回后继续（term={Term}）");
+                        continue;
+                    }
+
+                    // 真被接手：任期已经过去，此刻起不能再服务任何人。
                     Lose($"节点「{_nodeId}」的租约被另一个进程接手（term={Term}），本进程不再有权服务它的玩家");
                     return;
                 }
@@ -500,7 +522,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                     // 但「我们真的要停了」的前提是 StopAsync 已经先关闸。若调用方把宿主的令牌
                     // （SIGTERM 哨兵之类）直接传给了 StartAsync，就没人关过闸——那样静默 return
                     // 等于「续租停了而 IsHeld 还是 true」，正是这个类存在的理由所要防的双写。
-                    if (IsHeld)
+                    if (Volatile.Read(ref _held))
                         Lose($"节点「{_nodeId}」的续租循环被取消（StartAsync 传入的令牌触发），本进程不再有权服务它的玩家");
                     return;
                 }
@@ -525,7 +547,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             // 来自 WaitForNextTickAsync。StopAsync/Dispose 会先关闸再取消，所以这时 IsHeld 已经是 false；
             // 若还开着，那是调用方把宿主的令牌（SIGTERM 哨兵之类）直接传给了 StartAsync——
             // 谁都没关过闸，静默退出就等于「续租停了而 IsHeld 还是 true」。这跟内层那条是同一个坑的第二个入口。
-            if (IsHeld)
+            if (Volatile.Read(ref _held))
                 Lose($"节点「{_nodeId}」的续租循环被取消（StartAsync 传入的令牌触发），本进程不再有权服务它的玩家");
         }
     }
@@ -537,14 +559,31 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     /// </summary>
     public event Action<string>? Lost;
 
+    /// <summary>
+    /// 打一行日志，但绝不让它成为新的失败源。生产里 sink 就是 <c>Console.WriteLine</c>：
+    /// stdout 被重定向到一个已经关掉的管道时会抛 <see cref="IOException"/>，而这里每一处
+    /// 都落在「正在关闸 / 正在停机 / 正在释放」的路径上，抛出去的结果是进程以 CLR 默认码终止，
+    /// 想让人看见的那句话反而永远打不出来。
+    /// </summary>
+    private void SafeLog(string message)
+    {
+        try
+        {
+            _log?.Invoke(message);
+        }
+        catch (Exception)
+        {
+            Interlocked.Increment(ref _renewFailures);
+        }
+    }
+
     private void Lose(string reason)
     {
         Volatile.Write(ref _held, false);
         Volatile.Write(ref _lostReason, reason);
         // 关闸这件事不能因为「日志写不出去」而失败：Lose 是失败路径本身，
         // 在生产里 log 就是 Console.WriteLine，输出管道关闭时会抛 IOException。
-        try { _log?.Invoke($"[lease] 失去归属：{reason}"); }
-        catch (Exception) { Interlocked.Increment(ref _renewFailures); }
+        SafeLog($"[lease] 失去归属：{reason}");
         // 逐个订阅者调用：一个订阅者抛异常不该让其余的收不到通知（与 CrossServerNode 的
         // ConnectionClosed 同一条教训）。这里也不再向外抛——续租循环已经处在该关闸的路径上了。
         var handlers = Lost;
@@ -557,7 +596,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _log?.Invoke($"[lease] 失去归属的通知订阅者抛了异常：{ex.Message}");
+                SafeLog($"[lease] 失去归属的通知订阅者抛了异常：{ex.Message}");
             }
         }
     }

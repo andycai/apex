@@ -966,6 +966,12 @@ internal static class Program
             {
                 lease.Lost += reason => gameHost.RequestShutdown(
                     $"失去归属租约（{reason}）", HostExitCodes.LeaseLost);
+                // 事件只在「发生那一刻」通知，不补发：失去可能发生在订阅之前（拿到租约、续租失败、
+                // 我们才走到这一行），那样这个进程会带着一扇关死的闸门一直活着——正是本次要消灭的僵尸。
+                // 所以在订阅之后立刻对一次账。
+                if (!lease.IsHeld)
+                    gameHost.RequestShutdown(
+                        $"启动时已经不持有归属租约（{lease.LostReason ?? "原因未知"}）", HostExitCodes.LeaseLost);
             }
             int exitCode = await gameHost.RunUntilShutdownAsync().ConfigureAwait(false);
             // 先停推（还没人对着一张即将消失的表做决定），再断链，最后关监听：
@@ -977,9 +983,14 @@ internal static class Program
             // 顺序反了的话，新持有者会在旧进程还剩几十毫秒在途写入时就开始接同一批玩家。
             if (lease is not null) await lease.StopAsync().ConfigureAwait(false);
             // 这一行是外部契约：scripts/drain.sh 靠它判断排空是否走完。
-            Console.WriteLine(exitCode == HostExitCodes.Ok
-                ? "== 排空完成 =="
-                : "== 排空超时：仍有在途写入未完成 ==");
+            // 三种退出码必须有三句不同的话：scripts/drain.sh 靠这一行判断排空是否走完，
+            // 把「失去归属」也打成「排空超时」会让它去查一个并不存在的在途写入。
+            Console.WriteLine(exitCode switch
+            {
+                HostExitCodes.Ok => "== 排空完成 ==",
+                HostExitCodes.LeaseLost => "== 已失去归属租约：排空完成，本进程退出 ==",
+                _ => "== 排空超时：仍有在途写入未完成 ==",
+            });
             return exitCode;
         }
 

@@ -93,7 +93,12 @@ public sealed class GameHost
         {
             // 排空是有界的：超时不是「再等一会儿」，是有在途写入没落库。
             // 退出码必须让编排看得见，否则滚动重启会在丢数据的同时报成功。
-            _options.Log($"[host] 排空超时：仍有在途写入未完成（在线 {_server.Snapshot().Connections} 条）");
+            // 超时会盖掉「为什么停」的退出码（例如失去归属的 3）：两个信号都重要，
+            // 但「有在途写入没落库」是更需要立刻处理的那个。日志里两个都写出来，别让 3 悄悄消失。
+            Volatile.Write(ref _exitCode, HostExitCodes.DrainTimeout);
+            _options.Log(
+                $"[host] 排空超时：仍有在途写入未完成（在线 {_server.Snapshot().Connections} 条），"
+                + $"退出码按超时算（{HostExitCodes.DrainTimeout}），停机原因是 {Volatile.Read(ref _reason)}");
             return HostExitCodes.DrainTimeout;
         }
     }
