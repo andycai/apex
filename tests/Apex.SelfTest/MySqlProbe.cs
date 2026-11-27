@@ -56,6 +56,24 @@ public static class MySqlProbe
 
         SelfTestSuite.CheckEq("表名按状态类型名推导", repo.Table, "apex_probe_state_playerstate");
 
+        // ── 表结构版本（真库） ──
+        // 假 store 能证明执行器的逻辑，但证明不了 GET_LOCK、`ON DUPLICATE KEY UPDATE ... IF(...)`
+        // 这些 SQL 本身是对的 —— 而它们错了的表现是「多节点同时迁移」或「版本被写回旧值」，
+        // 恰好是最难在测试环境复现的两种事故。
+        await using (var schemaStore = new MySqlSchemaVersionStore(options, $"{ProbePrefix}_schema"))
+        {
+            await DropTableAsync(options, schemaStore.TableName).ConfigureAwait(false);
+            await schemaStore.CreateSchemaAsync(ct).ConfigureAwait(false);
+            var migrations = new SchemaMigrations([new SchemaStep(1, "探针基线", _ => Task.CompletedTask)]);
+            var schemaFirst = await migrations.RunAsync(schemaStore, ct: ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("真库：表结构版本首次迁移", $"{schemaFirst.From}->{schemaFirst.To}", "0->1");
+            var schemaSecond = await migrations.RunAsync(schemaStore, ct: ct).ConfigureAwait(false);
+            SelfTestSuite.Check("真库：重跑不执行任何步骤（版本已最新）", schemaSecond.AlreadyCurrent);
+            SelfTestSuite.CheckEq("真库：版本表读回 1", await schemaStore.ReadAsync(ct).ConfigureAwait(false), 1);
+            SelfTestSuite.Check("真库：迁移结束后锁已释放（否则下次启动等 30s 超时）",
+                await schemaStore.TryLockAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false));
+        }
+
         // ── 空库读 ──
         SelfTestSuite.Check("未写入的键读回 null（不是空状态）",
             await repo.LoadAsync(key, ct).ConfigureAwait(false) is null);

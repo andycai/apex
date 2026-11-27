@@ -781,6 +781,7 @@ public static partial class SelfTestSuite
         await ConfigProbeAsync();
         await ProbeAddressAsync();
         await SecretsAsync();
+        await SchemaMigrationsAsync();
         await StoreResilienceAsync();
         await CrossBackoffAsync();
         NodeTableAsync();

@@ -41,6 +41,20 @@ public static class MongoProbe
         var key = StateKey.Of(ActorId.Player(9001));
         var ct = CancellationToken.None;
 
+        // ── 表结构版本（真库） ──
+        // 锁是「带过期时间的锁文档」，接管过期锁靠的是带条件的 update —— 这两点只有真 Mongo 能验。
+        await using (var schemaStore = new MongoSchemaVersionStore(options, $"{options.CollectionPrefix}_schema"))
+        {
+            var migrations = new SchemaMigrations([new SchemaStep(1, "探针基线", _ => Task.CompletedTask)]);
+            var schemaFirst = await migrations.RunAsync(schemaStore, ct: ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("真库：表结构版本首次迁移", $"{schemaFirst.From}->{schemaFirst.To}", "0->1");
+            var schemaSecond = await migrations.RunAsync(schemaStore, ct: ct).ConfigureAwait(false);
+            SelfTestSuite.Check("真库：重跑不执行任何步骤（版本已最新）", schemaSecond.AlreadyCurrent);
+            SelfTestSuite.CheckEq("真库：版本读回 1", await schemaStore.ReadAsync(ct).ConfigureAwait(false), 1);
+            SelfTestSuite.Check("真库：迁移结束后锁已释放（锁文档被删掉，过期接管才有意义）",
+                await schemaStore.TryLockAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false));
+        }
+
         // ── 集合名与索引 ──
         SelfTestSuite.CheckEq("集合名按状态类型名推导",
             repo.Collection.CollectionNamespace.CollectionName, "actor_state_playerstate");

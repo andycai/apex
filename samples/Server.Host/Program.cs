@@ -356,6 +356,11 @@ internal static class Program
 
         // 默认零外部依赖；--mongo mongodb://localhost:27017 或 --mysql "Server=…;Database=…" 切到真库
         MySqlOptions? mysqlOptions = mysql is null ? null : new MySqlOptions { ConnectionString = mysql };
+        // 表结构变更按"步骤"登记，最后由 SchemaMigrations 统一按版本执行并记账。
+        // 以前是每个适配器在建的时候顺手 CREATE TABLE IF NOT EXISTS —— 只有一个版本时没问题，
+        // 一旦要加列/改类型/回填，就没有任何地方记得"这个库现在是哪一版"。
+        var mysqlSchemaParts = new List<(string Name, Func<CancellationToken, Task> Apply)>();
+        var mongoSchemaParts = new List<(string Name, Func<CancellationToken, Task> Apply)>();
         IStateRepository<PlayerState> repository =
             mongo is not null ? MongoStateRepository<PlayerState>.Create(new MongoOptions { ConnectionString = mongo })
             : mysqlOptions is not null
@@ -364,7 +369,11 @@ internal static class Program
         // MySQL 不会像 Mongo 那样「第一笔写凭空造出集合」：表不存在时报 Table 'xxx' doesn't exist，
         // 而它在 Actor 提交路径上，表现成「所有经济操作提交失败」。所以建表在装配期做完。
         if (repository is MySqlStateRepository<PlayerState> mySqlStates)
-            await mySqlStates.CreateSchemaAsync().ConfigureAwait(false);
+            mysqlSchemaParts.Add(("状态表", ct => mySqlStates.CreateSchemaAsync(ct)));
+        // Mongo 的集合是写出来的，但**索引不是**：Create() 只建仓储对象，
+        // 索引原来一次都没建过（写放大的查询一直在全表扫）。基线步骤把它补上。
+        if (repository is MongoStateRepository<PlayerState> mongoStates)
+            mongoSchemaParts.Add(("状态集合索引", ct => mongoStates.EnsureIndexesAsync(ct)));
         // 韧性装在真库外面，内存仓储不装：内存仓储的失败是测试注入出来的，
         // 给它加重试只会让「注入的失败」变成「注入的失败 + 两次退避」。
         if (mongo is not null || mysqlOptions is not null)
@@ -450,9 +459,9 @@ internal static class Program
             : mysqlOptions is not null ? new MySqlTimerStore(mysqlOptions)
             : new InMemoryTimerStore();
         if (timerStore is MongoTimerStore mongoTimers)
-            await mongoTimers.EnsureIndexesAsync().ConfigureAwait(false);
+            mongoSchemaParts.Add(("定时器索引", ct => mongoTimers.EnsureIndexesAsync(ct)));
         if (timerStore is MySqlTimerStore mySqlTimers)
-            await mySqlTimers.CreateSchemaAsync().ConfigureAwait(false);
+            mysqlSchemaParts.Add(("定时器表", ct => mySqlTimers.CreateSchemaAsync(ct)));
         // 定时器存储也要韧性：ScheduleAsync 的契约是「返回即已持久化」，
         // 一次读超时就能把这句话变成「说好两小时后到，结果永远不到」。
         if (mongo is not null || mysqlOptions is not null)
@@ -470,9 +479,9 @@ internal static class Program
             : mysqlOptions is not null ? new MySqlOutboxStore(mysqlOptions)
             : new InMemoryOutboxStore();
         if (outboxStore is MongoOutboxStore mongoOutbox)
-            await mongoOutbox.EnsureIndexesAsync().ConfigureAwait(false);
+            mongoSchemaParts.Add(("outbox 索引", ct => mongoOutbox.EnsureIndexesAsync(ct)));
         if (outboxStore is MySqlOutboxStore mySqlOutbox)
-            await mySqlOutbox.CreateSchemaAsync().ConfigureAwait(false);
+            mysqlSchemaParts.Add(("outbox 表", ct => mySqlOutbox.CreateSchemaAsync(ct)));
         // outbox 的登记是「副作用一定送达」链条上的第一环：它失败一次，
         // 调用方却照常落状态，崩溃后那笔副作用就永久丢了。
         if (mongo is not null || mysqlOptions is not null)
@@ -484,10 +493,10 @@ internal static class Program
             ? null
             : MongoAuditSink.Create(new MongoOptions { ConnectionString = mongo });
         if (mongoAudit is not null)
-            await mongoAudit.EnsureIndexesAsync().ConfigureAwait(false);
+            mongoSchemaParts.Add(("审计索引", ct => mongoAudit.EnsureIndexesAsync(ct)));
         MySqlAuditSink? mysqlAudit = mysqlOptions is null ? null : new MySqlAuditSink(mysqlOptions);
         if (mysqlAudit is not null)
-            await mysqlAudit.CreateSchemaAsync().ConfigureAwait(false);
+            mysqlSchemaParts.Add(("审计表", ct => mysqlAudit.CreateSchemaAsync(ct)));
         IAuditSink auditSink = (IAuditSink?)mongoAudit ?? (IAuditSink?)mysqlAudit ?? new InMemoryAuditSink();
 
         // 战斗录像：Mongo 用带 TTL 的集合（30 天），没配 Mongo 时退回内存。
@@ -496,11 +505,10 @@ internal static class Program
         MongoBattleRecordingSink? mongoRecordings = mongo is null
             ? null
             : MongoBattleRecordingSink.Create(new MongoOptions { ConnectionString = mongo });
-        mongoRecordings?.EnsureIndexes();
         MySqlBattleRecordingSink? mysqlRecordings =
             mysqlOptions is null ? null : new MySqlBattleRecordingSink(mysqlOptions);
         if (mysqlRecordings is not null)
-            await mysqlRecordings.CreateSchemaAsync().ConfigureAwait(false);
+            mysqlSchemaParts.Add(("录像表", ct => mysqlRecordings.CreateSchemaAsync(ct)));
         IBattleRecordingSink battleRecordings =
             (IBattleRecordingSink?)mongoRecordings ?? (IBattleRecordingSink?)mysqlRecordings
             ?? new InMemoryBattleRecordingSink();
@@ -511,6 +519,11 @@ internal static class Program
             : mysqlRecordings is not null
                 ? "[battle] 录像落地端 = MySQL recordings（无 TTL，需要外部定时调 PruneAsync）"
                 : "[battle] 录像落地端 = 内存（重启即丢，仅开发环境可接受）");
+
+        // 结构变更在所有仓储都登记完之后、任何仓储被真正使用之前执行。
+        // 晚于它，第一笔写就会打到不存在的表上（MySQL 报 Table doesn't exist，Mongo 静默建出无索引的集合）。
+        await SchemaSetup.RunAsync(mysqlOptions, mongo, mysqlSchemaParts, mongoSchemaParts)
+            .ConfigureAwait(false);
 
         var options = new ServerOptions
         {
