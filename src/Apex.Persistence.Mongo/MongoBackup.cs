@@ -9,8 +9,14 @@ using MongoDB.Driver;
 namespace Apex.Persistence.Mongo;
 
 /// <summary>一次备份的结果。数字都来自实际写出的内容，不是估算。</summary>
+/// <param name="Counts">
+/// 每个集合导出了多少条。<see cref="ClusterBackup"/> 靠它证明「各节点备份之和 = 全库」，
+/// 只给总数不够：总数对上、分配错了（同一批玩家被两个节点各备份一次、另一批谁都没备份）
+/// 一样会把总数凑对。
+/// </param>
 public sealed record BackupSummary(
-    int Collections, long Documents, long Indexes, long Bytes, TimeSpan Elapsed, string Sha256 = "");
+    int Collections, long Documents, long Indexes, long Bytes, TimeSpan Elapsed, string Sha256 = "",
+    IReadOnlyDictionary<string, long>? Counts = null);
 
 /// <summary>一次恢复的结果。文档数取自实际插入的条数。</summary>
 /// <param name="SafetyDumpPath">
@@ -106,9 +112,21 @@ public static class MongoBackup
     /// <summary>不指定库名时的目标库。与 <c>MongoOptions.Database</c> 的默认值一致。</summary>
     public const string DefaultDatabase = "apex";
 
-    /// <summary>导出整库到 <paramref name="path"/>。父目录不存在就建。</summary>
+    /// <summary>不筛文档的导出（等价于 <c>includeDocumentId: null</c>）。</summary>
+    public static Task<BackupSummary> DumpAsync(IMongoDatabase database, string path, CancellationToken ct)
+        => DumpAsync(database, path, null, ct);
+
+    /// <summary>
+    /// 导出整库到 <paramref name="path"/>。父目录不存在就建。
+    /// </summary>
+    /// <param name="includeDocumentId">
+    /// 只导出 <c>_id</c> 满足条件的文档（<see cref="ClusterBackup"/> 用来「每个节点只备份自己名下那部分」）。
+    /// 为 null 时导出全部。过滤在客户端做：条件是「这个 id 归不归我」这种业务判定，
+    /// 不适合翻译成 Mongo 查询；分片导出要按集合切分而不是按文档切分时再下沉到服务端。
+    /// </param>
     public static async Task<BackupSummary> DumpAsync(
-        IMongoDatabase database, string path, CancellationToken ct = default)
+        IMongoDatabase database, string path, Func<string, bool>? includeDocumentId = null,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(database);
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -165,6 +183,9 @@ public static class MongoBackup
             {
                 foreach (var doc in cursor.Current)
                 {
+                    if (includeDocumentId is not null &&
+                        !includeDocumentId(doc["_id"].ToString() ?? string.Empty)) continue;
+
                     var line = new BsonDocument { { "doc", doc } };
                     await WriteHashedAsync(line.ToJson(Canonical)).ConfigureAwait(false);
                     count++;
@@ -189,7 +210,8 @@ public static class MongoBackup
         await stream.FlushAsync(ct).ConfigureAwait(false);
 
         started.Stop();
-        return new BackupSummary(names.Count, totalDocs, totalIndexes, stream.Length, started.Elapsed, digest);
+        return new BackupSummary(names.Count, totalDocs, totalIndexes, stream.Length, started.Elapsed, digest,
+            counts.Elements.ToDictionary(e => e.Name, e => e.Value.ToInt64()));
     }
 
     /// <summary>

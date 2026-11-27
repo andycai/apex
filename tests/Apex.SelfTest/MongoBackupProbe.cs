@@ -305,6 +305,49 @@ public static class MongoBackupProbe
                     .SourceDatabase == restoreDb;
             SelfTestSuite.Check("回退点本身可读、来自被覆盖的那个库", safetyOk);
 
+            // ── 按条件导出：跨节点备份编排就靠它把「各节点自己那部分」切出来 ──
+            // 切分规则（ClusterBackupPlan.IsMine）有独立断言，这里验的是**落地那一半**：
+            // 过滤真的生效、恢复之后只剩过滤出来的那些、没被过滤的集合不会被凭空造出来。
+            var filtered = Path.Combine(dir, "only-9001.jsonl");
+            var filteredSummary = await MongoBackup.DumpAsync(client.GetDatabase(sourceDb), filtered,
+                id => id == StateKey.Of(ActorId.Player(9001)).Value, ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("按 id 导出只带走一条玩家状态", filteredSummary.Documents, 1L);
+            SelfTestSuite.Check("按 id 导出不带走定时器/outbox（它们有自己的归属）",
+                filteredSummary.Counts is { } fc
+                && fc.Where(kv => kv.Key.Contains("timers", StringComparison.Ordinal)
+                                  || kv.Key.Contains("outbox", StringComparison.Ordinal))
+                    .All(kv => kv.Value == 0),
+                $"（{string.Join(",", (filteredSummary.Counts ?? new Dictionary<string, long>())
+                    .Select(kv => $"{kv.Key}={kv.Value}"))}）");
+
+            var filteredTarget = client.GetDatabase(restoreDb + "_filtered");
+            client.DropDatabase(restoreDb + "_filtered");
+            var filteredRestore = await MongoBackup.RestoreAsync(filteredTarget, filtered,
+                allowDifferentDatabase: true, ct: CancellationToken.None).ConfigureAwait(false);
+            var onlyPlayer = await filteredTarget.GetCollection<BsonDocument>("actor_state_playerstate")
+                .CountDocumentsAsync(FilterDefinition<BsonDocument>.Empty, cancellationToken: CancellationToken.None)
+                .ConfigureAwait(false);
+            SelfTestSuite.Check("装回去之后那个集合里只有被选中的那一条",
+                filteredRestore.Documents == 1 && onlyPlayer == 1, $"（文档 {filteredRestore.Documents}，集合内 {onlyPlayer}）");
+
+            // ── 编排本身：每台导自己那份，然后核对「各份之和 = 全库」 ──
+            // 本仓库的拓扑只有一个节点，所以这里走的是「一台负责全部」这条最不有趣的路径；
+            // 但它验的是编排的账没有算错（同一批文档既没漏也没被算两次）。
+            var clusterDir = Path.Combine(dir, "cluster");
+            var clusterExit = await MongoClusterBackup.RunAsync(
+                client.GetDatabase(sourceDb), clusterDir,
+                [new BackupShard("(全部)", _ => true)], ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("编排能跑通并核对通过（各份之和 = 全库）", clusterExit, 0);
+            var clusterFiles = Directory.Exists(clusterDir) ? Directory.GetFiles(clusterDir, "*.jsonl") : [];
+            SelfTestSuite.Check("编排给每个节点留了一份文件", clusterFiles.Length >= 1, $"（{clusterFiles.Length} 份）");
+            if (clusterFiles.Length == 1)
+            {
+                var shardInspection = await MongoBackup.InspectAsync(clusterFiles[0], ct).ConfigureAwait(false);
+                SelfTestSuite.Check("每份分片文件本身都是完整可体检的（不是拼出来的片段）",
+                    shardInspection.Documents == backup.Documents,
+                    $"（分片 {shardInspection.Documents} 条，整库 {backup.Documents} 条）");
+            }
+
             // 恢复耗时要看得见：RTO 不是一个可以猜的数字。
             Console.WriteLine($"   备份 {backup.Documents} 条 / {backup.Bytes} 字节，耗时 {backup.Elapsed.TotalMilliseconds:F0}ms；" +
                               $"恢复 {restore.Documents} 条 / {restore.Indexes} 个索引，耗时 {restore.Elapsed.TotalMilliseconds:F0}ms");
@@ -312,7 +355,11 @@ public static class MongoBackupProbe
         finally
         {
             // 一条漏删的探针库会活到下次演练，然后让「非空库默认拒绝」这条判据永远红。
-            foreach (var name in new[] { sourceDb, restoreDb, restoreDb + "_other", restoreDb + "_trunc", restoreDb + "_v0", sourceDb + "_cli" })
+            foreach (var name in new[]
+                     {
+                         sourceDb, restoreDb, restoreDb + "_other", restoreDb + "_trunc", restoreDb + "_v0",
+                         sourceDb + "_cli", restoreDb + "_filtered",
+                     })
                 client.DropDatabase(name);
             try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
         }

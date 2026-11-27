@@ -139,6 +139,8 @@ internal static class Program
         string? meshSecret = null;
         int meshPort = 0;
         // 一次性探活：只发一条跨服调用就退出，运维用它回答「这台机器现在能不能打通对端」。
+        // 跨节点备份编排：每个节点只导自己名下那部分，再核对「各份之和 = 全库」。
+        string? clusterBackupDir = null;
         string? meshPing = null;
         int meshPingCount = 1;
         for (int i = 0; i + 1 < args.Length; i++)
@@ -151,6 +153,7 @@ internal static class Program
             // 只读体检：恢复是破坏性命令，而「先验证一次」如果只能靠恢复本身，
             // 那验证就是一次破坏性操作的彩排。这条分支不连目标库。
             if (args[i] == "--inspect") inspectPath = args[i + 1];
+            if (args[i] == "--backup-cluster") clusterBackupDir = args[i + 1];
             // --db 是 --restore-db 的别名：README 与运维习惯都用 --db，而 --restore-db 单独存在时
             // 写错的 --db 会被静默忽略、备份仍然打在默认库 apex 上——那是最坏的一种「参数没人报错」。
             if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
@@ -324,6 +327,18 @@ internal static class Program
                 Console.Error.WriteLine($"[inspect] 拒绝：{ex.Message}");
                 return 2;
             }
+        }
+
+        if (clusterBackupDir is not null)
+        {
+            if (mongo is null)
+            {
+                Console.Error.WriteLine("[cluster-backup] 需要 --mongo <连接串>：切分的是库里的状态，不是本地文件。");
+                return 2;
+            }
+
+            return await ClusterBackup.RunAsync(mongo, clusterBackupDir, backupDb, CancellationToken.None)
+                .ConfigureAwait(false);
         }
 
         if (dumpPath is not null || restorePath is not null)
