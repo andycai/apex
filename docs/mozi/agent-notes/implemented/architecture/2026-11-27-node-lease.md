@@ -41,7 +41,7 @@ Status: implemented
 - 多节点部署必须提供共享 MongoDB（`--mongo`），否则宿主拒绝启动并给出两条出路（配 `--mongo`，或 `--no-lease` 明确接受无保护）。MySQL 目前**不能**承载租约：`LeaseState` 不在源生成器的 POCO 名单里，`MySqlStateRepository<LeaseState>` 拿不到序列化元数据。这是已知缺口，不是设计选择。
 - 失去租约后本节点整体不可服务，直到重启或重新抢到租约（当前**不会**自动重抢：`Lose` 之后续租循环退出，需要重启进程）。这是刻意的保守做法——自动重抢会在「以为自己失去了、其实只是抖了一下」的情况下产生新一任持有者，而旧任期可能还在写。
 - `ExpiresAtUtc` 存成 `_expiresAtTicks` 并用 `Interlocked.Read` 发布（`DateTimeOffset` 不是原子读写的别名，用 `Volatile` 发布它既编译不过也不解决问题）；`IsHeld` / `Term` / 各计数器都是 `Volatile`/`Interlocked`。`StartAsync`/`StopAsync` 由 `_lifecycle`（`SemaphoreSlim(1,1)`）串行化，重复 `StartAsync` 会先停掉旧循环——两个续租循环拿同一个版本号 CAS 会把对方打成「被接手」。
-- 自测 `[109]`（`tests/Apex.SelfTest/SelfTestLease.cs`，当前 42 条）钉住行为：同名第二进程被拒、前任过期后接手且 `Term` +1、旧进程被接手后立刻 `IsHeld == false`、释放让接手立即发生，以及闸门端到端（`SwitchableOwnershipGuard.Lose(...)` 后同一条 RPC 必须回 `503`、文案固定且不含内部标识，`Regain()` 后恢复）。另有几条钉「时间与假冲突」：到期后即使续租 tick 没跑也不算持有、续租写生效但响应丢了不判成被接手且之后还能接着续租。以及钉「退出入口」：外部令牌取消后闸门必须关、续租循环被日志 sink 抛异常打断后闸门也必须关（`ObserveLoop` 兜底）。以及钉「通知与退出」：失去归属时 `Lost` 通知恰好一次、通知文案含「不再有权服务」、未失租时不通知、`HostExitCodes.LeaseLost` 既不等于 0 也不等于 `DrainTimeout`。以及钉「静默退出」与「口径不一致」：续租真的发起过（`RenewAttempts > 0`）、**写库挂住（挂起式仓储，写库被到期上界取消）跨过到期点后必须关闸**且原因为「续租一直失败」、**一步跨过到期点**走另一条分支且原因为「还没赶上」（两条分支的文案不同，运维看日志就知道是哪一种）、续租失败未到期时不掉闸门、同机上一代占着时必须先等过期再接手、不健康时 `/healthz` 的 body 不能还写 `ok:true` 而 `/metrics` 与 `/debug/*` 仍须 200。反向验证（实测）：把 `catch (OperationCanceledException) when (ct.IsCancellationRequested)` 退回无 filter 的 `catch (OperationCanceledException) { return; }`，`[109]` 三条变红（写库挂住关闸 + 原因文案 + 失败计数）；把 `ServerHost` 那道判断改成 `false && …`，另两条变红。
+- 自测 `[109]`（`tests/Apex.SelfTest/SelfTestLease.cs`，当前 43 条）钉住行为：同名第二进程被拒、前任过期后接手且 `Term` +1、旧进程被接手后立刻 `IsHeld == false`、释放让接手立即发生，以及闸门端到端（`SwitchableOwnershipGuard.Lose(...)` 后同一条 RPC 必须回 `503`、文案固定且不含内部标识，`Regain()` 后恢复）。另有几条钉「时间与假冲突」：冲突后读回也失败时仍算持有（存储抖动不等于被接手）、到期后即使续租 tick 没跑也不算持有、续租写生效但响应丢了不判成被接手且之后还能接着续租。以及钉「退出入口」：外部令牌取消后闸门必须关、续租循环被日志 sink 抛异常打断后闸门也必须关（`ObserveLoop` 兜底）。以及钉「通知与退出」：失去归属时 `Lost` 通知恰好一次、通知文案含「不再有权服务」、未失租时不通知、`HostExitCodes.LeaseLost` 既不等于 0 也不等于 `DrainTimeout`。以及钉「静默退出」与「口径不一致」：续租真的发起过（`RenewAttempts > 0`）、**写库挂住（挂起式仓储，写库被到期上界取消）跨过到期点后必须关闸**且原因为「续租一直失败」、**一步跨过到期点**走另一条分支且原因为「还没赶上」（两条分支的文案不同，运维看日志就知道是哪一种）、续租失败未到期时不掉闸门、同机上一代占着时必须先等过期再接手、不健康时 `/healthz` 的 body 不能还写 `ok:true` 而 `/metrics` 与 `/debug/*` 仍须 200。反向验证（实测）：把 `catch (OperationCanceledException) when (ct.IsCancellationRequested)` 退回无 filter 的 `catch (OperationCanceledException) { return; }`，`[109]` 三条变红（写库挂住关闸 + 原因文案 + 失败计数）；把 `ServerHost` 那道判断改成 `false && …`，另两条变红。
 
 ## 回归入口
 
@@ -52,4 +52,4 @@ dotnet run --project samples/Server.Host -- --serve   # 多节点拓扑但没配
 ./scripts/verify.sh                                  # 全量，tcp/ws/kcp 各一遍
 ```
 
-`grep -c "PASS \[109\]"` 应出现 42。`[lease]` 开头的日志是运行时唯一的租约观测面（拿到 / 失去 / 释放）。
+`grep -c "PASS \[109\]"` 应出现 43。`[lease]` 开头的日志是运行时唯一的租约观测面（拿到 / 失去 / 释放）。
