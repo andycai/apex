@@ -156,7 +156,7 @@ internal static class Program
             if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
             if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = PositiveLimit("--timer-recovery-limit", args[i + 1]);
             if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = PositiveLimit("--outbox-recovery-limit", args[i + 1]);
-            if (args[i] == "--node-address") ParseNodeAddress(nodeAddresses, args[i + 1]);
+            if (args[i] == "--node-address") RedirectWiring.ParseAddress(nodeAddresses, args[i + 1]);
             if (args[i] == "--lease-ttl")
             {
                 leaseTtlSeconds = PositiveLimit("--lease-ttl", args[i + 1]);
@@ -207,48 +207,9 @@ internal static class Program
                 ? value
                 : throw new ArgumentException($"{name} 需要正整数：{text}", nameof(args));
 
-        // 上面的循环读不到「孤立的 --node-address」（它没有下一个参数可读）：不报错的话，
-        // 结果就是「没有地址表」，客户端只收到 host 为空的推送，运维侧一点信号都没有。
-        // 按**出现次数**比，不是「有没有条目」：`--node-address n1=… --node-address`（末尾那个
-        // 孤立）时循环看不到最后一项，而「已有条目」会让「一条都没有」的兜底失效。
-        int addressArgs = Array.FindAll(args, a => a == "--node-address").Length;
-        if (addressArgs != nodeAddresses.Count)
-            throw new ArgumentException(
-                $"--node-address 缺少值：出现了 {addressArgs} 次但只读到 {nodeAddresses.Count} 条，要写成 节点名=主机:端口",
-                nameof(args));
-
-        // --node-address node-2=10.0.0.2:7102
-        // 写成一句参数错误而不是 FormatException：这是运维手敲的东西，
-        // 打错一个字符不该看到栈。
-        static void ParseNodeAddress(Dictionary<string, (string Host, int Port)> into, string text)
-        {
-            int eq = text.IndexOf('=');
-            int colon = text.LastIndexOf(':');
-            if (eq <= 0 || colon <= eq + 1)
-                throw new ArgumentException(
-                    $"--node-address 要写成 节点名=主机:端口（例如 node-2=10.0.0.2:7102）：{text}", nameof(args));
-            // 去空白：`--node-address " node-1=10.0.0.1:7101"` 存成 " node-1" 会让它永远拼不上
-            // 拓扑里的节点名，表现为「配了却拿不到地址」——又是一种没有信号的失败。
-            string node = text[..eq].Trim();
-            string host = text[(eq + 1)..colon].Trim();
-            // IPv6 字面量习惯写成 [::1]：剥掉方括号再存，别把括号推给客户端。
-            if (host.Length >= 2 && host[0] == '[' && host[^1] == ']')
-                host = host[1..^1];
-            // 主机名以冒号结尾说明这个「地址」没写端口（`n=fe80::1` 会被 LastIndexOf
-            // 切成 host="fe80:"、port=1）：静默猜一个端口比报错危险得多。
-            if (host.EndsWith(':'))
-                throw new ArgumentException(
-                    $"--node-address 缺端口，IPv6 要写成 节点名=[地址]:端口：{text}", nameof(args));
-            if (node.Length == 0)
-                throw new ArgumentException($"--node-address 缺节点名：{text}", nameof(args));
-            if (host.Length == 0)
-                throw new ArgumentException($"--node-address 缺主机名：{text}", nameof(args));
-            if (!int.TryParse(text[(colon + 1)..], out int port) || port <= 0 || port > 65535)
-                throw new ArgumentException($"--node-address 的端口需要 1..65535：{text}", nameof(args));
-            // 同一个节点给两次是手误，不是「后者覆盖前者」——覆盖会让第一份静默消失。
-            if (!into.TryAdd(node, (host, port)))
-                throw new ArgumentException($"--node-address 里节点「{node}」给了两次：{text}", nameof(args));
-        }
+        // 解析与「有没有漏值」都在 Demo.Server 里（RedirectWiring.ParseAddress 等），
+        // 宿主只负责调用。理由写在那个文件开头：解析器写在 Program.cs 里，自测就只能照抄一份。
+        RedirectWiring.EnsureAddressArgs(args, nodeAddresses);
 
         // 非负数的开关（端口、秒数、客户端数）：0 是合法值（端口 0 = 让系统挑），
         // 但读不出来同样不能悄悄变成 0。裸 int.Parse 会在这里抛 FormatException，

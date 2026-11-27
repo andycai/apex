@@ -1013,7 +1013,15 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         var name = node ?? string.Empty;
         try
         {
-            return _options.ResolveRedirect?.Invoke(name) ?? new RedirectTarget(name);
+            if (_options.ResolveRedirect?.Invoke(name) is not { } resolved)
+                return new RedirectTarget(name);
+
+            // 钩子只关心地址、把节点名漏填（或填了别的名字）时，421 文案里那条「稳定、逐字节可比」
+            // 的通道就断了：421 是这条链路上唯一保证带节点名的东西（推送是宿主自己造的帧，
+            // 老客户端可能整帧丢掉），所以这里回填 owner，而不是把空名字发出去。
+            return string.IsNullOrEmpty(resolved.Node)
+                ? new RedirectTarget(name, resolved.Host, resolved.Port)
+                : resolved;
         }
         catch (Exception ex)
         {

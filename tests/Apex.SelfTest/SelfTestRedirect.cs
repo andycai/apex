@@ -42,6 +42,7 @@ public static class SelfTestRedirect
         await ResolveOnlyAsync().ConfigureAwait(false);
         await NonRpcDoesNotPushAsync().ConfigureAwait(false);
         WiringAsync();
+        HookLosesNodeNameAsync().GetAwaiter().GetResult();
         PortBoundAsync();
     }
 
@@ -226,7 +227,8 @@ public static class SelfTestRedirect
                 resolve: node => RedirectWiring.Resolve(Addresses, node),
                 notice: target =>
                 {
-                    pushes++;
+                    // 服务端线程写、测试线程读：靠 Interlocked 而不是「TCP 有序所以看得见」。
+                    Interlocked.Increment(ref pushes);
                     return RedirectWiring.Notice(target);
                 })
             .ConfigureAwait(false);
@@ -240,8 +242,9 @@ public static class SelfTestRedirect
         host.Notice += line =>
         {
             if (line.Contains("被拒", StringComparison.Ordinal) && line.Contains("uid=", StringComparison.Ordinal))
-                rejected++;
-            else otherNotices++;
+                Interlocked.Increment(ref rejected);
+            else
+                Interlocked.Increment(ref otherNotices);
         };
         for (int i = 0; i < 3; i++)
             await client.SendAsync(
@@ -255,13 +258,13 @@ public static class SelfTestRedirect
         Check("[114] 只有 RPC 才推：三条单向帧之后第一帧推送来自那条 RPC",
             push.MsgId == MsgIds.G2C_RedirectPush, $"(msgId={push.MsgId})");
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
-        Check("[114] 单向帧不产生额外推送（推送数等于 RPC 数）", pushes == 1, $"（实际 {pushes} 次）");
+        Check("[114] 单向帧不产生额外推送（推送数等于 RPC 数）", Volatile.Read(ref pushes) == 1, $"（实际 {pushes} 次）");
         Check("[114] 单向帧仍然被拒绝（只是不走推送）",
             frame.IsError && ErrorPayload.Decode(frame.Payload.Span).Code == ErrorCodes.WrongNode,
             $"(error={frame.IsError})");
         // 上面那条看的是 RPC 的 421；三条单向帧是否真的进了归属闸，只能看服务端留下的记录。
-        Check("[114] 三条单向帧都进了归属闸（各自留了一行被拒记录）", rejected == 3,
-            $"（实际 {rejected} 条，另有 {otherNotices} 条其它记录）");
+        Check("[114] 三条单向帧都进了归属闸（各自留了一行被拒记录）", Volatile.Read(ref rejected) == 3,
+            $"（实际 {Volatile.Read(ref rejected)} 条，另有 {Volatile.Read(ref otherNotices)} 条其它记录）");
     }
 
     /// <summary>只配解析、不配推送：421 带地址，但不发帧（两个钩子是独立的）。</summary>
@@ -363,6 +366,34 @@ public static class SelfTestRedirect
     }
 
     /// <summary>
+    /// 钩子把节点名漏填时，框架必须回填 owner：421 是这条链路上唯一保证带节点名的通道。
+    /// </summary>
+    private static async Task HookLosesNodeNameAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var (host, port) = await StartAsync(
+                uid,
+                resolve: _ => new RedirectTarget(string.Empty, PeerHost, PeerPort),
+                notice: RedirectWiring.Notice)
+            .ConfigureAwait(false);
+        await using var _scope = host;
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 11, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+        var push = await ReadFrameAsync(client).ConfigureAwait(false);
+        var target = G2C_RedirectPush.Parser.ParseFrom(push.Payload.ToArray());
+        Check("[114] 钩子漏填节点名时推送里仍带 owner", target.Node == "node-a", $"(node=「{target.Node}」)");
+        Check("[114] 钩子漏填节点名时地址仍生效", target.Host == PeerHost && target.Port == PeerPort,
+            $"({target.Host}:{target.Port})");
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 钩子漏填节点名时 421 文案仍带 owner 而不是空名字",
+            error.Message == "该玩家归节点 node-a（10.0.0.1:7101），请重连", $"（实际「{error.Message}」）");
+    }
+
+    /// <summary>
     /// 生产用的那份映射（<see cref="RedirectWiring"/>）本身：宿主与自测共用它，
     /// 所以「宿主把 port 写丢」这种错在这里就会红。
     /// </summary>
@@ -394,9 +425,53 @@ public static class SelfTestRedirect
         Check("[114] IPv6 地址在人话里补方括号",
             new RedirectTarget("node-a", "::1", 7101).ToString() == "node-a（[::1]:7101）",
             new RedirectTarget("node-a", "::1", 7101).ToString());
+        ParserAsync();
         Check("[114] 节点名为空时不抛，只留括号里那截",
             new RedirectTarget(null).ToString().Length == 0,
             new RedirectTarget(null).ToString());
+    }
+
+    /// <summary>
+    /// <c>--node-address</c> 解析器本身（在 <see cref="RedirectWiring"/> 里，所以自测能直接测它）。
+    /// 写错的表现是「配了地址却只推节点名」，没有信号，所以这几条必须钉住。
+    /// </summary>
+    private static void ParserAsync()
+    {
+        var table = new Dictionary<string, (string Host, int Port)>(StringComparer.Ordinal);
+        RedirectWiring.ParseAddress(table, "n1=[::1]:7101");
+        Check("[114] IPv6 字面量剥掉方括号", table["n1"] == ("::1", 7101), $"({table["n1"].Host}:{table["n1"].Port})");
+        RedirectWiring.ParseAddress(table, " n2 = 10.0.0.2 : 7102 ");
+        Check("[114] 节点名与主机两侧的空白被去掉", table["n2"] == ("10.0.0.2", 7102),
+            $"({table["n2"].Host}:{table["n2"].Port})");
+
+        CheckThrows("[114] 裸 IPv6 缺端口要报错（不能猜成 host=fe80:）", "n3=fe80::1", "缺端口");
+        CheckThrows("[114] 端口 0 要报错", "n3=10.0.0.3:0", "1..65535");
+        CheckThrows("[114] 缺冒号要报错", "n3=10.0.0.3", "要写成");
+        CheckThrows("[114] 缺节点名要报错", "=10.0.0.3:7103", "要写成");
+        var dup = new Dictionary<string, (string Host, int Port)>(StringComparer.Ordinal);
+        RedirectWiring.ParseAddress(dup, "n4=10.0.0.4:7104");
+        bool thrown = false;
+        try { RedirectWiring.ParseAddress(dup, "n4=10.0.0.5:7105"); }
+        catch (ArgumentException ex) { thrown = ex.Message.Contains("给了两次", StringComparison.Ordinal); }
+        Check("[114] 同一节点给两次要报错（不能静默覆盖）", thrown);
+
+        // 只给了一条地址却出现了两次开关：末尾那个孤立（循环读不到它的值）。
+        var lonely = new Dictionary<string, (string Host, int Port)>(StringComparer.Ordinal)
+        {
+            ["n5"] = ("10.0.0.5", 7105),
+        };
+        bool missed = false;
+        try { RedirectWiring.EnsureAddressArgs(["--node-address", "n5=10.0.0.5:7105", "--node-address"], lonely); }
+        catch (ArgumentException ex) { missed = ex.Message.Contains("缺少值", StringComparison.Ordinal) && ex.ParamName == "args"; }
+        Check("[114] 末尾孤立的 --node-address 要报错", missed);
+
+        void CheckThrows(string label, string text, string expected)
+        {
+            bool ok = false;
+            try { RedirectWiring.ParseAddress(new Dictionary<string, (string, int)>(), text); }
+            catch (ArgumentException ex) { ok = ex.Message.Contains(expected, StringComparison.Ordinal) && ex.ParamName == "args"; }
+            Check(label, ok, $"（输入「{text}」）");
+        }
     }
 
     /// <summary>读一帧，但带超时：推送被短路时应当变红，而不是把整套自测挂住。</summary>
