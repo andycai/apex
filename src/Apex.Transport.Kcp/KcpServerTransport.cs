@@ -51,6 +51,13 @@ public sealed class KcpServerTransport : ITransport
     private bool _stopping;
     private sealed record SendCommand(KcpConnection Connection, byte[] Data, CancellationToken Token,
         TaskCompletionSource Completion);
+    private static int PumpIntervalFromEnvironment()
+    {
+        string? text = Environment.GetEnvironmentVariable("APEX_KCP_PUMP_MS");
+        if (string.IsNullOrWhiteSpace(text)) return 2;
+        return int.TryParse(text, out int ms) && ms >= 0 && ms <= 100 ? ms : 2;
+    }
+
     private KcpServer? _server;
     private ITransportSink? _sink;
     private CancellationTokenSource? _stopCts;
@@ -64,6 +71,20 @@ public sealed class KcpServerTransport : ITransport
     /// 每 2ms 遍历一次。上限必须在建表这一步就拦，不能等 ServerHost 事后关。
     /// </summary>
     public int MaxConnections { get; init; } = 1024;
+
+    /// <summary>
+    /// 一个 tick 最多发出多少条待发命令（默认 256）。
+    /// 原值是写死的常量：它同时是「公平性」与「单 tick 上限」两件事，
+    /// 调大只影响单 tick 的工作量，不影响投递顺序。
+    /// </summary>
+    public int SendBudgetPerTick { get; init; } = 256;
+
+    /// <summary>
+    /// 每一轮泵之后的睡眠毫秒数（默认 2，可用环境变量 APEX_KCP_PUMP_MS 覆盖，0 = 不睡）。
+    /// 这个睡眠是负载整形而不是省 CPU：泵线程与线程池抢同一个核，
+    /// 去掉它会让 Tick 轮询独占一个核。要更高吞吐应当分片多泵，而不是让单泵空转。
+    /// </summary>
+    public int PumpIntervalMs { get; init; } = PumpIntervalFromEnvironment();
 
     public KcpServerTransport(IPAddress address, int port, KcpConfig? config = null, bool allowPlaintextPublicBind = false)
     {
@@ -98,6 +119,11 @@ public sealed class KcpServerTransport : ITransport
         {
             if (_server is not null) throw new InvalidOperationException("KCP 传输已启动");
             if (_stopping || _stopped is not null) throw new InvalidOperationException("已停止的 KCP 传输不能重新启动");
+            if (SendBudgetPerTick < 1)
+                throw new ArgumentOutOfRangeException(nameof(SendBudgetPerTick), SendBudgetPerTick,
+                    "每个 tick 至少要发一条：预算 0 会让发送队列永远不动（看着像卡死，其实是配置）");
+            if (PumpIntervalMs < 0)
+                throw new ArgumentOutOfRangeException(nameof(PumpIntervalMs), PumpIntervalMs, "泵间隔不能为负");
             _stopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _server = new KcpServer(OnConnected, OnData, OnDisconnected, OnError, _config);
             _server.Start(_endPoint);
@@ -137,7 +163,7 @@ public sealed class KcpServerTransport : ITransport
                     if (_stopCts!.IsCancellationRequested) break;
                     foreach (var connection in _connections.Values)
                         if (connection.IsClosed) _server.Disconnect(connection.KcpId);
-                    int budget = 256;
+                    int budget = SendBudgetPerTick;
                     while (budget-- > 0)
                     {
                         SendCommand command;
@@ -163,9 +189,10 @@ public sealed class KcpServerTransport : ITransport
                         }
                         catch (Exception ex) { command.Completion.TrySetException(ex); }
                     }
+                    // 这个睡眠是负载整形，不是省 CPU：去掉它 Tick 轮询会独占一个核。
+                    if (PumpIntervalMs > 0) Thread.Sleep(PumpIntervalMs);
                 }
                 catch (Exception ex) { ReportError(ex); }
-                Thread.Sleep(2);
             }
         }
         finally

@@ -556,6 +556,7 @@ public static partial class SelfTestSuite
         await ActorLifecycleAsync().ConfigureAwait(false);
         await InjectionAsync().ConfigureAwait(false);
         await KcpLifecycleAsync().ConfigureAwait(false);
+        await KcpPumpAsync().ConfigureAwait(false);
         await KcpConnectionCapAsync().ConfigureAwait(false);
         await PlayerRoutingAsync().ConfigureAwait(false);
 

@@ -135,6 +135,48 @@ public static partial class SelfTestSuite
         stopClientCancel.Cancel(); await stopClientPump; stopClient.Disconnect();
     }
 
+    private static async Task KcpPumpAsync()
+    {
+        // 预算 0 不会丢消息，它会让发送队列永远不动——必须在启动时就拒，而不是等业务发现「发送不返回」。
+        await using var zeroBudget = new KcpServerTransport(IPAddress.Loopback, 0) { SendBudgetPerTick = 0 };
+        Exception? zeroBudgetError = null;
+        try { await zeroBudget.StartAsync(CancellationToken.None); } catch (Exception ex) { zeroBudgetError = ex; }
+        Check("[110] 预算 0 在启动时被拒，而不是让发送队列静默停摆", zeroBudgetError is ArgumentOutOfRangeException);
+
+        await using var negativeInterval = new KcpServerTransport(IPAddress.Loopback, 0) { PumpIntervalMs = -1 };
+        Exception? negativeIntervalError = null;
+        try { await negativeInterval.StartAsync(CancellationToken.None); } catch (Exception ex) { negativeIntervalError = ex; }
+        Check("[110] 负的泵间隔在启动时被拒", negativeIntervalError is ArgumentOutOfRangeException);
+
+        // 预算 1 = 每个 tick 只发一条。慢是允许的，丢和乱序不是。
+        await using var transport = new KcpServerTransport(IPAddress.Loopback, 0)
+        {
+            SendBudgetPerTick = 1,
+            PumpIntervalMs = 1,
+        };
+        var sink = new KcpProbeSink();
+        transport.Attach(sink);
+        await transport.StartAsync(CancellationToken.None);
+        var order = new ConcurrentQueue<int>();
+        var client = new KcpClient(() => { },
+            (data, _) => order.Enqueue(BitConverter.ToInt32(data)),
+            () => { }, (_, _) => { }, KcpServerTransport.DefaultConfig);
+        client.Connect("127.0.0.1", (ushort)transport.BoundPort);
+        using var cancel = new CancellationTokenSource();
+        var pumping = Task.Run(async () =>
+        {
+            while (!cancel.IsCancellationRequested) { client.Tick(); await Task.Delay(1); }
+        });
+        sink.Release.Set();
+        var connection = await sink.Connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 8; i++) await connection.SendAsync(BitConverter.GetBytes(i), CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (order.Count < 8 && DateTime.UtcNow < deadline) await Task.Delay(5);
+        Check("[110] 预算 1 时投放顺序与完整性不变", order.SequenceEqual(Enumerable.Range(0, 8)));
+        cancel.Cancel(); await pumping;
+        client.Disconnect();
+    }
+
     private sealed class KcpBudgetServer : KcpServer
     {
         public int Reads, Created;
