@@ -1,6 +1,6 @@
 # Agent Note: 真库上的整套自测要能重复跑（`--reset-store <库名>`）
 
-2026-11-28。Status: implemented。基线 `b2d39c3`。
+Status: implemented
 
 ## 问题
 

@@ -127,6 +127,10 @@ public static partial class SelfTestSuite
         const string account = "tom";
         long uid = 0;
         BoundPort = boundPort;
+        // 计数器是静态的：同一进程跑两遍自测（`--reset-store` 之后重跑之类）会累加，
+        // 结论行的「跳过 N 条」「N 项失败」就成了两遍之和。每轮开头清零。
+        Interlocked.Exchange(ref _failures, 0);
+        Interlocked.Exchange(ref _skipped, 0);
         using (var c1 = FrameClient.For(boundPort, clientTransport))
         {
             // ── 粘包：C2G_LoginRequest + Heartbeat 一次写入 ──

@@ -280,7 +280,12 @@ public static partial class SelfTestSuite
             // 原判据是 <2000ms 的硬上界，而 CallTimeout 本身就是 2s：机器一忙（load 100+）
             // 就把整轮打成失败，B 六次整跑撞到一次。要证明的是「立即失败而不是等满超时」，
             // 所以判据改成「远小于超时」——一半的余量足够区分这两件事，也不会被调度抖动打成红。
-            Check("[80] 失败立刻返回（不是等满 2s 超时）", sw.ElapsedMilliseconds < CallTimeoutMs / 2,
+            // 语义是「没有走满调用超时」，所以上界与调用超时**完全相等**：
+            // 失败路径是「对端已 dispose → 链路缓存里那个 socket 立刻报错」（亚毫秒），
+            // 走 connect-timeout 才会打满 2000ms。更松抓不到「等满超时才算失败」；
+            // 更紧（如原来的一半）只会把 load 高时 ~1.5s 的调度抖动变成假红——
+            // 上界收紧本身不可能是抗抖动手段，那是有一次假红后我被误导的方向。
+            Check("[80] 失败立刻返回（不是等满 2s 超时）", sw.ElapsedMilliseconds < CallTimeoutMs,
                 $"实际 {sw.ElapsedMilliseconds}ms（超时 {CallTimeoutMs}ms）");
             CheckEq("[80] 断链后链路缓存被清掉", client.LinkCount, 0);
 

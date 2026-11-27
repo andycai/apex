@@ -35,24 +35,39 @@ internal static class StoreReset
 
     public static async Task RunAsync(string? mongo, MySqlOptions? mysql, string expected, CancellationToken ct)
     {
-        if (mysql is not null) await ResetMySqlAsync(mysql, expected, ct).ConfigureAwait(false);
-        if (mongo is not null) await ResetMongoAsync(mongo, expected, ct).ConfigureAwait(false);
-    }
-
-    private static async Task ResetMySqlAsync(MySqlOptions options, string expected, CancellationToken ct)
-    {
-        await using var conn = new MySqlConnection(options.ConnectionString);
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-
-        string database;
-        await using (var name = conn.CreateCommand())
+        // 两道闸必须在**任何删除之前**全部过一次：`--mysql` 与 `--mongo` 同时给时，
+        // 若按「先清 MySQL 再清 Mongo」的顺序边清边校验，Mongo 那一侧拒绝时
+        // MySQL 的库已经被删光了——用户看到的是「参数错误，什么都没做」，实际上已经删了一个库。
+        string? mysqlTarget = null, mysqlDatabase = null;
+        if (mysql is not null)
         {
-            name.CommandText = "SELECT DATABASE()";
-            database = (await name.ExecuteScalarAsync(ct).ConfigureAwait(false))?.ToString() ?? string.Empty;
+            var url = new MySqlConnectionStringBuilder(mysql.ConnectionString);
+            Require(expected, url.Database, $"{url.Server}:{url.Port}/{url.Database}", "--mysql");
+            mysqlTarget = $"{url.Server}:{url.Port}/{url.Database}";
+            mysqlDatabase = url.Database;
         }
 
-        var mysqlUrl = new MySqlConnectionStringBuilder(options.ConnectionString);
-        Require(expected, database, $"{mysqlUrl.Server}:{mysqlUrl.Port}", "--mysql");
+        string? mongoTarget = null;
+        if (mongo is not null)
+        {
+            var url = MongoUrl.Create(mongo);
+            Require(expected, url.DatabaseName, $"{url.Server}/{url.DatabaseName}", "--mongo");
+            mongoTarget = $"{url.Server}/{url.DatabaseName}";
+        }
+
+        if (mysql is not null) await ResetMySqlAsync(mysql, mysqlTarget!, mysqlDatabase!, ct).ConfigureAwait(false);
+        if (mongo is not null) await ResetMongoAsync(mongo, mongoTarget!, ct).ConfigureAwait(false);
+    }
+
+    private static async Task ResetMySqlAsync(MySqlOptions options, string target, string database, CancellationToken ct)
+    {
+        // 闸已经在校验阶段过了；这里只把「它以为自己在清谁」打出来。
+        Console.WriteLine(
+            $"[reset] 目标：--mysql {target}"
+            + "（这会删掉该库的全部基表，含版本账本表；本次运行不再做『库比代码新』检查）");
+
+        await using var conn = new MySqlConnection(options.ConnectionString);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
 
         // 只删基表：SHOW TABLES 会把视图也算进来，对视图 DROP TABLE 报 ER_WRONG_OBJECT
         // 直接中断循环 —— 而那时库已经被删掉一部分了。
@@ -78,22 +93,25 @@ internal static class StoreReset
                 await drop.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 dropped++;
             }
-            catch (MySqlException ex)
+            catch (Exception ex)
             {
+                // 不只是 MySqlException：连接被取消（ct）也会留下半清空的库，
+                // 而「半清空」这句话正是运维需要的第一个信息，不能只在一种异常上打。
                 throw new InvalidOperationException(
-                    $"--reset-store 删到第 {dropped + 1}/{tables.Count} 张表（{table}）时失败，库处于**半清空**状态：" +
-                    $"{ex.Message}。先把剩下的表手工处理干净再重跑。", ex);
+                    $"--reset-store 在库 {database}（{target}）删到第 {dropped + 1}/{tables.Count} 张表（{table}）时失败，"
+                    + $"库处于**半清空**状态：{ex.Message}。先把剩下的表手工处理干净再重跑。", ex);
             }
         }
 
-        Console.WriteLine($"[reset] MySQL 库 {database} 已清空（{dropped} 张表）");
+        // 「可见 N 张」而不是「N 张」：权限不足时 information_schema 只列可见表，
+        // 报成「已清空（3 张）」会让人以为库里本来只有 3 张。
+        Console.WriteLine($"[reset] MySQL 库 {database} 已清空（可见 {dropped} 张基表）");
     }
 
-    private static async Task ResetMongoAsync(string connectionString, string expected, CancellationToken ct)
+    private static async Task ResetMongoAsync(string connectionString, string target, CancellationToken ct)
     {
-        var url = MongoUrl.Create(connectionString);
-        var database = url.DatabaseName;
-        Require(expected, database, $"{url.Server}/{database}", "--mongo");
+        var database = MongoUrl.Create(connectionString).DatabaseName;
+        Console.WriteLine($"[reset] 目标：--mongo {target}（这会删掉整个库）");
 
         var client = new MongoClient(connectionString);
         await client.DropDatabaseAsync(database, ct).ConfigureAwait(false);
@@ -106,18 +124,14 @@ internal static class StoreReset
             throw new ArgumentException($"{flag} 的连接串里没有库名，--reset-store 不知道该清哪个库", "args");
         if (!database.Contains(GuardWord, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException(
-                $"--reset-store 只对库名里带「{GuardWord}」的库生效（当前是 {database}）——"
+                $"--reset-store 只对库名里带「{GuardWord}」的库生效（当前目标是 {target}）——"
                 + "它会删光这个库里的所有表，指向生产库就是一次事故",
                 "args");
         if (!string.Equals(database, expected, StringComparison.Ordinal))
             throw new ArgumentException(
-                $"--reset-store 要复述库名，且必须与连接串里的一致：你写的是「{expected}」，连接串里是「{database}」"
+                $"--reset-store 要复述库名，且必须与连接串里的一致：你写的是「{expected}」，连接串里是「{target}」"
                 + "（`prod_probe`、`probe_prod` 都带 probe，光看名字挡不住手滑）",
                 "args");
 
-        // 打出来的是「它以为自己在清谁」——出事时这一行就是证据。
-        Console.WriteLine(
-            $"[reset] 目标：{flag} {target}"
-            + "（这会删掉该库的全部基表，含版本账本表；本次运行不再做『库比代码新』检查）");
     }
 }

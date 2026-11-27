@@ -595,6 +595,9 @@ dotnet run --project samples/Server.Host -- --serve --mongo "mongodb://127.0.0.1
 一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build Apex.sln` → 端到端自测 →
 MongoDB 仓储与备份演练 → MySQL 仓储 → **整套自测跑在 MySQL 上**（设 `APEX_MYSQL_URL` 时）→ 战斗确定性 → 黄金向量）。
 第 5 步需要一个真 mongod（`APEX_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
+第 6b 步只在设了 `APEX_MYSQL_URL` 时跑；它会把连接串里的库当探针库清空，所以**库名必须带 `probe`**，
+并且清库要复述库名（`--reset-store <库名>`）。CI 里没设 `APEX_MYSQL_URL` 会**直接失败**——否则「整套自测从没在
+MySQL 上跑过」这件事会一直静默为绿；确实要在 CI 里跳过时显式设 `APEX_MYSQL_ALLOW_SKIP=1`。
 自测每个检查都能失败：改错一个期望值，脚本以 exit 1 退出并打印 `FAIL [n] ...`。
 
 已实测覆盖（`samples/Server.Host` 自测 `[0]`–`[116]`，三传输各 1207 条）：契约元数据与 proto 对齐、粘包/半包拆帧、

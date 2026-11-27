@@ -1178,8 +1178,9 @@ internal static class Program
             .ConfigureAwait(false);
         await server.DisposeAsync().ConfigureAwait(false);
         // 跳过数写进结论行：真库模式下少跑的断言不是「通过」，但也不能凭空消失。
-        var skippedNote = SelfTestSuite.Skipped == 0 ? string.Empty : $"（跳过 {SelfTestSuite.Skipped} 条）";
-        Console.WriteLine(failures == 0 ? $"== 自测通过 =={skippedNote}" : $"== 自测失败：{failures} 项 ==");
+        // 跳过条数在**两行都打**：只说在「通过」行上，会让「N 项失败」读不出跳过的算不算失败。
+        var skippedNote = SelfTestSuite.Skipped == 0 ? string.Empty : $"（另有 {SelfTestSuite.Skipped} 条 [skip]）";
+        Console.WriteLine(failures == 0 ? $"== 自测通过 =={skippedNote}" : $"== 自测失败：{failures} 项 =={skippedNote}");
         return failures == 0 ? 0 : 1;
     }
 
