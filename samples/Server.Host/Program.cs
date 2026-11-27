@@ -188,9 +188,11 @@ internal static class Program
         // 而密钥是这些东西里最不该留痕的一项。命令行仍优先（本地调试方便），
         // 但两个来源都过一遍 SecretSource 的占位值检查——「配了 changeme」和「没配」一样危险。
         bool secretFromCli = !string.IsNullOrEmpty(meshSecret);
-        meshSecret ??= SecretSource.Optional("APEX_MESH_SECRET");
+        // SecretSource 抛的是库异常（它不知道「用户把参数写错了」），在这里翻译成参数错误：
+        // 宿主对参数问题一律一句话 + exit 2，栈不该出现在运维眼前。
+        meshSecret ??= AsArgError(() => SecretSource.Optional("APEX_MESH_SECRET"));
         if (secretFromCli)
-            meshSecret = SecretSource.Require("--secret", _ => meshSecret);   // 同一套占位值检查
+            meshSecret = AsArgError(() => SecretSource.Require("--secret", _ => meshSecret)); // 同一套占位值检查
 
 
         // 跨服探活：发一条成员表帧（同版本在语义上是幂等的，不会改变对端状态），
@@ -583,6 +585,17 @@ internal static class Program
             Console.WriteLine(
                 "[lease] 已关闭（--no-lease）：本进程不会因为「节点名被别的进程顶着」而拒绝服务，" +
                 "也不会因为租约失效而关闸。别让两个进程用同一个 --node。");
+        }
+        else if (serve)
+        {
+            // 单节点也要有一行。没有这一行，读日志的人分不清「租约没生效」是因为不需要，
+            // 还是因为配错了——而这两种情况的排查方向正好相反。
+            Console.WriteLine(
+                $"[placement] node={Topology.LocalNode}，拓扑里只有 1 个节点：本进程负责全部 kind 与全部 uid，"
+                + "不需要归属租约");
+            if (leaseTtlSeconds != 15)
+                Console.WriteLine(
+                    $"[lease] --lease-ttl {leaseTtlSeconds} 被忽略：单节点部署没有租约（TTL 只对多节点有意义）");
         }
 
         var options = new ServerOptions
@@ -1006,6 +1019,22 @@ internal static class Program
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{failures} 项 ==");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// 把「库层的配置校验」翻译成「参数错误」：<c>SecretSource</c> 之类不知道自己在处理命令行，
+    /// 抛的是 <see cref="InvalidOperationException"/>，宿主不该因此吐栈——它只该说一句话并 exit 2。
+    /// </summary>
+    private static T AsArgError<T>(Func<T> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new ArgumentException(ex.Message, "args", ex);
+        }
     }
 
     /// <summary>
