@@ -771,33 +771,77 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// </summary>
     private Task RecordClaimAsync(long uid, Session session)
     {
-        // 排在上一笔之后：链上取到的任务完成前不写库。
-        var previous = _claimChain.TryGetValue(uid, out var pending) ? pending : Task.CompletedTask;
-        var mine = RecordClaimCoreAsync(uid, session, previous);
-        _claimChain[uid] = mine;
+        // 入队必须是原子的：读到「链尾是谁」和「把自己挂上去」之间若被插进另一个登录，
+        // 两笔就会以为自己都排在队首而并发写库——排队等于没排。
+        // 做法是先用一个占位任务占住链尾，再用它的完成来放行真正的工作。
+        var slot = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task previous;
+        while (true)
+        {
+            var has = _claimChain.TryGetValue(uid, out var pending);
+            previous = pending ?? Task.CompletedTask;
+            // 只有「链尾仍是我刚才读到的那个」才算挂上去，否则重读再来。
+            if (has ? _claimChain.TryUpdate(uid, slot.Task, pending!) : _claimChain.TryAdd(uid, slot.Task)) break;
+        }
+
+        _ = RecordClaimCoreAsync(uid, session, previous, slot);
         // 完成且仍是链尾就摘掉，否则这张表会按「登录过的账号数」无界增长。
-        _ = mine.ContinueWith(
-            _ => _claimChain.TryRemove(new KeyValuePair<long, Task>(uid, mine)),
+        _ = slot.Task.ContinueWith(
+            _ => _claimChain.TryRemove(new KeyValuePair<long, Task>(uid, slot.Task)),
             CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        return mine;
+        return slot.Task;
     }
 
-    private async Task RecordClaimCoreAsync(long uid, Session session, Task previous)
+    private async Task RecordClaimCoreAsync(long uid, Session session, Task previous, TaskCompletionSource slot)
     {
-        try { await previous.ConfigureAwait(false); }
-        catch (Exception) { /* 上一笔失败与本笔无关：它自己已经计过数 */ }
+        try
+        {
+            try { await previous.ConfigureAwait(false); }
+            catch (Exception) { /* 上一笔失败与本笔无关：它自己已经计过数 */ }
 
-        var holder = $"{_claims!.Node}:{session.Id}";
+            var holder = $"{_claims!.Node}:{session.Id}";
+            var term = await _claims.ClaimAsync(uid, holder).ConfigureAwait(false);
+            // term = 0 表示写失败：不登记本地这一代，于是校验时不会拿一份没落库的号去比。
+            if (term <= 0) return;
+
+            // 落库是异步的，这期间连接可能已经断了、或者玩家已经在本机又登了一次。
+            // 两种情况都不能登记：登记了就是「一个没有会话的占位」或「用旧号覆盖新号」，
+            // 后者更糟——下一轮校验会拿旧号去比，把刚进来的那条连接判成被抢。
+            if (IsCurrent(uid, session))
+            {
+                // 号只增不减：即使引用比对过了，也不让更小的号覆盖更大的号。
+                if (_myClaims.TryGetValue(uid, out var existing) && existing.Term > term) return;
+                _myClaims[uid] = new LoginClaimEntry(uid, holder, term);
+                return;
+            }
+
+            await RepairClaimAsync(uid, session).ConfigureAwait(false);
+        }
+        finally
+        {
+            slot.TrySetResult();
+        }
+    }
+
+    private bool IsCurrent(long uid, Session session)
+        => session.UserId == uid
+           && _sessions.TryGetValue(session.Id, out var current)
+           && ReferenceEquals(current, session);
+
+    /// <summary>
+    /// 这一笔占位属于一个已经不在的会话：库里的号却是它拿去写的。
+    /// 本机若还有当前会话，就把号收回到当前会话名下——否则库里最大的号挂在一条死连接上，
+    /// 下一轮校验会把活着的那条判成被顶号，玩家好端端被踢下线。
+    /// </summary>
+    private async Task RepairClaimAsync(long uid, Session gone)
+    {
+        if (_claims is null) return;
+        if (!Players.TryGet(uid, out var live) || live is null || ReferenceEquals(live, gone)) return;
+        if (!_sessions.TryGetValue(live.Id, out var current) || !ReferenceEquals(current, live)) return;
+
+        var holder = $"{_claims.Node}:{live.Id}";
         var term = await _claims.ClaimAsync(uid, holder).ConfigureAwait(false);
-        // term = 0 表示写失败：不登记本地这一代，于是校验时不会拿一份没落库的号去比。
         if (term <= 0) return;
-
-        // 落库是异步的，这期间连接可能已经断了、或者玩家已经在本机又登了一次。
-        // 两种情况都不能登记：登记了就是「一个没有会话的占位」或「用旧号覆盖新号」，
-        // 后者更糟——下一轮校验会拿旧号去比，把刚进来的那条连接判成被抢。
-        if (!_sessions.TryGetValue(session.Id, out var current) || !ReferenceEquals(current, session)) return;
-        if (session.UserId != uid) return;
-        // 号只增不减：即使上面的引用比对都过了，也不让更小的号覆盖更大的号。
         if (_myClaims.TryGetValue(uid, out var existing) && existing.Term > term) return;
         _myClaims[uid] = new LoginClaimEntry(uid, holder, term);
     }

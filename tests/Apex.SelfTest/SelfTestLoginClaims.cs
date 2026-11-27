@@ -22,6 +22,7 @@ public static class SelfTestLoginClaims
         await RegistryAsync().ConfigureAwait(false);
         await EndToEndAsync().ConfigureAwait(false);
         await InterleavingAsync().ConfigureAwait(false);
+        await ConcurrentLoginsAsync().ConfigureAwait(false);
     }
 
     private static async Task RegistryAsync()
@@ -231,6 +232,105 @@ public static class SelfTestLoginClaims
         await gated.SaveAsync(LoginClaimRegistry.KeyOf(Uid), theirs, now?.Version ?? 0, default).ConfigureAwait(false);
         CheckEq("[110] 新会话那一代仍在被校验（被别的节点顶掉时能踢）",
             await host.SweepClaimsAsync().ConfigureAwait(false), 1);
+    }
+
+    /// <summary>
+    /// 同一账号几乎同时登录两次：占位写入必须排队，且事后不能有人被误踢。
+    /// 排队若只做到「读到链尾再挂上去」这种两步，这两笔就会并发写库、后落库的用更大的号
+    /// 覆盖前一笔，校验时把活着的那条判成被顶号——而它的会话其实好好的。
+    /// </summary>
+    private static async Task ConcurrentLoginsAsync()
+    {
+        var clock = new ManualClock(DateTimeOffset.UnixEpoch);
+        var store = new SlowStore(new InMemoryStateRepository<LoginClaim>(), TimeSpan.FromMilliseconds(40));
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        await using var host = new ServerHost(transport, new ServerOptions
+        {
+            RequireAuthentication = false,
+            NodeId = "node-a",
+            Clock = clock,
+            LoginClaims = store,
+            LoginClaimInterval = TimeSpan.FromMinutes(10),
+        });
+        host.Error += ex => Console.WriteLine($"   (server error) {ex.Message}");
+        host.Serializers.RegisterAll();
+        host.Router.Register(MsgIds.AddCoinsReq, new LoginHandler(host), MsgIds.AddCoinsRes);
+        await host.StartAsync().ConfigureAwait(false);
+
+        using (var a = new FrameClient(transport.BoundPort))
+        using (var b = new FrameClient(transport.BoundPort))
+        {
+            await Task.WhenAll(
+                LoginAsync(a, 1),
+                LoginAsync(b, 2)).ConfigureAwait(false);
+            Check("[110] 两条并发登录都拿到了应答", true);
+
+            Check("[110] 两条并发登录都把占位写下去了",
+                await WaitUntilAsync(() => Task.FromResult(store.Saves >= 2), TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+                $"(saves={store.Saves})");
+            await Task.Delay(300).ConfigureAwait(false);
+        }
+
+        CheckEq("[110] 同一账号的占位写入排成一条队，不并发", store.MaxConcurrent, 1);
+        CheckEq("[110] 两条并发登录之后没有人被误踢", await host.SweepClaimsAsync().ConfigureAwait(false), 0);
+    }
+
+    private static async Task LoginAsync(FrameClient client, int requestId)
+    {
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, requestId, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
+        var reply = await client.WaitForAsync(
+            f => (f.Flags & FrameFlags.RpcResponse) != 0 && f.RequestId == requestId,
+            "并发登录应答").ConfigureAwait(false);
+        Check($"[110] 并发登录的应答不是错误（reqId={requestId}）", (reply.Flags & FrameFlags.Error) == 0);
+    }
+
+    /// <summary>每次写库都慢一点，并记录同时在飞的最大笔数——用来证明「排队」真的排上了。</summary>
+    private sealed class SlowStore : IStateRepository<LoginClaim>
+    {
+        private readonly IStateRepository<LoginClaim> _inner;
+        private readonly TimeSpan _delay;
+        private int _inFlight;
+        private int _maxConcurrent;
+        private int _saves;
+
+        public SlowStore(IStateRepository<LoginClaim> inner, TimeSpan delay)
+        {
+            _inner = inner;
+            _delay = delay;
+        }
+
+        public int Saves => Volatile.Read(ref _saves);
+        public int MaxConcurrent => Volatile.Read(ref _maxConcurrent);
+
+        public Task<StateEnvelope<LoginClaim>?> LoadAsync(StateKey key, CancellationToken ct)
+            => _inner.LoadAsync(key, ct);
+
+        public async Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, CancellationToken ct)
+        {
+            var now = Interlocked.Increment(ref _inFlight);
+            InterlockedMax(ref _maxConcurrent, now);
+            try
+            {
+                await Task.Delay(_delay, ct).ConfigureAwait(false);
+                var version = await _inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);
+                Interlocked.Increment(ref _saves);
+                return version;
+            }
+            finally { Interlocked.Decrement(ref _inFlight); }
+        }
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);
+
+        private static void InterlockedMax(ref int target, int value)
+        {
+            var seen = Volatile.Read(ref target);
+            while (value > seen)
+            {
+                var was = Interlocked.CompareExchange(ref target, value, seen);
+                if (was == seen) return;
+                seen = was;
+            }
+        }
     }
 
     private sealed class LoginHandler : MessageHandlerBase<AddCoinsReq>
