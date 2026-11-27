@@ -66,6 +66,25 @@ else
     scripts/verify_mysql.sh --optional
 fi
 
+# 第 6 步只验仓储契约；「整套自测跑在 MySQL 上」（定时器/outbox/审计/围栏一起换实现）
+# 是另一件事：内存仓储不会把「已回包但没落库」暴露出来。给了连接串就跑，没给就说清为什么没跑。
+step "6b/8 自测（MySQL 仓储）"
+if [ -n "${APEX_MYSQL_URL:-}" ]; then
+    out=$(mktemp)
+    # --reset-store：自测用的 uid 是固定常量，脏库会让第二遍跑出「预期 10，实际 20」。
+    # 它只清库名里带 probe 的库（指错库会直接拒绝启动）。
+    if ! dotnet run --project samples/Server.Host --no-build -- --mysql "$APEX_MYSQL_URL" --reset-store >"$out" 2>&1; then
+        echo "MySQL 仓储下的自测失败："
+        tail -40 "$out"
+        rm -f "$out"
+        exit 1
+    fi
+    echo "[mysql] PASS $(grep -cE '^  PASS' "$out")"
+    rm -f "$out"
+else
+    echo "[skip] 未设 APEX_MYSQL_URL：只跑了仓储契约（第 6 步），整套自测仍跑在内存仓储上"
+fi
+
 # 战斗确定性不能只靠自测里的那 100 次：它要拦的是「把 Round() 换成 (int)」
 # 「把插入排序换成 Array.Sort」这类改动，而这类改动跑完业务测试全是绿的。
 # --battle-bench 每轮都比一次摘要，mismatches != 0 直接非 0 退出，

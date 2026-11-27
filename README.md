@@ -172,6 +172,7 @@ cd samples/Server.Host
 dotnet run                                  # 默认 InMemory 仓储，零外部服务
 dotnet run -- --mongo mongodb://localhost:27017   # 切 MongoDB
 dotnet run -- --mysql "Server=127.0.0.1;Port=3306;User ID=root;Database=apex"   # 切 MySQL
+dotnet run -- --mysql "…Database=apex_probe" --reset-store                        # 先清库（自测可重复跑）
 dotnet run -- --serve                             # 联调模式：不跑自测，打印端口与一张演示票后一直服务
 dotnet run -- --serve --ws                        # 同上，但换 WebSocket 传输（端点 ws://127.0.0.1:PORT/ws/）
 dotnet run -- --serve --kcp                       # 同上，但换 KCP 传输（端点 kcp://127.0.0.1:PORT）
@@ -280,8 +281,8 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
   熔断与重试退避仍未做；OpenTelemetry 打点已有出口（`Meter` / `ActivitySource` / `/metrics`），接 exporter 需宿主自行装配
 - 备份：装置已有（见[备份与恢复](#备份与恢复)），缺的是**排期与保留策略**——多久跑一次、留几份、
   恢复点目标（RPO）与恢复时间目标（RTO）写在哪。这几个数字由业务定，不该由这个仓猜
-- MySQL 侧没有 schema 迁移：`MySqlSchema.cs` 全是 `CREATE TABLE IF NOT EXISTS`，
-  改了列不会自动跟上（Mongo 无 schema，`EnsureIndexesAsync` 会补索引）
+- MySQL 侧的迁移已落地（`SchemaMigrations` + 状态表 v2 补 `fence` 列），但**回滚没有**：
+  版本只允许往前走，库比代码新时拒绝启动、比代码旧时按步补齐；把新库退回旧代码需要人工处理
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
 - 去重：单实例内是内存表（键 `(Uid, ConnectionId, MsgId, RequestId)`，带幂等键时是 `(Uid, MsgId, IdemToken)`）；
   多实例部署时重发落到另一台机器仍会执行两次（详见[多实例部署（当前不支持）](#多实例部署当前不支持)）
@@ -789,6 +790,7 @@ SIGTERM 后进程自己退出（退出码 0）、在线连接回落到 0。延�
 | 产物 | `bin/Release/net8.0/` 目录 243MB | 单文件 31MB |
 | 自测断言 | 726 条全绿 | 726 条全绿（同一套） |
 | MySQL 仓储实测 | 92 条全绿 | 92 条全绿（同一套，需 `APEX_MYSQL_URL`） |
+| 整套自测跑在 MySQL 上 | `[mysql] PASS 1204` | 同上 |
 | 8 连接浸泡吞吐（早前一轮实测） | 8.6 万 msg/s | 28 万 msg/s |
 
 AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射式 `System.Text.Json` 关掉，

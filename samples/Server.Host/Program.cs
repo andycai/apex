@@ -79,6 +79,10 @@ internal static class Program
 
     private static async Task<int> RunAsync(string[] args)
     {
+        // 纯开关一律在这里读：下面的参数循环是 `i + 1 < args.Length`（成对参数用），
+        // 读不到「放在最后、后面没有值」的开关——B 在 --no-lease 上踩过同一个坑。
+        bool resetStore = Array.IndexOf(args, "--reset-store") >= 0;
+
         // 单用例入口：CI 按片重跑时用。断言在套件里，这里只负责挑一个跑、按失败数退出。
         if (Array.IndexOf(args, "--mongo-cancellation-only") >= 0)
             return await OnlyAsync(SelfTestSuite.MongoCancellationOnlyAsync).ConfigureAwait(false);
@@ -615,6 +619,10 @@ internal static class Program
 
         // 结构变更在所有仓储都登记完之后、任何仓储被真正使用之前执行。
         // 晚于它，第一笔写就会打到不存在的表上（MySQL 报 Table doesn't exist，Mongo 静默建出无索引的集合）。
+        // 清库排在迁移之前：迁移会写版本账本，清库会把它一起删掉——反过来就会留下「账本说 v2、
+        // 表还是空的」这种自相矛盾的状态。
+        if (resetStore) await StoreReset.RunAsync(mongo, mysqlOptions, CancellationToken.None).ConfigureAwait(false);
+
         await SchemaSetup.RunAsync(mysqlOptions, mongo, mysqlSchemaParts, mongoSchemaParts)
             .ConfigureAwait(false);
 

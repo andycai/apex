@@ -170,6 +170,11 @@ public static class MySqlProbe
         SelfTestSuite.Check("死端口读失败而不是挂住", deadError is not null);
         SelfTestSuite.Check($"死端口在 1s 超时附近放弃（实际 {sw.ElapsedMilliseconds}ms）", sw.ElapsedMilliseconds < 4000);
 
+        // ── 围栏（fence 列）──
+        // 这一段只能靠真库：条件 UPDATE 的 `AND fence <= @fence`、`UseAffectedRows=true` 下
+        // 「影响 0 行」的含义、以及「无任期写入不 SET fence」这三件事，编译期一律看不出来。
+        await FenceAsync(options, ct).ConfigureAwait(false);
+
         // ── 经济类操作在真库上的两条硬要求（提交先于回包、幂等跨重启）──
         // 主自测用的是内存仓储，这里换成真 MySQL 再跑一遍：内存仓储不会把「已经回包但没落库」
         // 暴露出来，真库会——崩溃时的窗口就是它。
@@ -567,6 +572,132 @@ public static class MySqlProbe
     }
 
     /// <summary>直接数行数：断言「重传没有新增行」只能看行数，不能看单条内容。</summary>
+    /// <summary>
+    /// 围栏列在真库上的语义：更低任期被拒、无任期写入不清零、迁移补列后老行可继续写。
+    /// </summary>
+    private static async Task FenceAsync(MySqlOptions options, CancellationToken ct)
+    {
+        var repo = new MySqlStateRepository<PlayerState>(options);
+        var key = StateKey.Of(ActorId.Player(9301));
+        await DropTableAsync(options, repo.Table).ConfigureAwait(false);
+        await repo.CreateSchemaAsync().ConfigureAwait(false);
+
+        SelfTestSuite.CheckEq("新表就带 fence 列（迁移不用等老库）",
+            await ScalarAsync(options, $"""
+                SELECT COUNT(*) FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{repo.Table}' AND COLUMN_NAME = 'fence'
+                """).ConfigureAwait(false), 1L);
+
+        var v1 = await repo.SaveAsync(key, new PlayerState { Uid = 9301, Coins = 1 }, 0, 7, ct)
+            .ConfigureAwait(false);
+        SelfTestSuite.CheckEq("带任期写入拿到版本 1", v1, 1L);
+        SelfTestSuite.CheckEq("任期写进了列里", await FenceOfAsync(options, repo.Table, key).ConfigureAwait(false), 7L);
+
+        var lower = await ExpectFencedAsync(() =>
+            repo.SaveAsync(key, new PlayerState { Uid = 9301, Coins = 99 }, v1, 5, ct)).ConfigureAwait(false);
+        SelfTestSuite.Check("更低任期被拒", lower is not null);
+        SelfTestSuite.CheckEq("拒绝里带自己的任期", lower?.WriterFence, 5L);
+        SelfTestSuite.CheckEq("拒绝里带库里的任期", lower?.StoredFence, 7L);
+        SelfTestSuite.CheckEq("被拒之后库里还是旧余额",
+            (await repo.LoadAsync(key, ct).ConfigureAwait(false))?.State.Coins, 1L);
+
+        // 无任期写入：UPDATE 里根本不 SET fence —— 于是库里任期保持 7，
+        // 之后 6 仍然被拒。整份替换语义（Mongo 的 replace）在这里会把它清成 0。
+        var v2 = await repo.SaveAsync(key, new PlayerState { Uid = 9301, Coins = 2 }, v1, null, ct)
+            .ConfigureAwait(false);
+        SelfTestSuite.CheckEq("无任期写入照常成功", v2, 2L);
+        SelfTestSuite.CheckEq("无任期写入没把库里的任期清零",
+            await FenceOfAsync(options, repo.Table, key).ConfigureAwait(false), 7L);
+        var stillFenced = await ExpectFencedAsync(() =>
+            repo.SaveAsync(key, new PlayerState { Uid = 9301, Coins = 98 }, v2, 6, ct)).ConfigureAwait(false);
+        SelfTestSuite.Check("清零的话这里会写成功，而不是被拒", stillFenced is not null);
+        SelfTestSuite.CheckEq("仍按库里的 7 拒绝", stillFenced?.StoredFence, 7L);
+
+        var v3 = await repo.SaveAsync(key, new PlayerState { Uid = 9301, Coins = 3 }, v2, 8, ct)
+            .ConfigureAwait(false);
+        SelfTestSuite.CheckEq("更高任期写得进去", v3, 3L);
+        SelfTestSuite.CheckEq("库里任期跟着推进",
+            await FenceOfAsync(options, repo.Table, key).ConfigureAwait(false), 8L);
+
+        // ── 迁移：老库（建表语句里没有 fence 列）──
+        // 这才是真实升级路径：`CREATE TABLE IF NOT EXISTS` 对已存在的表是空转，只能靠 ALTER 补。
+        // 用独立表前缀，免得把上面那些行删掉、影响后面的段（第一次写这段就是栽在这上面：
+        // 删完表，后面「经济类操作」的 DeleteAsync 直接砸表不存在）。
+        var migOptions = new MySqlOptions
+        {
+            ConnectionString = options.ConnectionString,
+            TablePrefix = options.TablePrefix + "_mig",
+            OperationTimeout = options.OperationTimeout,
+        };
+        var migRepo = new MySqlStateRepository<PlayerState>(migOptions);
+        await DropTableAsync(migOptions, migRepo.Table).ConfigureAwait(false);
+        await ExecuteAsync(migOptions, $"""
+            CREATE TABLE `{migRepo.Table}` (
+                `id` VARCHAR(191) NOT NULL,
+                `version` BIGINT NOT NULL,
+                `body` MEDIUMBLOB NOT NULL,
+                `updated_at` DATETIME(6) NOT NULL,
+                PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+            """).ConfigureAwait(false);
+        await ExecuteAsync(migOptions,
+            $"INSERT INTO `{migRepo.Table}` (`id`, `version`, `body`, `updated_at`) VALUES (@id, 5, @body, UTC_TIMESTAMP(6))",
+            ("@id", key.Value),
+            ("@body", System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                new PlayerState { Uid = 9301, Coins = 42 }, DemoJson.Default.PlayerState)))
+            .ConfigureAwait(false);
+
+        await migRepo.CreateSchemaAsync().ConfigureAwait(false);
+        SelfTestSuite.CheckEq("迁移把 fence 列补上了（老库不重建表）",
+            await ScalarAsync(migOptions, $"""
+                SELECT COUNT(*) FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{migRepo.Table}' AND COLUMN_NAME = 'fence'
+                """).ConfigureAwait(false), 1L);
+        SelfTestSuite.CheckEq("老行默认任期是 0（不是 NULL，也不是随机的）",
+            await FenceOfAsync(migOptions, migRepo.Table, key).ConfigureAwait(false), 0L);
+        var migrated = await migRepo.SaveAsync(key, new PlayerState { Uid = 9301, Coins = 43 }, 5, 1, ct)
+            .ConfigureAwait(false);
+        SelfTestSuite.CheckEq("迁移后老行还能带任期继续写", migrated, 6L);
+        SelfTestSuite.CheckEq("探针又一次证明自己不是空转：版本真的推进到 6",
+            (await migRepo.LoadAsync(key, ct).ConfigureAwait(false))?.Version, 6L);
+
+        await DropTableAsync(migOptions, migRepo.Table).ConfigureAwait(false);
+    }
+
+    private static async Task<StateFencedException?> ExpectFencedAsync(Func<Task> action)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return null;
+        }
+        catch (StateFencedException ex)
+        {
+            return ex;
+        }
+    }
+
+    private static async Task<long> ScalarAsync(MySqlOptions options, string sql)
+    {
+        await using var conn = new MySqlConnection(options.ConnectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync().ConfigureAwait(false));
+    }
+
+    private static async Task ExecuteAsync(MySqlOptions options, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var conn = new MySqlConnection(options.ConnectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        foreach (var (name, value) in parameters) cmd.Parameters.AddWithValue(name, value);
+        await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+    }
+
+    private static Task<long> FenceOfAsync(MySqlOptions options, string table, StateKey key)
+        => ScalarAsync(options, $"SELECT `fence` FROM `{table}` WHERE `id` = '{key.Value}'");
     private static async Task<long> CountRowsAsync(MySqlOptions options, string table, string? where = null)
     {
         await using var conn = new MySqlConnection(options.ConnectionString);

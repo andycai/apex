@@ -672,7 +672,11 @@ public static partial class SelfTestSuite
         }
         else
         {
-            Console.WriteLine("[9] 真库模式（Mongo / MySQL）：快照请到库里查，见 verify_*.sh");
+            // 跳过必须看得见：durable store 下这三条不跑，自测条数随之少 3 条。不写这一行，
+            // 「MySQL 模式全绿」与「那 3 条压根没跑」在输出上长得一模一样。
+            // 这三条由仓储实测（verify_mysql.sh / verify_mongo.sh）用真库覆盖——那里能直接
+            // 读到 version 与落库内容，而且不依赖自测持有的那份仓储引用。
+            Console.WriteLine("  [skip] [9] 仓储快照 coins / loginCount / 版本号：durable store 模式下由仓储实测覆盖");
         }
 
         await StateKeyIsContractAsync().ConfigureAwait(false);
