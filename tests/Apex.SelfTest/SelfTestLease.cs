@@ -242,6 +242,68 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 关闸时记下了续租失败次数（不是无声无息）", victim.RenewFailures > 0);
         hanging.Hang = false; // 故障结束：停机释放要能写进去
 
+        // ── 7d) 外部令牌取消必须关闸（同一个坑的第二个入口） ──
+        var tokenInner = new InMemoryStateRepository<LeaseState>();
+        var tokenClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var tokenVictim = new ClusterLeaseKeeper(
+            tokenInner, "node-3t", "host-h:8", TimeSpan.FromSeconds(1), tokenClock,
+            renewEvery: TimeSpan.FromMilliseconds(80));
+        using var external = new CancellationTokenSource();
+        await tokenVictim.StartAsync(external.Token).ConfigureAwait(false);
+        SelfTestSuite.Check("[109] 传外部令牌启动时照常拿到租约", tokenVictim.IsHeld);
+        external.Cancel();
+        SelfTestSuite.Check("[109] 外部令牌取消后续租停了，闸门也必须关（不能静默退出）",
+            await WaitUntilAsync(() => !tokenVictim.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+            tokenVictim.LostReason ?? "（null）");
+
+        // ── 7e) 续租循环异常退出（日志 sink 抛 IOException）也必须关闸 ──
+        // 循环体只接住存储失败；日志 sink 在生产里是 Console.WriteLine，输出管道关闭时会抛 IOException。
+        // 任务一旦 faulted 而没人观测，续租就停了而闸门还开着——同一类致命的静默。
+        var noisyInner = new InMemoryStateRepository<LeaseState>();
+        var noisy = new BreakingStore(noisyInner);
+        var noisyClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var noisyVictim = new ClusterLeaseKeeper(
+            noisy, "node-3x", "host-i:9", TimeSpan.FromSeconds(1), noisyClock,
+            log: message =>
+            {
+                if (message.Contains("续租失败", StringComparison.Ordinal))
+                    throw new IOException("模拟：日志管道已关闭");
+            },
+            renewEvery: TimeSpan.FromMilliseconds(80));
+        await noisyVictim.StartAsync().ConfigureAwait(false);
+        noisy.Break = true;
+        noisyClock.Advance(TimeSpan.FromSeconds(3));
+        SelfTestSuite.Check("[109] 续租循环异常退出后闸门也关上（任务 faulted 不能静默）",
+            await WaitUntilAsync(() => !noisyVictim.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+            noisyVictim.LostReason ?? "（null）");
+        noisy.Break = false;
+
+        // ── 7b) 失去归属要能被外部听见：宿主靠它让进程退出，而不是继续回 503 ──
+        // 用一个全新的 keeper：上面那个已经失去过归属了，拿它测「恰好一次」只会测到「早就发过了」。
+        var notifyInner = new InMemoryStateRepository<LeaseState>();
+        var notifying = new BreakingStore(notifyInner);
+        var notifyClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var witness = new ClusterLeaseKeeper(
+            notifying, "node-3n", "host-g:7", TimeSpan.FromSeconds(1), notifyClock,
+            renewEvery: TimeSpan.FromMilliseconds(80));
+        var heard = new List<string>();
+        witness.Lost += heard.Add;
+        await witness.StartAsync().ConfigureAwait(false);
+        SelfTestSuite.Check("[109] 还没失去归属时不会通知任何人", heard.Count == 0);
+        notifying.Break = true;
+        notifyClock.Advance(TimeSpan.FromSeconds(3));
+        SelfTestSuite.Check("[109] 失去归属时通知订阅者（宿主据此走停机编排）",
+            await WaitUntilAsync(() => heard.Count > 0, TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+        // 续租循环已经退出，不会再触发第二次：重复通知会让宿主重复请求停机（虽然它是幂等的）。
+        await Task.Delay(200).ConfigureAwait(false);
+        SelfTestSuite.Check("[109] 通知只发一次",
+            heard.Count == 1 && heard[0].Contains("本进程不再有权服务", StringComparison.Ordinal),
+            $"（收到 {heard.Count} 次：{string.Join(" | ", heard)}）");
+        notifying.Break = false;
+        SelfTestSuite.Check("[109] 失去归属的退出码不是 0，也不与排空超时重合",
+            HostExitCodes.LeaseLost != HostExitCodes.Ok
+            && HostExitCodes.LeaseLost != HostExitCodes.DrainTimeout);
+
         // ── 7c) 「到期才发现没赶上」是另一条分支，文案必须不同（运维看日志就知道是哪种） ──
         var lateInner = new InMemoryStateRepository<LeaseState>();
         var lateC = new BreakingStore(lateInner);

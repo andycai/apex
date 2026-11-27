@@ -21,6 +21,7 @@ public sealed class GameHost
     private readonly CancellationTokenSource _stop = new();
     private string _reason = "外部请求";
     private int _requested;
+    private int _exitCode = HostExitCodes.Ok;
 
     public GameHost(ServerHost server, HostOptions? options = null)
     {
@@ -38,10 +39,11 @@ public sealed class GameHost
     /// 请求停机。<paramref name="reason"/> 只进日志，用来区分 SIGTERM / SIGINT / 管理指令——
     /// 「谁让它停的」是事后排查的第一个问题。
     /// </summary>
-    public void RequestShutdown(string reason)
+    public void RequestShutdown(string reason, int exitCode = HostExitCodes.Ok)
     {
         // 连按两次 Ctrl-C、信号与健康检查同时触发都很常见：摘流只该发生一次。
         if (Interlocked.Exchange(ref _requested, 1) == 1) return;
+        Volatile.Write(ref _exitCode, exitCode);
         Volatile.Write(ref _reason, reason);
         try { _stop.Cancel(); }
         catch (ObjectDisposedException) { }
@@ -83,7 +85,9 @@ public sealed class GameHost
         {
             await _server.StopAsync().ConfigureAwait(false);
             _options.Log("[host] 排空完成");
-            return HostExitCodes.Ok;
+            // 排空走完，但「为什么停」决定了这次退出算不算成功：失去归属租约不是重启，
+            // 把一个被接管的进程报成 0 会让编排按正常节奏再拉一次，然后立刻被顶回去。
+            return Volatile.Read(ref _exitCode);
         }
         catch (TimeoutException)
         {

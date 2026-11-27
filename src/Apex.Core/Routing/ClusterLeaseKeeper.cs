@@ -202,8 +202,28 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
         Volatile.Write(ref _lostReason, null);
         _loopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _loop = RenewLoopAsync(_loopCts.Token);
+        ObserveLoop(_loop);
         _log?.Invoke($"[lease] 拿到节点「{_nodeId}」的租约（term={Term}，到期 {ExpiresAtUtc:HH:mm:ss}，持有者 {_holder}）");
     }
+
+    /// <summary>
+    /// 续租循环是这个类里 <see cref="IsHeld"/> 唯一的事实来源，所以它不能「静默 faulted」：
+    /// 循环体里只接住了存储失败，逃得出来的还有日志 sink（输出管道关闭时 <c>Console.WriteLine</c> 会抛
+    /// <see cref="IOException"/>）与订阅者回调。任务一旦 faulted 而没人观测，续租就停了而闸门还开着。
+    /// 这里做最后一道兜底：任何逃出来的异常都关闸。
+    /// </summary>
+    private void ObserveLoop(Task loop)
+        => _ = loop.ContinueWith(
+            finished =>
+            {
+                if (!finished.IsFaulted) return;
+                var ex = finished.Exception?.GetBaseException();
+                try { Lose($"节点「{_nodeId}」的续租循环异常退出：{ex?.Message}，本进程不再有权服务它的玩家"); }
+                catch (Exception inner) { Interlocked.Increment(ref _renewFailures); _ = inner; }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
     /// <summary>释放租约（把到期时间推到过去），让别的进程立刻能接手，不必等 TTL。</summary>
     public async Task StopAsync(CancellationToken ct = default)
@@ -237,6 +257,11 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 catch (OperationCanceledException)
                 {
                     // 正常停机就是这样结束的
+                }
+                catch (Exception ex)
+                {
+                    // 循环已经 faulted 且被 ObserveLoop 关过闸：这里再抛一次只会让停机也失败。
+                    _log?.Invoke($"[lease] 续租循环带着异常结束：{ex.Message}");
                 }
             }
         }
@@ -497,14 +522,43 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            // 仅来自 WaitForNextTickAsync：StopAsync/Dispose 取消了循环。
+            // 来自 WaitForNextTickAsync。StopAsync/Dispose 会先关闸再取消，所以这时 IsHeld 已经是 false；
+            // 若还开着，那是调用方把宿主的令牌（SIGTERM 哨兵之类）直接传给了 StartAsync——
+            // 谁都没关过闸，静默退出就等于「续租停了而 IsHeld 还是 true」。这跟内层那条是同一个坑的第二个入口。
+            if (IsHeld)
+                Lose($"节点「{_nodeId}」的续租循环被取消（StartAsync 传入的令牌触发），本进程不再有权服务它的玩家");
         }
     }
+
+    /// <summary>
+    /// 失去归属时触发一次（<c>term</c> 已经过去，这个进程不再有权服务任何玩家）。
+    /// 订阅方最该做的事是「让进程退出」而不是「继续回 503」：一个只会回 503 的进程
+    /// 既不该继续占着端口，也不该等人来重启。参数是给人看的原因。
+    /// </summary>
+    public event Action<string>? Lost;
 
     private void Lose(string reason)
     {
         Volatile.Write(ref _held, false);
         Volatile.Write(ref _lostReason, reason);
-        _log?.Invoke($"[lease] 失去归属：{reason}");
+        // 关闸这件事不能因为「日志写不出去」而失败：Lose 是失败路径本身，
+        // 在生产里 log 就是 Console.WriteLine，输出管道关闭时会抛 IOException。
+        try { _log?.Invoke($"[lease] 失去归属：{reason}"); }
+        catch (Exception) { Interlocked.Increment(ref _renewFailures); }
+        // 逐个订阅者调用：一个订阅者抛异常不该让其余的收不到通知（与 CrossServerNode 的
+        // ConnectionClosed 同一条教训）。这里也不再向外抛——续租循环已经处在该关闸的路径上了。
+        var handlers = Lost;
+        if (handlers is null) return;
+        foreach (var one in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action<string>)one)(reason);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[lease] 失去归属的通知订阅者抛了异常：{ex.Message}");
+            }
+        }
     }
 }

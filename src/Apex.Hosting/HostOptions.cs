@@ -43,4 +43,11 @@ public static class HostExitCodes
     /// 否则「丢数据」与「重启成功」在编排眼里是同一件事。
     /// </summary>
     public const int DrainTimeout = 2;
+
+    /// <summary>
+    /// 本进程失去了节点归属租约：在途写入已经排空、端口已经关掉，但这次退出**不是**「滚动重启成功」。
+    /// 编排看见它就该知道「这台机器不该再服务这批玩家」——否则一次被接管的退出会被当成正常重启，
+    /// 编排按原节奏把它再拉起来，而它一启动就会被新持有者顶回去，来回抖。
+    /// </summary>
+    public const int LeaseLost = 3;
 }

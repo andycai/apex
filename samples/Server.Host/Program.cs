@@ -959,6 +959,14 @@ internal static class Program
                 GracePeriod = TimeSpan.FromMilliseconds(graceMs),
                 Log = Console.WriteLine,
             });
+            // 失去归属租约就先回 503（闸门），然后走同一套停机编排退出——只回 503 不退出，
+            // 等于让一个不该再服务的进程继续占着端口和连接，等人来重启。
+            // 退出码用 LeaseLost：被接管的退出不是「滚动重启成功」，编排据此别再按原节奏拉起它。
+            if (lease is not null)
+            {
+                lease.Lost += reason => gameHost.RequestShutdown(
+                    $"失去归属租约（{reason}）", HostExitCodes.LeaseLost);
+            }
             int exitCode = await gameHost.RunUntilShutdownAsync().ConfigureAwait(false);
             // 先停推（还没人对着一张即将消失的表做决定），再断链，最后关监听：
             // 反过来的话，最后几毫秒里对端会看到「连着但没人应答」，那不是停机信号。
