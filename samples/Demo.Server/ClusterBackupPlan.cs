@@ -43,7 +43,7 @@ public static class ClusterBackupPlan
             && long.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out var uid))
             return ring.IsOwnedHere(uid);
 
-        // 其它 kind 按拓扑登记；没登记的（lease / login / room …）归第一台：
+        // 其它 kind 按拓扑登记；没登记的（lease / login / audit …）归第一台：
         // 它们不是「谁的份额」，但总得有人导出，否则「之和 = 全库」永远不成立。
         var owner = (nodeOfKind ?? Topology.NodeOfKind)(kind);
         return owner is null

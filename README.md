@@ -350,7 +350,8 @@ APEX_MONGO='mongodb://127.0.0.1:27017' ./scripts/backup-cluster.sh /backup/2026-
 
 - **切分规则与运行时归属同源**（`samples/Demo.Server/ClusterBackupPlan.cs`）：`player:{uid}`
   按 uid 环（与请求路由同一个 `PlayerRouter`），其它 kind 按 `proto/topology.json` 的 `NodeOfKind`，
-  **未登记的 kind 归第一台**（lease/login/room 这类基础设施表不是「谁的份额」，但总得有人导）。
+  **未登记的 kind 归第一台**（lease/login/audit 这类基础设施表不是「谁的份额」，但总得有人导；
+  `room` 是登记在拓扑里的，按登记走）。
   不另立一套「备份归属」——否则路由改了、备份没改，缺数据只会发生在恢复那天。
 - **编排先导文件，再对数**（`MongoClusterBackup.RunAsync`）：逐集合核对「各份之和 = 库里条数」，
   少了会指出差多少。**对得上的含义要读准**：它证明的是「每个集合的条数都对上了」，不是
@@ -536,7 +537,8 @@ dotnet run --project samples/Server.Host -- --serve --mongo "mongodb://127.0.0.1
      每一笔写入都被拒绝，谁都修不好。
   2. 抬不动（席位已经不在手上）就**停机**（退出码同样是 `3`）：租约已经被接手，这个进程接下来
      写什么都写不进去，而它内存里的状态还在往前走，唯一的结果是对玩家显示成功、对库没生效。
-  `ServerHost.FencedWrites` 无论走哪条路都 +1，趋势要能在 `/metrics` 上看出来。
+  `ServerHost.FencedWrites` 无论走哪条路都 +1，`/healthz` 的 `config` 里有 `fenced=` 一行；
+  `/metrics` 目前**没有**围栏计数（要接的话是在 `Apex.Diagnostics` 里加一项，不是改这里）。
 - 单节点没有围栏（`Term` 为 null）：既不做检查，也**不会动库里的任期**（Mongo 侧是 `$set` 而不是整份
   `replace`——整份替换会把 `fence` 覆盖成 0，于是「先用单节点跑一次」就等于把围栏清零）。
 - 读不清也算围栏：写入被拒之后要回读库里的版本/任期才能分清「版本冲突」和「围栏拒绝」，

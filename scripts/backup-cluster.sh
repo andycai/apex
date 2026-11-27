@@ -5,7 +5,8 @@
 #   APEX_MONGO='mongodb://127.0.0.1:27017/?replicaSet=rs0' ./scripts/backup-cluster.sh /backup/2026-11-28
 #
 # 切分规则与运行时归属同源：player:{uid} 按 uid 环，其它 kind 按 proto/topology.json。
-# 账对不上时退出码 3（与 drain 超时、租约丢失不同码，编排能分清「备份不完整」和「进程没排空」）。
+# 账对不上时退出码 3——与「租约丢失」同码（HostExitCodes.LeaseLost），drain 超时是 2。
+# 也就是说：2 = 参数或排空超时，3 = 这一轮没拿到一致的结果（备份不完整 / 被接管）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

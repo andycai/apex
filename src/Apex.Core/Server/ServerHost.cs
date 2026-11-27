@@ -494,6 +494,13 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private Task _fencedHandling = Task.CompletedTask;
 
     /// <summary>
+    /// 停机时等围栏自愈落定的上界。这是一笔**额外**预算，叠在 <see cref="ServerOptions.ShutdownDrainTimeout"/>
+    /// 之后（最坏停机时间 = 排空超时 + 这个值）。取小值是因为自愈本身只是两三笔 CAS：
+    /// 等不到就照原样退出，让编排按退出码重试，好过把停机拖成不可预测。
+    /// </summary>
+    private static readonly TimeSpan FencedSettleTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// 围栏拒绝的处理顺序：**先看能不能抬任期，抬不动才停机**。
     /// <para>
     /// 两种情况长得一模一样（都是「库里的任期比我高」），但正确的反应相反：
@@ -554,7 +561,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         }
         catch (Exception ex)
         {
+            // 只发 Notice 不够：Notice 是「给人看的一行」，唯一宿主的实现里根本没订阅它；
+            // 订阅者抛异常时进程既没停机也没继续，必须同时走 Error（默认打到 stderr）才有人发现。
             Notice?.Invoke($"[fence] FencedWrite 订阅者抛出异常：{ex.Message}（按失去归属处理）");
+            Error?.Invoke(new InvalidOperationException(
+                $"FencedWrite 订阅者抛出异常：{ex.Message}（围栏拒绝的处置没生效）", ex));
         }
     }
 
@@ -637,7 +648,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 // 先尝试自愈，再决定要不要停机：见 OnFencedWriteAsync 的注释。
                 // 任务要留个引用：自愈里可能调 RaiseTermAsync 写库，停机路径必须等它落定，
                 // 否则「抬任期还在飞」与「进程已经退出」会同时发生，退出码还可能被算成 Ok。
-                _fencedHandling = OnFencedWriteAsync(id, fenced);
+                // 多个 Actor 可能同时被拒，各起一个自愈任务。只存最后一个的话，
+                // 前面那些在停机时不会有人等，而它们正在写租约记录——所以串成一条链。
+                _fencedHandling = Task.WhenAll(_fencedHandling, OnFencedWriteAsync(id, fenced));
             };
         }
 
@@ -766,7 +779,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         // 而调用方拿到的退出码可能还是 Ok。给一个短上界：等不到就照原样退出（异常已经被记过）。
         try
         {
-            await _fencedHandling.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await _fencedHandling.WaitAsync(FencedSettleTimeout).ConfigureAwait(false);
         }
         catch
         {

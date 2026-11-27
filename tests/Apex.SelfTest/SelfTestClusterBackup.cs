@@ -80,6 +80,14 @@ public static class SelfTestClusterBackup
         SelfTestSuite.Check("[116] 「恰好一个」不是「全归第一台」：登记的 owner 说了算",
             pinned.Count == 1 && pinned[0] == "node-2", $"（{string.Join(",", pinned)}）");
 
+        // 拓扑打错/漏 zone 时委托可能返回一个不在分片列表里的 owner。
+        // 那样谁都不认领——注意这条只有对账的退出码 3 能发现，所以在这里直接钉住语义。
+        var strayOwners = ThreeNodes
+            .Where(n => ClusterBackupPlan.IsMine(id, n, ThreeNodes, rings[n], _ => "node-9"))
+            .ToArray();
+        SelfTestSuite.Check("[116] owner 不在分片列表里时谁都不认领（留给对账去发现）", strayOwners.Length == 0,
+            $"({string.Join(",", strayOwners)})");
+
         // 空拓扑必须当场报错：返回「谁都不认领」会让整库在备份里凭空消失。
         var threw = false;
         try

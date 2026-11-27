@@ -1061,6 +1061,9 @@ internal static class Program
                     // 但「靠别人的过滤器保护自己」不该是默认姿势。
                     // 连接串键名里带 conn，会被 ConfigProbe.Redact 打成 ***：
                     // 它能证明「连的是哪个库」，但不该把凭据留在任何人的截图里。
+                    // 围栏计数进 config：它是「这个节点正在被拒绝写入」的唯一运行时可观察量，
+                    // README 指到这里，那就得真的有。
+                    new("fenced", server.FencedWrites.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                     new("mongoConnection", mongo),
                     new("mysqlConnection", mysqlOptions?.ConnectionString),
                 ],

@@ -218,20 +218,25 @@ public static class SelfTestFencing
         await AskIgnoringAsync(server.Actors!, ActorId.Player(Uid), 31).ConfigureAwait(false);
         await WaitFencedAsync(fencedEvents).ConfigureAwait(false);
 
-        bool healed;
-        lock (guard.Locked) healed = guard.Raised.Count > 0;
-        SelfTestSuite.Check("[115] 读不清库里的任期时不瞎抬任期（猜一个更大的数字）", !healed,
-            $"(抬过 {guard.Raised.Count} 次：{string.Join(",", guard.Raised)})");
         SelfTestSuite.Check("[115] 读不清时按失去归属处理（停机事件照发）", fencedEvents.Count == 1,
             $"(事件 {fencedEvents.Count} 次)");
         SelfTestSuite.Check("[115] 读不清的那一次也不假装确定（Determined 为假）",
             fencedEvents.Count == 1 && !fencedEvents[0].Determined);
 
+        // 「没抬任期」这条必须排在停机之后：停机会把还在飞的自愈任务（_fencedHandling）等完。
+        // 排在前面的话，任何「先发事件、再异步去抬任期」的实现都能蒙混过关——
+        // 而这个文件要防的正是「把 actor 路径上的写租约挪到后台」。
         await server.DisposeAsync().ConfigureAwait(false);
+
+        bool healed;
+        lock (guard.Locked) healed = guard.Raised.Count > 0;
+        SelfTestSuite.Check("[115] 读不清库里的任期时不瞎抬任期（猜一个更大的数字）", !healed,
+            $"(抬过 {guard.Raised.Count} 次：{string.Join(",", guard.Raised)})");
     }
 
     /// <summary>
-    /// 等围栏处置落定：自愈/停机走的是后台任务（<c>_ = OnFencedWriteAsync(...)</c>），
+    /// 等围栏处置落定：自愈/停机走的是后台任务（<c>_fencedHandling = ...OnFencedWriteAsync(...)</c>，
+    /// 停机时会 join 它），
     /// 不在 Ask 的返回路径上，所以这里要轮询而不是立刻断言。
     /// </summary>
     private static async Task WaitFencedAsync(List<StateFencedException> events)
