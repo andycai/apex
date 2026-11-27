@@ -809,6 +809,7 @@ public static partial class SelfTestSuite
         await PlaintextBindingAsync();
         await SelfTestPlacement.RunAsync();
         await SelfTestLease.RunAsync(clientTransport);
+        await SelfTestLoginClaims.RunAsync();
         await DeviceKickAsync();
         await AdminMessagesAsync();
         PartitionContractAsync();

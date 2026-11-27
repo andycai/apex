@@ -789,8 +789,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         catch (OperationCanceledException) { }
     }
 
-    /// <summary>校验一轮；返回被踢掉的会话数（测试与诊断都靠它，不必等真实时间）。</summary>
-    internal async Task<int> SweepClaimsAsync(CancellationToken ct = default)
+    /// <summary>
+    /// 校验一轮登录占位；返回被踢掉的会话数。
+    /// 与 <see cref="SweepDeadlines()"/> 同样公开：诊断与测试都靠它，不必等真实时间。
+    /// </summary>
+    public async Task<int> SweepClaimsAsync(CancellationToken ct = default)
     {
         if (_claims is null) return 0;
         var live = _myClaims.Values.ToArray();
