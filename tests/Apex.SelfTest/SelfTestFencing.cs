@@ -29,6 +29,7 @@ public static class SelfTestFencing
         await RepositorySemanticsAsync().ConfigureAwait(false);
         await ActorSystemWiringAsync().ConfigureAwait(false);
         await HostWiringAsync().ConfigureAwait(false);
+        await SelfHealingAsync().ConfigureAwait(false);
     }
 
     /// <summary>仓储层的围栏语义：任期只增、同任期可重写、没给任期就完全不参与。</summary>
@@ -151,6 +152,51 @@ public static class SelfTestFencing
         await server.DisposeAsync().ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 库里的任期比手上的高，但本节点确实还持有租约（租约记录被清过/恢复到旧快照）——
+    /// 这时「停机」是错的：节点会退出、被拉起、任期又从 1 开始，永远进不了库。
+    /// 正确动作是把租约任期抬到库里的任期之上，让这次写入可以重试。
+    /// </summary>
+    private static async Task SelfHealingAsync()
+    {
+        var repo = new InMemoryStateRepository<PlayerState>();
+        var guard = new RaisingGuard { Term = 7 };
+        var server = new ServerHost(new SilentTransport(), new ServerOptions
+        {
+            ActorFactory = (id, clock) => new FenceProbeActor(id, repo, clock),
+            OwnershipGuard = guard,
+        });
+
+        var id = ActorId.Player(Uid);
+        var fencedEvents = new List<StateFencedException>();
+        server.FencedWrite += (_, fenced) => { lock (fencedEvents) fencedEvents.Add(fenced); };
+
+        await server.Actors!.AskAsync<long>(id, new SetCoins(21)).ConfigureAwait(false);
+        guard.Term = 9;
+        await server.Actors.AskAsync<long>(id, new SetCoins(22)).ConfigureAwait(false);
+
+        // 走到这里：库里的任期是 9，手上的任期掉回 2（模拟租约记录被清）。
+        guard.Term = 2;
+        await AskIgnoringAsync(server.Actors, id, 23).ConfigureAwait(false);
+
+        bool raised;
+        lock (guard.Locked) raised = guard.Raised.Count == 1 && guard.Raised[0] == 10;
+        SelfTestSuite.Check("[115] 任期落后时先尝试把租约任期抬起来（而不是直接停机）", raised,
+            $"(抬过 {guard.Raised.Count} 次：{string.Join(",", guard.Raised)})");
+        SelfTestSuite.Check("[115] 抬得动的时候不触发停机事件（自愈优先于退出）",
+            fencedEvents.Count == 0, $"(事件 {fencedEvents.Count} 次)");
+        SelfTestSuite.Check("[115] 即使自愈成功，围栏拒绝也要计数（趋势要能看见）", server.FencedWrites == 1,
+            $"(被拒 {server.FencedWrites} 次)");
+        SelfTestSuite.CheckEq("[115] 任期抬到「库里那一个 + 1」", guard.Term, 10L);
+
+        var healed = await server.Actors.AskAsync<long>(id, new SetCoins(24)).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("[115] 抬完任期之后这笔写入真的进了库", healed, 24L);
+        var stored = await repo.LoadAsync(StateKey.Of(id), CancellationToken.None).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("[115] 库里的数据是自愈之后那一笔", stored?.State.Coins, 24L);
+
+        await server.DisposeAsync().ConfigureAwait(false);
+    }
+
     /// <summary>测试用的最小 Actor：只做「改一个数字并落库」，把落库路径本身当成被测对象。</summary>
     private sealed class FenceProbeActor : ActorBase<PlayerState>
     {
@@ -181,6 +227,27 @@ public static class SelfTestFencing
         public bool IsHeld => true;
         public string? LostReason => null;
         public long? Term { get; set; }
+    }
+
+    /// <summary>能抬任期的守卫：模拟「还持有租约，但库里的任期更高」。</summary>
+    private sealed class RaisingGuard : IOwnershipGuard
+    {
+        public object Locked { get; } = new();
+        public bool IsHeld => true;
+        public string? LostReason => null;
+        public long? Term { get; set; }
+        public List<long> Raised { get; } = new();
+
+        public Task<bool> RaiseTermAsync(long atLeast, CancellationToken ct)
+        {
+            lock (Locked)
+            {
+                if (atLeast <= (Term ?? 0)) return Task.FromResult(true);
+                Raised.Add(atLeast);
+                Term = atLeast;
+                return Task.FromResult(true);
+            }
+        }
     }
 
     /// <summary>不接任何连接：这组断言只关心 Actor 与仓储，不关心网络。</summary>

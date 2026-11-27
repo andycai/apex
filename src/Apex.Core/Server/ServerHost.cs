@@ -490,6 +490,53 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
 
     private long _fencedWrites;
 
+    /// <summary>
+    /// 围栏拒绝的处理顺序：**先看能不能抬任期，抬不动才停机**。
+    /// <para>
+    /// 两种情况长得一模一样（都是「库里的任期比我高」），但正确的反应相反：
+    /// </para>
+    /// <list type="bullet">
+    /// <item>租约记录被清过 / 恢复到旧快照：租约还是我的，只是任期从 1 重新开始了。
+    /// 这时拒绝服务只会把节点打进「写不进去 → 退出 → 拉起 → 又从 1 开始」的循环，
+    /// 而库里的数据一点问题都没有。抬到「库里任期 + 1」就继续——库里的状态说明
+    /// 有过一个任期 N 的写者，那我声明自己是 N+1，语义上完全成立。</item>
+    /// <item>真的被别人接手了：<see cref="IOwnershipGuard.RaiseTermAsync"/> 会返回 false
+    /// （持有者不是自己、或记录已不在），这时停机是对的。</item>
+    /// </list>
+    /// <para>
+    /// 被拒的那一笔写入**不会重放**：Actor 实例已标记为「状态不确定」，容器会换掉它，
+    /// 下一次请求从库里重载、用新任期写。重放已提交过的副作用必须由调用方的幂等键决定，
+    /// 不能由这里替它决定。
+    /// </para>
+    /// </summary>
+    private async Task OnFencedWriteAsync(ActorId id, StateFencedException fenced)
+    {
+        try
+        {
+            if (_options.OwnershipGuard is { } guard && fenced.Determined && fenced.StoredFence >= 0)
+            {
+                var raised = await guard
+                    .RaiseTermAsync(fenced.StoredFence + 1, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (raised)
+                {
+                    Notice?.Invoke(
+                        $"[fence] 已把租约任期抬到 {fenced.StoredFence + 1} 并继续服务（库里那份状态的任期是 {fenced.StoredFence}）：" +
+                        "被拒的那一笔没有落库，客户端会看到失败；下一次请求按新任期写");
+                    return;
+                }
+            }
+
+            FencedWrite?.Invoke(id, fenced);
+        }
+        catch (Exception ex)
+        {
+            // 自愈路径自己抛出去就成了「静默不停机」：宿主要么停机，要么明确继续，不能什么都不做。
+            Notice?.Invoke($"[fence] 抬任期失败：{ex.Message}；按失去归属处理");
+            FencedWrite?.Invoke(id, fenced);
+        }
+    }
+
     public ServerHost(ITransport transport, ServerOptions? options = null)
     {
         _transport = transport;
@@ -566,7 +613,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 if (error is not StateFencedException fenced) return;
                 Interlocked.Increment(ref _fencedWrites);
                 Notice?.Invoke($"[fence] 写入被围栏拒绝：{id}（{error.Message}）");
-                FencedWrite?.Invoke(id, fenced);
+                // 先尝试自愈，再决定要不要停机：见 OnFencedWriteAsync 的注释。
+                _ = OnFencedWriteAsync(id, fenced);
             };
         }
 

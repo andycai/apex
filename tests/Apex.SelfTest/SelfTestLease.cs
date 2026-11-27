@@ -245,6 +245,37 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 释放把到期时间推到过去（别人不用等 TTL）",
             leaseDoc.ExpiresAtUtc < now, $"（到期 {leaseDoc.ExpiresAtUtc:O}，现在 {now:O}）");
 
+        // ── 5b) 任期可以往上抬：租约记录被清过/恢复到旧快照时，库里的任期可能比手上高 ──
+        // 不抬的后果是死循环：每笔写入都被围栏拒绝 → 退出 → 被拉起 → 任期又从 1 开始。
+        var raiseStore = new InMemoryStateRepository<LeaseState>();
+        var raiseClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using (var raisable = new ClusterLeaseKeeper(
+            raiseStore, "node-9", "host-e:5", TimeSpan.FromSeconds(30), raiseClock))
+        {
+            await raisable.StartAsync().ConfigureAwait(false);
+            var raised = await raisable.RaiseTermAsync(13, CancellationToken.None).ConfigureAwait(false);
+            SelfTestSuite.Check("[109] 持有租约时能把任期抬到指定值", raised && raisable.Term == 13,
+                $"（成功={raised}，任期={raisable.Term}）");
+            var raisedDoc = (await raiseStore.LoadAsync(ClusterLeaseKeeper.KeyOf("node-9"), CancellationToken.None)
+                .ConfigureAwait(false))!.Value.State;
+            SelfTestSuite.CheckEq("[109] 抬任期写进了库（不是只改了内存）", raisedDoc.Term, 13L);
+
+            // 别人接手之后就不该再抬：那时「抬任期」等于帮新持有者伪造任期。
+            var key = ClusterLeaseKeeper.KeyOf("node-9");
+            var current = (await raiseStore.LoadAsync(key, CancellationToken.None).ConfigureAwait(false))!.Value;
+            await raiseStore.SaveAsync(key, new LeaseState
+            {
+                NodeId = current.State.NodeId,
+                Holder = "somebody-else#deadbeef",
+                Machine = "host-z",
+                Term = 14,
+                ExpiresAtUtc = current.State.ExpiresAtUtc,
+            }, current.Version, CancellationToken.None).ConfigureAwait(false);
+            var afterSteal = await raisable.RaiseTermAsync(20, CancellationToken.None).ConfigureAwait(false);
+            SelfTestSuite.Check("[109] 席位不在手上时拒绝抬任期", !afterSteal,
+                $"（返回 {afterSteal}，任期 {raisable.Term}）");
+        }
+
         // ── 6) 续租真的在跑（不然「续租失败会关闸」永远测不到） ──
         var renewStore = new InMemoryStateRepository<LeaseState>();
         var renewClock = new ManualClock(DateTimeOffset.UnixEpoch);

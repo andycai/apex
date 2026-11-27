@@ -139,6 +139,32 @@ public static class MongoProbe
         SelfTestSuite.CheckEq("被围栏拒绝的写入没有覆盖数据",
             (await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false))?.State.Coins, 3L);
 
+        // 不带任期的写入必须**不动**库里的任期。整份 ReplaceOne 会把 fence 覆盖成 0，
+        // 于是「单节点启动一次」就等于把围栏清零——而这正好是渐进上线时最常见的动作。
+        var beforeNull = await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false);
+        await repo.SaveAsync(fenceKey, new PlayerState { Coins = 4 }, beforeNull?.Version ?? 0, ct)
+            .ConfigureAwait(false);
+        var afterNull = await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false);
+        var stillFenced = await ExpectFencedAsync(
+            () => repo.SaveAsync(fenceKey, new PlayerState { Coins = 999 }, afterNull?.Version ?? 0, 5, ct))
+            .ConfigureAwait(false);
+        SelfTestSuite.Check("不带任期的写入不会把库里的任期清零（之后更低任期仍被拒）",
+            stillFenced is not null, $"（异常类型={stillFenced?.GetType().Name ?? "无"}）");
+        SelfTestSuite.CheckEq("清零的话这里会报 0，而不是 12", stillFenced?.StoredFence, 12L);
+
+        // 老文档的 fence 字段被写成 null（手工改库 / 早期版本）时也要能写进去：
+        // Mongo 的 $lte 在类型括号里同样不匹配 null。
+        await repo.Collection.UpdateOneAsync(
+            Builders<StateDocument<PlayerState>>.Filter.Eq(d => d.Id, fenceKey.Value),
+            Builders<StateDocument<PlayerState>>.Update.Set(d => d.Fence, (long?)null),
+            cancellationToken: ct).ConfigureAwait(false);
+        var nullFence = await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false);
+        var nullWrite = await CatchFencedAsync(
+            () => repo.SaveAsync(fenceKey, new PlayerState { Coins = 5 }, nullFence?.Version ?? 0, 9, ct))
+            .ConfigureAwait(false);
+        SelfTestSuite.Check("fence 字段是 null 的老文档也写得进去", nullWrite is null,
+            $"（{nullWrite?.GetType().Name}: {nullWrite?.Message}）");
+
         // ── 并发：这是乐观锁唯一真正的证明 ──
         // 仓库若改成无条件 ReplaceOne，下面第一个断言会变成 20 而不是 1。
         int winners = 0, conflicts = 0;
@@ -250,6 +276,20 @@ public static class MongoProbe
     }
 
     /// <summary>把「预期抛 StateConflictException」收成一个返回值；不抛或抛别的都返回 null。</summary>
+    /// <summary>跑一次写入并把异常原样带回来；用于「预期不该抛」的用例。</summary>
+    private static async Task<Exception?> CatchFencedAsync(Func<Task> action)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex;
+        }
+    }
+
     private static async Task<StateFencedException?> ExpectFencedAsync(Func<Task> action)
     {
         try

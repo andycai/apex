@@ -200,7 +200,10 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
         if (affected == 0)
         {
             var version = await ReadVersionAsync(conn, key, timeout.Token).ConfigureAwait(false);
-            var storedFence = await ReadFenceAsync(conn, key, timeout.Token).ConfigureAwait(false);
+            var (storedFence, readError) = await ReadFenceAsync(conn, key, timeout.Token).ConfigureAwait(false);
+            // 读不清就不猜：报「冲突」会让上层重载重试、每轮都被围栏挡住，而围栏永远报不上去。
+            if (readError is not null)
+                throw StateFencedException.Undetermined(key, fence ?? 0, readError);
             // 版本对得上却写不进去，只可能是围栏挡的：报「围栏」而不是「版本冲突」，
             // 后者会让上层重载重试，而这条路重试多少次都写不进去。
             if (fence is { } mine && version == expectedVersion && mine < storedFence)
@@ -211,8 +214,11 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
         return next;
     }
 
-    /// <summary>冲突时回读库里的任期，读不出来报 0（只影响错误信息，不影响判定顺序）。</summary>
-    private async Task<long> ReadFenceAsync(MySqlConnection conn, StateKey key, CancellationToken ct)
+    /// <summary>
+    /// 冲突时回读库里的任期。**读不出来时把异常带回去，不要退化成 0**：
+    /// 0 与「读不清」长得一样，而被拒的写入会因此被判成版本冲突、上层无限重试。
+    /// </summary>
+    private async Task<(long Fence, Exception? Error)> ReadFenceAsync(MySqlConnection conn, StateKey key, CancellationToken ct)
     {
         try
         {
@@ -220,9 +226,9 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
             cmd.CommandText = $"SELECT `fence` FROM {MySqlSchema.Quote(_table)} WHERE `id` = @id";
             cmd.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
             var value = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            return value is null or DBNull ? 0 : Convert.ToInt64(value);
+            return (value is null or DBNull ? 0 : Convert.ToInt64(value), null);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException) { return 0; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return (0, ex); }
     }
 
     public async Task DeleteAsync(StateKey key, CancellationToken ct)

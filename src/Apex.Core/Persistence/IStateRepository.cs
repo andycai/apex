@@ -24,32 +24,47 @@ public sealed class StateConflictException : Exception
 }
 
 /// <summary>
-/// 写入被围栏拒绝：库里那份状态是由「更高任期」的节点写的。
+/// 写入被围栏拒绝：库里的任期比本节点新。
 /// <para>
-/// 与 <see cref="StateConflictException"/> 的区别是<b>该怎么办</b>：版本冲突通常是「重载再试」，
-/// 围栏拒绝是「你已经不是这块状态的合法持有者」——重载再试只会写坏数据，
-/// 正确的反应是停止服务、让新的持有者接手。把它和版本冲突混成一个类型，
-/// 调用方一定会按版本冲突处理，于是旧节点把新节点的写入覆盖回去。
+/// <see cref="Determined"/> 为 false 表示「被拒了，但读回库里的版本/任期失败」——
+/// 这时无法区分「版本冲突」与「围栏拒绝」，按围栏处理：读不清的时候继续写等于赌。
+/// 把这种情况也塞进 <see cref="StateConflictException"/> 的后果很具体：上层会重载重试，
+/// 每轮都被新的任期拒绝、每轮都被判成冲突，于是围栏永远不会被报到宿主那里，节点继续服务。
 /// </para>
 /// </summary>
 public sealed class StateFencedException : Exception
 {
     public string StateId { get; }
-
-    /// <summary>本节点写入时声明的任期。</summary>
     public long WriterFence { get; }
-
-    /// <summary>库里已经记下的任期（比 <see cref="WriterFence"/> 大）。</summary>
+    /// <summary>库里记的任期；-1 = 没读到（<see cref="Determined"/> 为 false）。</summary>
     public long StoredFence { get; }
 
+    /// <summary>true = 确实读到了「库里的任期更高」；false = 读不清。</summary>
+    public bool Determined { get; }
+
     public StateFencedException(StateKey key, long writerFence, long storedFence)
-        : base($"状态 {key} 已被任期 {storedFence} 的节点写过，本节点的任期是 {writerFence}：" +
-               "说明租约已经易手，这次写入不能落库。")
+        : this(key, writerFence, storedFence, true, null)
+    {
+    }
+
+    private StateFencedException(StateKey key, long writerFence, long storedFence, bool determined, Exception? inner)
+        : base(
+            determined
+                ? $"状态 {key} 已被任期 {storedFence} 的节点写过，本节点的任期是 {writerFence}：" +
+                  "说明租约已经易手，这次写入不能落库。"
+                : $"状态 {key} 的写入被拒绝，但读回库里的版本/任期失败：无法判断是版本冲突还是围栏拒绝。" +
+                  "按围栏处理——读不清的时候继续写等于赌。",
+            inner)
     {
         StateId = key.Value;
         WriterFence = writerFence;
         StoredFence = storedFence;
+        Determined = determined;
     }
+
+    /// <summary>「被拒 + 读不清」：不是同一个原因，但对调用方的动作是同一个（别重试，也别继续写）。</summary>
+    public static StateFencedException Undetermined(StateKey key, long writerFence, Exception cause)
+        => new(key, writerFence, -1, false, cause);
 }
 
 /// <summary>从仓储读回来的状态 + 它的版本号（0 = 不存在）。</summary>

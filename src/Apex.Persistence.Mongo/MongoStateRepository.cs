@@ -102,14 +102,20 @@ public sealed class StateDocument<TState> where TState : class, new()
     public DateTime UpdatedAtUtc { get; set; }
 
     /// <summary>
-    /// 最后一次成功写入时声明的任期（租约的 <c>Term</c>）。0/缺失 = 没有围栏。
+    /// 最后一次成功写入时声明的任期（租约的 <c>Term</c>）。0/缺失/null = 没有围栏。
+    /// <para>
+    /// 类型是 <c>long?</c> 而不是 <c>long</c>：库里真的可能出现 null（早期版本、手工改库、
+    /// 或从只写了部分字段的备份恢复）。用 <c>long</c> 的话，读这类文档会抛
+    /// <c>FormatException: Cannot deserialize a Int64 from BsonType Null</c>——
+    /// 一条脏数据让整份状态读不出来，比围栏本身失效严重得多。
+    /// </para>
     /// <para>
     /// 与 <see cref="Version"/> 是两件事：版本防「同一任期内两个人同时写」，围栏防
     /// 「上一个任期的节点在租约易手之后还在写」。前者可以重载重试，后者重试一辈子也写不进去。
     /// </para>
     /// </summary>
     [BsonElement("fence")]
-    public long Fence { get; set; }
+    public long? Fence { get; set; }
 }
 
 public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAtomicListAppend
@@ -227,7 +233,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
             State = state,
             Version = next,
             UpdatedAtUtc = DateTime.UtcNow,
-            Fence = fence ?? 0,
+            Fence = fence,
         };
 
         if (expectedVersion == 0)
@@ -240,8 +246,10 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
             }
             catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
             {
-                throw new StateConflictException(key, expectedVersion,
-                    await ReadVersionAsync(id, timeout.Token).ConfigureAwait(false));
+                var (conflictVersion, _, readError) = await ReadVersionAndFenceAsync(id, timeout.Token).ConfigureAwait(false);
+                if (readError is not null)
+                    throw StateFencedException.Undetermined(key, fence ?? 0, readError);
+                throw new StateConflictException(key, expectedVersion, conflictVersion);
             }
         }
 
@@ -255,21 +263,36 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
         {
             // 老文档没有 fence 字段，而 Mongo 的类型括号比较不会让「缺失」匹配 $lte 数字，
             // 所以必须显式把「字段不存在」也放进来，否则升级后第一笔写入就永远写不进去。
+            // null 也要算进来：手工改库或早期版本可能把字段写成 null，而 null 在类型括号里同样不匹配数字。
             var fenceFilter = Builders<StateDocument<TState>>.Filter.Or(
                 Builders<StateDocument<TState>>.Filter.Exists(d => d.Fence, false),
+                Builders<StateDocument<TState>>.Filter.Eq("fence", BsonNull.Value),
                 Builders<StateDocument<TState>>.Filter.Lte(d => d.Fence, writer));
             filter = Builders<StateDocument<TState>>.Filter.And(filter, fenceFilter);
         }
 
-        var result = await _collection.ReplaceOneAsync(
+        // 用 $set 而不是整份 ReplaceOne：没有任期的写入必须**不动**库里的任期。
+        // 整份替换会把 fence 写成 0（doc 里那个默认值），于是「单节点启动一次就把围栏清零」——
+        // 这正好是「渐进上线时不设围栏」的场景，而它会让之后的旧节点写入重新变得合法。
+        var update = Builders<StateDocument<TState>>.Update
+            .Set(d => d.State, state)
+            .Set(d => d.Version, next)
+            .Set(d => d.UpdatedAtUtc, DateTime.UtcNow);
+        if (fence is { } setFence) update = update.Set(d => d.Fence, (long?)setFence);
+
+        var result = await _collection.UpdateOneAsync(
             filter,
-            doc,
-            new ReplaceOptions { IsUpsert = false },
+            update,
+            new UpdateOptions { IsUpsert = false },
             timeout.Token).ConfigureAwait(false);
 
         if (result.MatchedCount == 0)
         {
-            var (version, storedFence) = await ReadVersionAndFenceAsync(id, timeout.Token).ConfigureAwait(false);
+            var (version, storedFence, readError) = await ReadVersionAndFenceAsync(id, timeout.Token).ConfigureAwait(false);
+            // 读不清就不猜：既不能报「冲突」（上层会重载重试，而这条路可能每轮都被围栏挡住），
+            // 也不能报「确定是围栏」（我们并不知道库里的任期）。
+            if (readError is not null)
+                throw StateFencedException.Undetermined(key, fence ?? 0, readError);
             // 版本对得上却写不进去，只可能是围栏挡的——必须报「围栏」而不是「版本冲突」，
             // 否则上层会重载重试，而这条路重试多少次都写不进去。
             if (fence is { } mine && version == expectedVersion && mine < storedFence)
@@ -280,8 +303,12 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
         return next;
     }
 
-    /// <summary>冲突时回读版本与任期；读不出来退化成 (当前版本, 0) —— 只影响错误信息，不影响判定顺序。</summary>
-    private async Task<(long Version, long Fence)> ReadVersionAndFenceAsync(string id, CancellationToken ct)
+    /// <summary>
+    /// 冲突时回读版本与任期。**读不出来时把异常带回去，不要退化成 (当前版本, 0)**：
+    /// 退化之后「读不清」与「任期是 0」长得一样，于是被拒的写入会被判成版本冲突，
+    /// 上层重载重试、每轮都被围栏挡住，而围栏永远不会报到宿主——节点就这样安全地继续服务一个它写不进去的库。
+    /// </summary>
+    private async Task<(long Version, long Fence, Exception? Error)> ReadVersionAndFenceAsync(string id, CancellationToken ct)
     {
         try
         {
@@ -289,9 +316,9 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
                 .Find(Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, id))
                 .Project(d => new StateDocument<TState> { Version = d.Version, Fence = d.Fence })
                 .FirstOrDefaultAsync(ct).ConfigureAwait(false);
-            return current is null ? (-1, 0) : (current.Version, current.Fence);
+            return current is null ? (-1, 0, null) : (current.Version, current.Fence ?? 0, null);
         }
-        catch (Exception) { return (-1, 0); }
+        catch (Exception ex) { return (-1, 0, ex); }
     }
 
     /// <summary>

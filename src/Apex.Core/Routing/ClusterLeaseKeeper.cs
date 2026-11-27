@@ -149,6 +149,57 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     /// <summary>显式实现：接口上的是 <c>long?</c>（没有租约 = 不设围栏），实现类上是非空的 <c>long</c>。</summary>
     long? IOwnershipGuard.Term => Term;
 
+    /// <summary>
+    /// 把任期抬到至少 <paramref name="atLeast"/>（只在确实持有租约时）。写库走 CAS，冲突重试。
+    /// <para>
+    /// 用在「状态上的任期比手里的租约还新」这一种情形：库里的租约记录被清掉之后，
+    /// 重新拿到的任期会从 1 开始，而状态上的任期可能已经是 12。这时拒绝服务不是正确反应
+    /// （数据没坏、租约也没被别人拿走），正确的反应是<b>抬到 13</b> 并继续——
+    /// 否则节点会陷入「写不进去 → 退出 → 重新拉起 → 又从 1 开始」的崩溃循环。
+    /// </para>
+    /// </summary>
+    public async Task<bool> RaiseTermAsync(long atLeast, CancellationToken ct)
+    {
+        if (!IsHeld) return false;
+        var key = KeyOf(_nodeId);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var current = await _store.LoadAsync(key, ct).ConfigureAwait(false);
+            if (current is null) return false;                       // 记录没了：这不是「抬任期」能修的，交给上层
+            var record = current.Value.State;
+            if (!string.Equals(record.Holder, _holder, StringComparison.Ordinal)) return false;
+            if (record.Term >= atLeast)
+            {
+                // 已经够了：只是本进程手里那份旧了，对齐即可，不必写库。
+                Adopt(record.Term, current.Value.Version, record.ExpiresAtUtc);
+                return true;
+            }
+
+            var next = new LeaseState
+            {
+                NodeId = record.NodeId,
+                Holder = record.Holder,
+                Machine = record.Machine,
+                Term = atLeast,
+                ExpiresAtUtc = _clock.UtcNow + _ttl,
+            };
+            try
+            {
+                var version = await _store.SaveAsync(key, next, current.Value.Version, null, ct).ConfigureAwait(false);
+                Adopt(atLeast, version, next.ExpiresAtUtc);
+                SafeLog($"[lease] 任期抬到 {atLeast}（库里的状态记着更高的任期，租约记录却只能给到 {record.Term}——" +
+                        "多半是租约记录被清过或恢复到旧快照）");
+                return true;
+            }
+            catch (StateConflictException)
+            {
+                // 别人刚改过这条记录：重读再看一次，不猜。
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>最后一次续租成功的到期时刻，运维用它判断「还剩多久就会被别人接手」。</summary>
     public DateTimeOffset ExpiresAtUtc =>
         new(Interlocked.Read(ref _expiresAtTicks), TimeSpan.Zero);

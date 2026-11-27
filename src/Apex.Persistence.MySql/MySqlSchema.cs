@@ -208,6 +208,10 @@ internal static class MySqlSchema
     /// </summary>
     internal static async Task<bool> EnsureFenceColumnAsync(string connectionString, string table, CancellationToken ct)
     {
+        // 白名单在这里再走一遍：调用点目前都传的是 StateTable(...)/Identifier(...) 的结果，
+        // 但「检查语句把表名拼进字符串字面量」这件事本身不该依赖调用点守规矩。
+        table = Identifier(table);
+
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(ct).ConfigureAwait(false);
 

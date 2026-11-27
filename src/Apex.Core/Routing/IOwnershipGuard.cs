@@ -29,4 +29,19 @@ public interface IOwnershipGuard
     /// </para>
     /// </summary>
     long? Term => null;
+
+    /// <summary>
+    /// 把当前任期抬到至少 <paramref name="atLeast"/>；做不到返回 false。
+    /// <para>
+    /// 存在的理由是一个真实的自锁：库里的租约记录被清掉（换库、误删、恢复到旧快照）之后，
+    /// 节点重新拿到的任期会从 1 重新开始，而状态上的任期可能已经是 12——
+    /// 于是这个节点此后<b>每一笔写入都被围栏拒绝</b>，进程退出、被重新拉起、再次从 1 开始，
+    /// 变成一个谁也修不好的崩溃循环。而「抬任期」这件事在它确实持有租约时是完全合法的：
+    /// 库里的状态说明有过一个任期 12 的写者，那我就声明自己是 13。
+    /// </para>
+    /// <para>
+    /// 默认返回 false：没有租约的部署不该凭空造任期，也不该因此把围栏关掉。
+    /// </para>
+    /// </summary>
+    Task<bool> RaiseTermAsync(long atLeast, CancellationToken ct) => Task.FromResult(false);
 }
