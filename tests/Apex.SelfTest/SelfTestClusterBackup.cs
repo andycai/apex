@@ -70,6 +70,27 @@ public static class SelfTestClusterBackup
         // 拓扑改了就跟着变——断言写「恰好一个」，不是写死哪个节点。
         SelfTestSuite.Check("[116] 按拓扑登记的 kind 只有一个节点认领", owners.Count == 1,
             $"（{owners.Count} 个：{string.Join(",", owners)}）");
+
+        // 上面那条只证明「恰好一个」——把实现改成「全部 kind 都归第一台」它照样绿（真踩过：
+        // 反向检查时这条没红，红的是未登记 kind 那几条）。所以这里指定 owner 再断言**是哪个节点**。
+        static string? RoomIsNode2(string kind) => kind == "room" ? "node-2" : null;
+        var pinned = ThreeNodes
+            .Where(n => ClusterBackupPlan.IsMine(id, n, ThreeNodes, rings[n], RoomIsNode2))
+            .ToList();
+        SelfTestSuite.Check("[116] 「恰好一个」不是「全归第一台」：登记的 owner 说了算",
+            pinned.Count == 1 && pinned[0] == "node-2", $"（{string.Join(",", pinned)}）");
+
+        // 空拓扑必须当场报错：返回「谁都不认领」会让整库在备份里凭空消失。
+        var threw = false;
+        try
+        {
+            ClusterBackupPlan.IsMine(id, "node-1", [], rings["node-1"]);
+        }
+        catch (ArgumentException)
+        {
+            threw = true;
+        }
+        SelfTestSuite.Check("[116] 空拓扑直接报错（不是「谁都不认领」）", threw);
     }
 
     /// <summary>没登记的 kind（lease / login / …）归第一台：总得有人备份，否则总账对不上。</summary>

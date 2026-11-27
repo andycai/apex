@@ -340,6 +340,15 @@ public static class MongoBackupProbe
             SelfTestSuite.CheckEq("编排能跑通并核对通过（各份之和 = 全库）", clusterExit, 0);
             var clusterFiles = Directory.Exists(clusterDir) ? Directory.GetFiles(clusterDir, "*.jsonl") : [];
             SelfTestSuite.Check("编排给每个节点留了一份文件", clusterFiles.Length >= 1, $"（{clusterFiles.Length} 份）");
+            // 账对不上必须报 3，而且要说清是哪个集合差了多少——否则编排只会看到「有问题」。
+            // 这里故意让分片漏掉一条（过滤条件写错就是这个效果），模拟「某台机器少备了一部分」。
+            var brokenShards = Path.Combine(dir, "cluster-broken");
+            var brokenExit = await MongoClusterBackup.RunAsync(
+                client.GetDatabase(sourceDb), brokenShards,
+                [new BackupShard("(漏一条)", id => id != StateKey.Of(ActorId.Player(9002)).Value)], ct)
+                .ConfigureAwait(false);
+            SelfTestSuite.CheckEq("分片漏掉一条时对账失败（退出码 3，不是「跑完了就算通过」）", brokenExit, 3);
+
             if (clusterFiles.Length == 1)
             {
                 var shardInspection = await MongoBackup.InspectAsync(clusterFiles[0], ct).ConfigureAwait(false);

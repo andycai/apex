@@ -30,6 +30,7 @@ public static class SelfTestFencing
         await ActorSystemWiringAsync().ConfigureAwait(false);
         await HostWiringAsync().ConfigureAwait(false);
         await SelfHealingAsync().ConfigureAwait(false);
+        await UndeterminedDoesNotHealAsync().ConfigureAwait(false);
     }
 
     /// <summary>仓储层的围栏语义：任期只增、同任期可重写、没给任期就完全不参与。</summary>
@@ -195,6 +196,74 @@ public static class SelfTestFencing
         SelfTestSuite.CheckEq("[115] 库里的数据是自愈之后那一笔", stored?.State.Coins, 24L);
 
         await server.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 读不清库里的任期（<c>StateFencedException.Undetermined</c>）时**不许自愈**：
+    /// 不知道库里是几，抬到「未知 + 1」等于瞎猜一个更大的数字，猜小了照旧写不进去、
+    /// 猜大了把别人的任期一次性跳过去。这条路只能是「按失去归属处理」。
+    /// </summary>
+    private static async Task UndeterminedDoesNotHealAsync()
+    {
+        var guard = new RaisingGuard { Term = 7 };
+        var server = new ServerHost(new SilentTransport(), new ServerOptions
+        {
+            ActorFactory = (id, clock) => new FenceProbeActor(id, new UndeterminedRepository(), clock),
+            OwnershipGuard = guard,
+        });
+
+        var fencedEvents = new List<StateFencedException>();
+        server.FencedWrite += (_, fenced) => { lock (fencedEvents) fencedEvents.Add(fenced); };
+
+        await AskIgnoringAsync(server.Actors!, ActorId.Player(Uid), 31).ConfigureAwait(false);
+        await WaitFencedAsync(fencedEvents).ConfigureAwait(false);
+
+        bool healed;
+        lock (guard.Locked) healed = guard.Raised.Count > 0;
+        SelfTestSuite.Check("[115] 读不清库里的任期时不瞎抬任期（猜一个更大的数字）", !healed,
+            $"(抬过 {guard.Raised.Count} 次：{string.Join(",", guard.Raised)})");
+        SelfTestSuite.Check("[115] 读不清时按失去归属处理（停机事件照发）", fencedEvents.Count == 1,
+            $"(事件 {fencedEvents.Count} 次)");
+        SelfTestSuite.Check("[115] 读不清的那一次也不假装确定（Determined 为假）",
+            fencedEvents.Count == 1 && !fencedEvents[0].Determined);
+
+        await server.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 等围栏处置落定：自愈/停机走的是后台任务（<c>_ = OnFencedWriteAsync(...)</c>），
+    /// 不在 Ask 的返回路径上，所以这里要轮询而不是立刻断言。
+    /// </summary>
+    private static async Task WaitFencedAsync(List<StateFencedException> events)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (events)
+            {
+                if (events.Count > 0) return;
+            }
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>落库永远「读不清」：抛 <see cref="StateFencedException.Undetermined"/>。</summary>
+    private sealed class UndeterminedRepository : IStateRepository<PlayerState>
+    {
+        public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
+            => Task.FromResult<StateEnvelope<PlayerState>?>(null);
+
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+            => SaveAsync(key, state, expectedVersion, null, ct);
+
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence,
+            CancellationToken ct)
+            => Task.FromException<long>(
+                StateFencedException.Undetermined(key, 7, new TimeoutException("模拟：读回库里的版本/任期失败")));
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => Task.CompletedTask;
+
+        public int EstimateBytes(StateKey key, PlayerState state) => -1;
     }
 
     /// <summary>测试用的最小 Actor：只做「改一个数字并落库」，把落库路径本身当成被测对象。</summary>

@@ -490,6 +490,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
 
     private long _fencedWrites;
 
+    /// <summary>最近一次围栏处置（自愈 + 可能停机）。停机路径要等它，否则退出码可能被算成 Ok。</summary>
+    private Task _fencedHandling = Task.CompletedTask;
+
     /// <summary>
     /// 围栏拒绝的处理顺序：**先看能不能抬任期，抬不动才停机**。
     /// <para>
@@ -504,9 +507,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// （持有者不是自己、或记录已不在），这时停机是对的。</item>
     /// </list>
     /// <para>
-    /// 被拒的那一笔写入**不会重放**：Actor 实例已标记为「状态不确定」，容器会换掉它，
-    /// 下一次请求从库里重载、用新任期写。重放已提交过的副作用必须由调用方的幂等键决定，
-    /// 不能由这里替它决定。
+    /// 被拒的那一笔写入的结局取决于它从哪条路径来，这两条不要混：
+    /// <c>Ask</c> 路径把异常当场交给调用方（这一笔作废，客户端看到失败）；
+    /// 后台落库 / <c>Flush</c> 路径会保留脏状态，在**新的任期**下重试（此时它已经合法），
+    /// 一直到排空时才把仍然失败的原因抛出来。所以「客户端一定只看到一次失败」只对 Ask 成立；
+    /// 副作用重放与否由调用方的幂等键决定，不能由这里替它决定。
     /// </para>
     /// </summary>
     private async Task OnFencedWriteAsync(ActorId id, StateFencedException fenced)
@@ -522,18 +527,34 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 {
                     Notice?.Invoke(
                         $"[fence] 已把租约任期抬到 {fenced.StoredFence + 1} 并继续服务（库里那份状态的任期是 {fenced.StoredFence}）：" +
-                        "被拒的那一笔没有落库，客户端会看到失败；下一次请求按新任期写");
+                        "被拒的那一笔没有落库；Ask 路径当场失败，后台落库路径会在新任期下重试");
                     return;
                 }
             }
 
-            FencedWrite?.Invoke(id, fenced);
+            RaiseFencedWrite(id, fenced);
         }
         catch (Exception ex)
         {
             // 自愈路径自己抛出去就成了「静默不停机」：宿主要么停机，要么明确继续，不能什么都不做。
             Notice?.Invoke($"[fence] 抬任期失败：{ex.Message}；按失去归属处理");
+            RaiseFencedWrite(id, fenced);
+        }
+    }
+
+    /// <summary>
+    /// 通知订阅者「这个 Actor 的写入被围栏拒了」。订阅者是宿主代码（通常会触发停机），
+    /// 它抛异常不该逃逸成一个没人观察的 Task 异常——那时进程既没停机也没继续，只是静默地什么也没做。
+    /// </summary>
+    private void RaiseFencedWrite(ActorId id, StateFencedException fenced)
+    {
+        try
+        {
             FencedWrite?.Invoke(id, fenced);
+        }
+        catch (Exception ex)
+        {
+            Notice?.Invoke($"[fence] FencedWrite 订阅者抛出异常：{ex.Message}（按失去归属处理）");
         }
     }
 
@@ -614,7 +635,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 Interlocked.Increment(ref _fencedWrites);
                 Notice?.Invoke($"[fence] 写入被围栏拒绝：{id}（{error.Message}）");
                 // 先尝试自愈，再决定要不要停机：见 OnFencedWriteAsync 的注释。
-                _ = OnFencedWriteAsync(id, fenced);
+                // 任务要留个引用：自愈里可能调 RaiseTermAsync 写库，停机路径必须等它落定，
+                // 否则「抬任期还在飞」与「进程已经退出」会同时发生，退出码还可能被算成 Ok。
+                _fencedHandling = OnFencedWriteAsync(id, fenced);
             };
         }
 
@@ -738,6 +761,18 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
 
         // WaitAsync 超时只终止本轮等待，不取消原消费链；更不能提前关闭 Actor。
         await _draining!.WaitAsync(_options.ShutdownDrainTimeout).ConfigureAwait(false);
+
+        // 围栏自愈可能正在写租约记录。它没落定就退出，「停机」与「抬任期」会同时发生，
+        // 而调用方拿到的退出码可能还是 Ok。给一个短上界：等不到就照原样退出（异常已经被记过）。
+        try
+        {
+            await _fencedHandling.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 自愈任务自己的异常不该覆盖停机结果；它的结论已经通过 FencedWrite/Notice 出去了。
+        }
+
         if (Actors is not null) await Actors.DisposeAsync().ConfigureAwait(false);
     }
 

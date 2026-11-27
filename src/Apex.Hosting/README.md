@@ -23,7 +23,7 @@
 - `HostOptions`：`GracePeriod`（默认 `Zero`，生产建议 5000ms）、`StatsInterval`（默认 10s，`Zero` 关掉）、
   `HandleSignals`（默认 `true`；测试里关掉，否则一次 Ctrl-C 会把同进程的自测宿主也摘流）、
   `Log`（默认 `Console.WriteLine`）。
-- `HostExitCodes`：`Ok = 0`、`DrainTimeout = 2`。
+- `HostExitCodes`：`Ok = 0`、`DrainTimeout = 2`、`LeaseLost = 3`（失去归属租约：排空完了，但这次退出不是「滚动重启成功」）。
 - `HealthProbe.Start(host, gamePort, HealthOptions?)`：`/healthz` 常态 200、摘流后 503、未知路径 404；
   给了 `Metrics` 才额外开 `/metrics`。两个路径分开是因为消费者不同：`/healthz` 给负载均衡（每秒数十次），
   `/metrics` 给人（偶尔 curl 一次），后者的计算量不该压在前者身上。

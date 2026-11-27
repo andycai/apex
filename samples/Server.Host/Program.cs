@@ -337,8 +337,19 @@ internal static class Program
                 return 2;
             }
 
-            return await ClusterBackup.RunAsync(mongo, clusterBackupDir, backupDb, CancellationToken.None)
-                .ConfigureAwait(false);
+            // 连不上库时驱动抛的是 TimeoutException/MongoException：不接住就是整栈 + 退出码 134，
+            // 而编排按文档只会去认 2（参数/没法切分）与 3（账对不上）——134 会被当成进程崩了去重启。
+            try
+            {
+                return await ClusterBackup.RunAsync(mongo, clusterBackupDir, backupDb, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is MongoDB.Driver.MongoException or TimeoutException
+                                          or System.Net.Sockets.SocketException)
+            {
+                Console.Error.WriteLine($"[cluster-backup] 连不上库或读不下去：{ex.Message}");
+                return 2;
+            }
         }
 
         if (dumpPath is not null || restorePath is not null)
@@ -1074,7 +1085,9 @@ internal static class Program
             // 内存里的状态却在往前走。走同一套停机编排，退出码同样用 LeaseLost——
             // 对编排器来说「我被接管了」和「我发现我被接管了」是同一件事。
             server.FencedWrite += (id, fenced) => gameHost.RequestShutdown(
-                $"写入被围栏拒绝（{id}：任期 {fenced.WriterFence} < 库里的 {fenced.StoredFence}）",
+                fenced.Determined
+                    ? $"写入被围栏拒绝（{id}：任期 {fenced.WriterFence} < 库里的 {fenced.StoredFence}）"
+                    : $"写入被拒但读不清库里的任期（{id}：本任期 {fenced.WriterFence}）",
                 HostExitCodes.LeaseLost);
             // 失去归属租约就先回 503（闸门），然后走同一套停机编排退出——只回 503 不退出，
             // 等于让一个不该再服务的进程继续占着端口和连接，等人来重启。
