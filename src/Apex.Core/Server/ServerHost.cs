@@ -948,12 +948,19 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 因为降级后的行为没有任何一方验证过。
             if (_options.OwnershipGuard is { IsHeld: false } leaseGuard)
             {
+                // 503 而不是 421：421 的语义是「这个玩家归别的节点」，答案是一次路由查询；
+                // 整台机器失去归属是「这个进程现在不该服务任何人」，客户端该做的是换一台重连。
+                // 两者混用会让客户端按「问 owner 要地址」的逻辑处理一次整机下线。
+                //
+                // 回给客户端的话是固定的：LostReason 带 holder、任期、时钟差，是运维看的，
+                // 而这个分支在鉴权之后、业务之前，回显内部状态没有任何用处。
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
-                        inbound.RequestId, ErrorCodes.WrongNode,
-                        $"本节点已失去归属租约（{leaseGuard.LostReason}），请重连").ConfigureAwait(false);
+                        inbound.RequestId, ErrorCodes.Unavailable,
+                        "本节点已失去归属租约，请重连到其它节点").ConfigureAwait(false);
                 else
-                    Notice?.Invoke($"连接 {session.Id} 的消息被拒：本节点已失去归属租约");
+                    Notice?.Invoke(
+                        $"连接 {session.Id} 的消息被拒：本节点已失去归属租约（{leaseGuard.LostReason ?? "原因未知"}）");
                 return;
             }
 

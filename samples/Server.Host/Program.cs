@@ -88,7 +88,8 @@ internal static class Program
         int timerRecoveryLimit = 1_000_000;
         int outboxRecoveryLimit = 100_000;
         int leaseTtlSeconds = 15;
-        bool leaseDisabled = false;
+        // 纯开关不能放在按「下一个参数」推进的循环里：落在最后一个位置就永远读不到（读到它时循环已结束）。
+        bool leaseDisabled = Array.IndexOf(args, "--no-lease") >= 0;
         string? mysqlProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
@@ -135,7 +136,6 @@ internal static class Program
             if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = PositiveLimit("--timer-recovery-limit", args[i + 1]);
             if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = PositiveLimit("--outbox-recovery-limit", args[i + 1]);
             if (args[i] == "--lease-ttl") leaseTtlSeconds = PositiveLimit("--lease-ttl", args[i + 1]);
-            if (args[i] == "--no-lease") leaseDisabled = true;
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -536,6 +536,9 @@ internal static class Program
         // 自测里也要有一条「失去归属时闸门真的关上了」的断言，否则那道闸门就是没人验证过的代码。
         // 自测模式（无 --serve）下挂一个可切换的假闸门；服务模式一律 null（真租约或什么都不挂）。
         IOwnershipGuard? testGuard = serve ? null : SelfTestSuite.OwnershipGuard;
+        // 自测模式不建租约：自测进程自己就是唯一主人，而带上租约会让 [109] 的假闸门被真闸门顶掉，
+        // 于是「多节点 + --mongo + 自测」这一组合下闸门恒关，整个套件假红。
+        if (!serve) leaseDisabled = true;
         if (Topology.Nodes.Length > 1 && !leaseDisabled)
         {
             if (mongo is null)
@@ -558,6 +561,13 @@ internal static class Program
                 TimeSpan.FromSeconds(leaseTtlSeconds),
                 SystemClock.Instance,
                 Console.WriteLine);
+        }
+        else if (serve && Topology.Nodes.Length > 1)
+        {
+            // 关掉租约必须是**看得见**的一行。静默关掉的话，读日志的人会以为自己在保护之下。
+            Console.WriteLine(
+                "[lease] 已关闭（--no-lease）：本进程不会因为「节点名被别的进程顶着」而拒绝服务，" +
+                "也不会因为租约失效而关闸。别让两个进程用同一个 --node。");
         }
 
         var options = new ServerOptions
@@ -883,6 +893,9 @@ internal static class Program
             {
                 Port = healthPort,
                 Address = healthAddr,
+                // 失去归属租约就等于「别再把新流量给我」：闸门会让请求回 503，
+                // 但只有健康检查变红，负载均衡才会停止往这台机器上分连接。
+                Unready = lease is null ? null : () => !lease.IsHeld,
                 Log = Console.WriteLine,
                 Metrics = metrics,
                 // 跨节点健康并进同一个探针：运维只该有一个「这台机器还好吗」的地址。
@@ -899,6 +912,14 @@ internal static class Program
                     new("transport", ws ? "ws" : kcp ? "kcp" : "tcp"),
                     new("persistence", storeName),
                     new("clusterNodes", Topology.Nodes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    // 租约是运行时状态，而且是最容易「以为生效了其实没有」的那一项：
+                    // 直接把持有者、任期、是否还握着、续租失败次数摆出来。
+                    new("lease", lease is null
+                        ? (Topology.Nodes.Length > 1 ? "off" : "not-required")
+                        : $"held={lease.IsHeld} term={lease.Term} holder={lease.Holder} "
+                          + $"renewFailures={lease.RenewFailures}"),
+                    // 别在这里放密钥：ConfigProbe.Redact 会打掉名字里带 conn/secret/password 的键，
+                    // 但「靠别人的过滤器保护自己」不该是默认姿势。
                     // 连接串键名里带 conn，会被 ConfigProbe.Redact 打成 ***：
                     // 它能证明「连的是哪个库」，但不该把凭据留在任何人的截图里。
                     new("mongoConnection", mongo),

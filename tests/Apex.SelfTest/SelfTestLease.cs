@@ -1,14 +1,14 @@
 using Apex.Demo.Generated;
 using Apex.Demo.Proto;
+using Apex.Persistence;
 using Apex.Protocol;
 using Apex.Routing;
-using Apex.Sessions;
 using Apex.Time;
 
 namespace Apex.Demo;
 
 /// <summary>
-/// 自测用的可切换归属闸门：把「失去租约」变成一个开关，而不是等 15 秒 TTL 真的过去。
+/// 自测用的可切换归属闸门：把「失去租约」变成一个开关，而不是等 TTL 真的过去。
 /// <para>
 /// 它存在的理由和 <see cref="ManualClock"/> 一样：闸门的行为必须有一条断言钉住，
 /// 否则「失去归属时请求会被拒」就只是代码阅读得出的结论——删掉 ServerHost 里那段判断，没人会红。
@@ -28,13 +28,37 @@ public sealed class SwitchableOwnershipGuard : IOwnershipGuard
 }
 
 /// <summary>
-/// [88] 归属租约：拿到 / 冲突 / 过期接手 / 续租失败即关闸 / 释放让接手立刻发生。
+/// [109] 归属租约：拿到 / 冲突 / 过期接手 / 续租中断即关闸 / 释放让接手立刻发生。
 ///
 /// 这一组断言防的是「租约看起来在工作、其实不设防」：状态都在内存仓储里，
 /// 时间由 <see cref="ManualClock"/> 推，所以每条判据都能在毫秒内跑出来。
 /// </summary>
 public static class SelfTestLease
 {
+    /// <summary>
+    /// 一个会把续租写坏掉的仓储：模拟「存储层单次调用超时」。
+    /// <para>
+    /// 为什么必须测这一条：续租里的 <c>OperationCanceledException</c> 有两种来源——
+    /// 自己停机取消了循环，和存储层单次调用超时。当成同一种处理，续租循环会静默退出，
+    /// 而 <c>IsHeld</c> 还是 true，于是这台机器会一直自认为主人、直到别人接手并双写。
+    /// </para>
+    /// </summary>
+    private sealed class BreakingStore(IStateRepository<LeaseState> inner) : IStateRepository<LeaseState>
+    {
+        public bool Break { get; set; }
+
+        public Task<StateEnvelope<LeaseState>?> LoadAsync(StateKey key, CancellationToken ct)
+            => inner.LoadAsync(key, ct);
+
+        public Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
+        {
+            if (Break) throw new OperationCanceledException("模拟：存储层单次调用超时（不是停机）");
+            return inner.SaveAsync(key, state, expectedVersion, ct);
+        }
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => inner.DeleteAsync(key, ct);
+    }
+
     private static async Task<Frame?> TryWaitAsync(FrameClient client, Func<Frame, bool> predicate, string label)
     {
         try
@@ -47,20 +71,34 @@ public static class SelfTestLease
         }
     }
 
+    private static async Task<bool> WaitUntilAsync(Func<bool> done, TimeSpan within)
+    {
+        var deadline = DateTime.UtcNow + within;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (done()) return true;
+            await Task.Delay(25).ConfigureAwait(false);
+        }
+        return done();
+    }
+
     public static async Task RunAsync(FrameTransport clientTransport)
     {
         var clock = new ManualClock(DateTimeOffset.UnixEpoch);
-        var store = new Apex.Persistence.InMemoryStateRepository<LeaseState>();
+        var store = new InMemoryStateRepository<LeaseState>();
 
-        // 1) 第一个进程拿到租约：term=1，未过期
+        // ── 1) 拿到租约：term=1，未过期 ──
         await using var first = new ClusterLeaseKeeper(
             store, "node-1", "host-a:1", TimeSpan.FromSeconds(9), clock);
         await first.StartAsync().ConfigureAwait(false);
         SelfTestSuite.Check("[109] 拿到租约后可以服务", first.IsHeld);
         SelfTestSuite.CheckEq("[109] 首任任期号", first.Term, 1);
         SelfTestSuite.Check("[109] 到期时间在租约时长之后", first.ExpiresAtUtc > clock.UtcNow);
+        SelfTestSuite.Check("[109] 持有者标识带随机尾巴（两个进程不会撞成同一个身份）",
+            first.Holder.StartsWith("host-a:1#", StringComparison.Ordinal) && first.Holder.Length > "host-a:1#".Length,
+            $"（实际：{first.Holder}）");
 
-        // 2) 同一个节点名再起一个进程：必须当场拒绝，而不是两个都觉得自己是主人
+        // ── 2) 同一个节点名再起一个进程：必须当场拒绝 ──
         await using var intruder = new ClusterLeaseKeeper(
             store, "node-1", "host-b:2", TimeSpan.FromSeconds(9), clock);
         var conflict = string.Empty;
@@ -78,30 +116,22 @@ public static class SelfTestLease
             $"（实际：{conflict}）");
         SelfTestSuite.Check("[109] 被拒的那个没有拿到服务权", !intruder.IsHeld);
 
-        // 3) 续租正常：时间推进但没到期，租约一直有效
-        clock.Advance(TimeSpan.FromSeconds(6));
-        await Task.Delay(150).ConfigureAwait(false);
-        SelfTestSuite.Check("[109] 未到期时续租成功、仍在服务", first.IsHeld && first.RenewFailures == 0,
-            $"（尝试 {first.RenewAttempts} 次，失败 {first.RenewFailures} 次）");
-
-        // 4) 进程死掉：到期后另一个进程接手，任期 +1
+        // ── 3) 进程死掉：到期后另一个进程接手，任期 +1 ──
         clock.Advance(TimeSpan.FromSeconds(30));
         await using var successor = new ClusterLeaseKeeper(
             store, "node-1", "host-c:3", TimeSpan.FromSeconds(9), clock);
         await successor.StartAsync().ConfigureAwait(false);
-        SelfTestSuite.CheckEq("[109] 前任过期后可以接手", successor.IsHeld ? 1 : 0, 1);
+        SelfTestSuite.Check("[109] 前任过期后可以接手", successor.IsHeld);
         SelfTestSuite.CheckEq("[109] 接手时任期 +1（不是重复用旧任期）", successor.Term, 2);
 
-        // 5) 旧进程再想续租：CAS 失败 → 立刻关闸，而不是继续服务
+        // ── 4) 旧进程再想续租：CAS 失败 → 立刻关闸 ──
         clock.Advance(TimeSpan.FromSeconds(6));
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (first.IsHeld && DateTime.UtcNow < deadline)
-            await Task.Delay(50).ConfigureAwait(false);
-        SelfTestSuite.Check("[109] 租约被别人接手后旧进程立刻停止服务", !first.IsHeld);
+        SelfTestSuite.Check("[109] 租约被别人接手后旧进程立刻停止服务",
+            await WaitUntilAsync(() => !first.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false));
         SelfTestSuite.Check("[109] 失去归属的原因里带节点名（运维要找得到）",
             first.LostReason?.Contains("node-1", StringComparison.Ordinal) == true, $"（实际：{first.LostReason}）");
 
-        // 6) 释放：不必等 TTL，立刻可接手
+        // ── 5) 释放：不必等 TTL，立刻可接手 ──
         var now = clock.UtcNow;
         await successor.StopAsync().ConfigureAwait(false);
         var leaseDoc = (await store.LoadAsync(ClusterLeaseKeeper.KeyOf("node-1"), CancellationToken.None)
@@ -109,43 +139,82 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 释放把到期时间推到过去（别人不用等 TTL）",
             leaseDoc.ExpiresAtUtc < now, $"（到期 {leaseDoc.ExpiresAtUtc:O}，现在 {now:O}）");
 
-        // 7) 闸门本身：失去归属时 ServerHost 必须回 421，而不是照常执行
+        // ── 6) 续租真的在跑（不然「续租失败会关闸」永远测不到） ──
+        var renewStore = new InMemoryStateRepository<LeaseState>();
+        var renewClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var renewing = new ClusterLeaseKeeper(
+            renewStore, "node-2", "host-d:4", TimeSpan.FromSeconds(1), renewClock,
+            renewEvery: TimeSpan.FromMilliseconds(80));
+        await renewing.StartAsync().ConfigureAwait(false);
+        SelfTestSuite.Check("[109] 续租循环确实发起了续租",
+            await WaitUntilAsync(() => renewing.RenewAttempts > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false),
+            $"（尝试 {renewing.RenewAttempts} 次）");
+        SelfTestSuite.Check("[109] 续租成功时不掉闸门", renewing.IsHeld && renewing.RenewFailures == 0);
+
+        // ── 7) 存储层单次调用超时 ≠ 停机：到期必须关闸，不能静默续租循环退出 ──
+        var brokenInner = new InMemoryStateRepository<LeaseState>();
+        var breaking = new BreakingStore(brokenInner);
+        var breakClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var victim = new ClusterLeaseKeeper(
+            breaking, "node-3", "host-e:5", TimeSpan.FromSeconds(1), breakClock,
+            renewEvery: TimeSpan.FromMilliseconds(80));
+        await victim.StartAsync().ConfigureAwait(false);
+        SelfTestSuite.Check("[109] 续租中断前仍在服务", victim.IsHeld);
+        breaking.Break = true;
+        // 时钟推过到期点：此时续租怎么失败都改变不了「已经过期」这个事实。
+        breakClock.Advance(TimeSpan.FromSeconds(3));
+        SelfTestSuite.Check("[109] 存储层超时把租约拖过期后，闸门必须关上（不能静默退出续租循环）",
+            await WaitUntilAsync(() => !victim.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+            $"（尝试 {victim.RenewAttempts} 次，失败 {victim.RenewFailures} 次，原因 {victim.LostReason}）");
+        SelfTestSuite.Check("[109] 关闸时记下了续租失败次数（不是无声无息）", victim.RenewFailures > 0);
+        // 故障结束：停机释放要能写进去，否则后面测的是「释放失败」而不是「释放生效」。
+        breaking.Break = false;
+
+        // ── 8) 闸门本身：失去归属时 ServerHost 必须回 503，而不是照常执行 ──
         var guard = SelfTestSuite.OwnershipGuard;
         // 走当前这一轮用的传输：自测会在 tcp/ws/kcp 上各跑一遍，直接用 TCP 连 ws 端口只会读到天书。
         using var client = FrameClient.For(SelfTestSuite.BoundPort, clientTransport);
-        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.C2G_LoginRequest, 9100,
-            SelfTestSuite.Cred("tom"))).ConfigureAwait(false);
-        var loginFrame = await client.WaitForAsync(
-            f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 9100, "G2C_LoginResponse")
-            .ConfigureAwait(false);
-        var login = G2C_LoginResponse.Parser.ParseFrom(loginFrame.Payload.ToArray());
-        SelfTestSuite.CheckEq("[109] 有归属时登录正常", login.Error, ErrorCode.Unspecified);
+        try
+        {
+            await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.C2G_LoginRequest, 9100,
+                SelfTestSuite.Cred("tom"))).ConfigureAwait(false);
+            var loginFrame = await client.WaitForAsync(
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 9100, "G2C_LoginResponse")
+                .ConfigureAwait(false);
+            var login = G2C_LoginResponse.Parser.ParseFrom(loginFrame.Payload.ToArray());
+            SelfTestSuite.CheckEq("[109] 有归属时登录正常", login.Error, ErrorCode.Unspecified);
 
-        guard.Lose("单测：租约被另一个进程接手");
-        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.GetProfileReq, 9101, new GetProfileReq()))
-            .ConfigureAwait(false);
-        // 等不到回包也是「闸门没生效」的一种表现：这里必须把超时降级成一条 FAIL，
-        // 而不是让整个套件抛出去——那会让后面的断言一条都跑不到，失败信息也丢了原因。
-        var rejectedFrame = await TryWaitAsync(
-            client, f => f.RequestId == 9101, "被拒的 GetProfile 回包").ConfigureAwait(false);
-        var rejected = rejectedFrame is null
-            ? new ErrorPayload(-1, "没有回任何帧")
-            : (rejectedFrame.Value.Flags & FrameFlags.Error) != 0
-                ? ErrorPayload.Decode(rejectedFrame.Value.Payload.Span)
-                : new ErrorPayload(-2, "回了正常应答（闸门没拦住）");
-        SelfTestSuite.CheckEq("[109] 失去归属后请求被拒（421 = 该重连到别的节点）",
-            rejected.Code, ErrorCodes.WrongNode);
-        SelfTestSuite.Check("[109] 拒绝理由带原因（不是一句「错误」）",
-            rejected.Message.Contains("租约", StringComparison.Ordinal),
-            $"（实际：{rejected.Message}）");
+            guard.Lose("单测：租约被另一个进程接手");
+            await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.GetProfileReq, 9101, new GetProfileReq()))
+                .ConfigureAwait(false);
+            // 等不到回包也是「闸门没生效」的一种表现：这里必须把超时降级成一条 FAIL，
+            // 而不是让整个套件抛出去——那会让后面的断言一条都跑不到，失败信息也丢了原因。
+            var rejectedFrame = await TryWaitAsync(
+                client, f => f.RequestId == 9101, "被拒的 GetProfile 回包").ConfigureAwait(false);
+            var rejected = rejectedFrame is null
+                ? new ErrorPayload(-1, "没有回任何帧")
+                : (rejectedFrame.Value.Flags & FrameFlags.Error) != 0
+                    ? ErrorPayload.Decode(rejectedFrame.Value.Payload.Span)
+                    : new ErrorPayload(-2, "回了正常应答（闸门没拦住）");
+            SelfTestSuite.CheckEq("[109] 失去归属后请求被拒（503 = 这台机器现在不该服务任何人）",
+                rejected.Code, ErrorCodes.Unavailable);
+            SelfTestSuite.Check("[109] 回给客户端的话是固定的（不回显内部状态）",
+                rejected.Message.Contains("请重连", StringComparison.Ordinal)
+                && !rejected.Message.Contains("host-", StringComparison.Ordinal),
+                $"（实际：{rejected.Message}）");
 
-        guard.Regain();
-        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.GetProfileReq, 9102, new GetProfileReq()))
-            .ConfigureAwait(false);
-        var okFrame = await TryWaitAsync(
-            client, f => f.MsgId == MsgIds.GetProfileRes && f.RequestId == 9102, "GetProfileRes")
-            .ConfigureAwait(false);
-        SelfTestSuite.Check("[109] 重获归属后请求恢复（闸门是开关，不是一次性熔断）",
-            okFrame is not null && GetProfileRes.Parser.ParseFrom(okFrame.Value.Payload.ToArray()).Code == 0);
+            guard.Regain();
+            await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.GetProfileReq, 9102, new GetProfileReq()))
+                .ConfigureAwait(false);
+            var okFrame = await TryWaitAsync(
+                client, f => f.MsgId == MsgIds.GetProfileRes && f.RequestId == 9102, "GetProfileRes")
+                .ConfigureAwait(false);
+            SelfTestSuite.Check("[109] 重获归属后请求恢复（闸门是开关，不是一次性熔断）",
+                okFrame is not null && GetProfileRes.Parser.ParseFrom(okFrame.Value.Payload.ToArray()).Code == 0);
+        }
+        finally
+        {
+            guard.Regain();
+        }
     }
 }

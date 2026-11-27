@@ -32,6 +32,16 @@ public sealed class HealthOptions
     public Action<string> Log { get; init; } = Console.WriteLine;
 
     /// <summary>
+    /// 「这台机器现在不该接流量」的额外判据，除了 <c>IsDraining</c> 之外。
+    /// <para>
+    /// 存在的理由很具体：失去归属租约的节点仍然活着，会回 503 但**不会**自己从负载均衡里消失——
+    /// 只有 <c>/healthz</c> 的状态码变了，LB 才会把它摘掉。少了这个钩子，
+    /// 「关闸」只挡住请求，不挡住新连接的分配。
+    /// </para>
+    /// </summary>
+    public Func<bool>? Unready { get; init; }
+
+    /// <summary>
     /// 指标收集器。给了就额外开 <c>/metrics</c>；不给就只有 <c>/healthz</c>。
     /// 分开是因为两者的消费者不同：<c>/healthz</c> 给负载均衡（每秒可能数十次），
     /// <c>/metrics</c> 给人（偶尔 curl 一次），后者的计算量不该压在前者身上。
@@ -151,6 +161,8 @@ public static class HealthProbe
                 // 摘流中必须在响应上看得见：负载均衡看的是状态码，人看的是 draining 字段。
                 // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
                 bool draining = host.IsDraining;
+                // 摘流与「不健康」对 LB 是同一件事：都不是 200。人的区分留在 body 里。
+                bool unready = draining || opts.Unready?.Invoke() == true;
                 // 同一个 /metrics 出两种形态：抓取端要文本，人和脚本要 JSON。
                 // 用内容协商而不是两个路径——两个路径就是两份真相，加一个字段要改两处。
                 bool prometheus = metricsPath && WantsPrometheus(
@@ -169,7 +181,7 @@ public static class HealthProbe
                 var bytes = Encoding.UTF8.GetBytes(body);
                 try
                 {
-                    ctx.Response.StatusCode = found ? StatusFor(draining) : 404;
+                    ctx.Response.StatusCode = found ? StatusFor(unready) : 404;
                     ctx.Response.ContentType = prometheus ? PrometheusText.ContentType : "application/json";
                     ctx.Response.ContentLength64 = bytes.Length;
                     await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
