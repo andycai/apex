@@ -1098,6 +1098,10 @@ internal static class Program
             return exitCode;
         }
 
+        // 把「玩家归别的节点」时客户端看到什么，跑成一条可以照着抄的命令（见 README「客户端」一节）。
+        if (args.Contains("--redirect-demo", StringComparer.Ordinal))
+            return await RedirectDemo.RunAsync().ConfigureAwait(false);
+
         // 宿主只管装配与生命周期；断言、造帧、造登录请求都在 tests/Apex.SelfTest。
         // 传 usingDurableStore 而不是连接串：套件只需知道「落库是不是同步可读」，不该知道怎么连库。
         if (lease is not null) await lease.StopAsync().ConfigureAwait(false);
