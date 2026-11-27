@@ -351,13 +351,16 @@ dotnet run -- --inspect /backup/apex-2026-11-26.jsonl
 
 ### 跨节点登录占位：同一账号只能在一个节点上登录
 
-配了 `--mongo` 时，登录会往共享库写一条带 TTL 的占位（`login:{uid}`，实现见
+多节点拓扑（`proto/topology.json` 里不止一个节点，注意 `--node` 只改网格名、不改拓扑里「本机是谁」）
+且配了 `--mongo` 时，登录会往共享库写一条占位（`login:{uid}`，实现见
 `src/Apex.Core/Sessions/LoginClaimRegistry.cs`）。语义是**后登赢**，与进程内的 `KickDuplicateLogins`
 一致：新登录无条件拿走占位并把代号 `Term` 加一，先登的那一台在每 `LoginClaimInterval`（默认 5s）
 校验一次，发现自己手里的号已经过期就把本地会话踢掉（`[login-claim]` 一行日志 + 顶号通知）。
 
 三个必须说清的口径：
 
+- **占位没有到期时间**：谁算数只由代号 `Term` 决定。断开连接不改写占位（写一次「我退了」既多一次
+  存储往返，又会给两台机器互相顶号留缝），崩溃的节点也不需要清理——它的号永远比后来的小。
 - **发现窗口是 5 秒，不是零**。这段时间里两条连接都可能在，客户端可能已经收到「你被顶号」之前的推送。
   要更短就调 `LoginClaimInterval`，代价是每台节点每周期一次批量读。
 - **存储抖动不踢人**：占位写入失败只计数（`claimFailures`），校验失败只算本轮失败（`verifyFailures`）。
