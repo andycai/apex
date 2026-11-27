@@ -77,11 +77,22 @@ public static class SelfTestLease
         /// <summary>读回也失败（存储整体在抖）：这时不能判成「被接手」。</summary>
         public int BreakReadBack;
 
+        /// <summary>读回挂住不返回：只能靠读回自己的上界收场，不能把停机无限拖住。</summary>
+        public int HangRead;
+
         public Task<StateEnvelope<LeaseState>?> LoadAsync(StateKey key, CancellationToken ct)
         {
             if (Volatile.Read(ref BreakReadBack) == 1)
                 throw new InvalidOperationException("模拟：读回也超时（存储整体在抖）");
+            if (Volatile.Read(ref HangRead) == 1)
+                return HangAsync(ct);
             return inner.LoadAsync(key, ct);
+        }
+
+        private static async Task<StateEnvelope<LeaseState>?> HangAsync(CancellationToken ct)
+        {
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            return null;
         }
 
         public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
@@ -306,13 +317,14 @@ public static class SelfTestLease
         await noisyVictim.StartAsync().ConfigureAwait(false);
         noisy.Break = true;
         noisyClock.Advance(TimeSpan.FromMilliseconds(1500)); // 远未到期：闸门只能靠异常这条路关上
-        SelfTestSuite.Check("[109] 续租循环异常退出后闸门也关上（任务 faulted 不能静默）",
-            await WaitUntilAsync(() => noisyVictim.LostReason is not null, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
-            noisyVictim.LostReason ?? "（null）");
-        SelfTestSuite.Check("[109] 关闸原因说的是「异常退出」，而不是到期或接手",
-            noisyVictim.LostReason is not null
-            && noisyVictim.LostReason.Contains("异常退出", StringComparison.Ordinal),
-            noisyVictim.LostReason ?? "（null）");
+        // 语义就是这一条：日志管道坏掉不是失去归属。sink 抛出去只能记进 LogFailures，
+        // 否则一次 stdout 故障会让健康节点按「被接管」退出——把观测故障升级成节点腾挪。
+        SelfTestSuite.Check("[109] 日志管道抛异常不会让续租循环退出（观测故障不等于失去归属）",
+            await WaitUntilAsync(() => noisyVictim.LogFailures > 0, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
+            && noisyVictim.IsHeld,
+            $"（logFailures={noisyVictim.LogFailures}，held={noisyVictim.IsHeld}，原因 {noisyVictim.LostReason}）");
+        SelfTestSuite.Check("[109] 日志故障不计入续租失败（两个计数的口径不混）",
+            noisyVictim.RenewFailures > 0 && noisyVictim.LogFailures > 0);
         noisy.Break = false;
 
         // ── 7f) 到期时间到了但续租 tick 还没跑：IsHeld 必须立刻回答 false ──
@@ -363,6 +375,23 @@ public static class SelfTestLease
             && shaker.IsHeld,
             $"（失败 {shaker.RenewFailures} 次，held={shaker.IsHeld}，原因 {shaker.LostReason}）");
         Volatile.Write(ref shaky.BreakReadBack, 0);
+
+        // ── 7i) 读回挂住：靠读回自己的上界收场，不能把循环/停机拖住 ──
+        var stuckInner = new InMemoryStateRepository<LeaseState>();
+        var stuck = new ConflictOnceStore(stuckInner);
+        var stuckClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var stucker = new ClusterLeaseKeeper(
+            stuck, "node-3e", "host-m:13", TimeSpan.FromSeconds(30), stuckClock,
+            renewEvery: TimeSpan.FromMilliseconds(400));
+        await stucker.StartAsync().ConfigureAwait(false);
+        stuck.Armed = 1;
+        Volatile.Write(ref stuck.HangRead, 1);
+        stuckClock.Advance(TimeSpan.FromMilliseconds(500));
+        SelfTestSuite.Check("[109] 读回挂住时上界把它收掉，仍算持有",
+            await WaitUntilAsync(() => stucker.RenewFailures > 0, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
+            && stucker.IsHeld,
+            $"（失败 {stucker.RenewFailures} 次，held={stucker.IsHeld}，原因 {stucker.LostReason}）");
+        Volatile.Write(ref stuck.HangRead, 0);
 
         // ── 7b) 失去归属要能被外部听见：宿主靠它让进程退出，而不是继续回 503 ──
         // 用一个全新的 keeper：上面那个已经失去过归属了，拿它测「恰好一次」只会测到「早就发过了」。

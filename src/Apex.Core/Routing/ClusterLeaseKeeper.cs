@@ -562,7 +562,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                         return;
                     }
 
-                    _log?.Invoke(
+                    SafeLog(
                         $"[lease] 续租失败（第 {RenewFailures} 次，还剩 {(ExpiresAtUtc - _clock.UtcNow).TotalSeconds:F1}s 到期）：{ex.Message}");
                 }
             }
@@ -586,6 +586,9 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
 
     /// <summary>
     /// 打一行日志，但绝不让它成为新的失败源。生产里 sink 就是 <c>Console.WriteLine</c>：
+    /// 观测管道坏掉不等于失去归属——它只说明「日志没人看得到」，而按「被接管」退出会让一个健康节点
+    /// 从轮转里消失，把一次 stdout 故障升级成一次故障腾挪。代价是：日志断了就只剩探针计数，
+    /// 所以 <see cref="LogFailures"/> 必须出现在 /debug/config 里（它在）。
     /// stdout 被重定向到一个已经关掉的管道时会抛 <see cref="IOException"/>，而这里每一处
     /// 都落在「正在关闸 / 正在停机 / 正在释放」的路径上，抛出去的结果是进程以 CLR 默认码终止，
     /// 想让人看见的那句话反而永远打不出来。

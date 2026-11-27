@@ -88,6 +88,12 @@ internal static class Program
         int timerRecoveryLimit = 1_000_000;
         int outboxRecoveryLimit = 100_000;
         int leaseTtlSeconds = 15;
+        // 用「参数出现过」而不是「值不等于 15」判断用户有没有显式给：后者在显式传 `--lease-ttl 15`
+        // 时静默，且一旦有人改默认值就会把判断反向。
+        bool leaseTtlGiven = Array.IndexOf(args, "--lease-ttl") >= 0;
+        // 续租用 PeriodicTimer，它的周期有表示上界；这里给一个远低于上界的天花板，
+        // 目的是把「手误多打几个 0」变成一句参数错误，而不是启动路径上的 ArgumentOutOfRangeException。
+        const int MaxLeaseTtlSeconds = 3600;
         // 纯开关不能放在按「下一个参数」推进的循环里：落在最后一个位置就永远读不到（读到它时循环已结束）。
         bool leaseDisabled = Array.IndexOf(args, "--no-lease") >= 0;
         string? mysqlProbe = null;
@@ -135,7 +141,16 @@ internal static class Program
             if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
             if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = PositiveLimit("--timer-recovery-limit", args[i + 1]);
             if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = PositiveLimit("--outbox-recovery-limit", args[i + 1]);
-            if (args[i] == "--lease-ttl") leaseTtlSeconds = PositiveLimit("--lease-ttl", args[i + 1]);
+            if (args[i] == "--lease-ttl")
+            {
+                leaseTtlSeconds = PositiveLimit("--lease-ttl", args[i + 1]);
+                // 上界不是为了拦运维，是为了别让一个手误变成 exit 134：续租用 PeriodicTimer，
+                // 周期越界时它在启动路径上同步抛 ArgumentOutOfRangeException，而那不是参数错误形态。
+                if (leaseTtlSeconds > MaxLeaseTtlSeconds)
+                    throw new ArgumentException(
+                        $"--lease-ttl 最长 {MaxLeaseTtlSeconds} 秒（{leaseTtlSeconds} 会超出计时器的表示范围）",
+                        nameof(args));
+            }
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -593,7 +608,7 @@ internal static class Program
             Console.WriteLine(
                 $"[placement] node={Topology.LocalNode}，拓扑里只有 1 个节点：本进程负责全部 kind 与全部 uid，"
                 + "不需要归属租约");
-            if (leaseTtlSeconds != 15)
+            if (leaseTtlGiven)
                 Console.WriteLine(
                     $"[lease] --lease-ttl {leaseTtlSeconds} 被忽略：单节点部署没有租约（TTL 只对多节点有意义）");
         }
@@ -948,7 +963,8 @@ internal static class Program
                     new("lease", lease is null
                         ? (Topology.Nodes.Length > 1 ? "off" : "not-required")
                         : $"held={lease.IsHeld} term={lease.Term} holder={lease.Holder} "
-                          + $"renewFailures={lease.RenewFailures} releaseFailures={lease.ReleaseFailures}"),
+                          + $"renewFailures={lease.RenewFailures} releaseFailures={lease.ReleaseFailures} "
+                          + $"logFailures={lease.LogFailures}"),
                     // 别在这里放密钥：ConfigProbe.Redact 会打掉名字里带 conn/secret/password 的键，
                     // 但「靠别人的过滤器保护自己」不该是默认姿势。
                     // 连接串键名里带 conn，会被 ConfigProbe.Redact 打成 ***：
