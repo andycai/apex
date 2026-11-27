@@ -96,6 +96,7 @@ public static partial class SelfTestSuite
         CheckEq("[0] ResponseOf(C2G_LoginRequest)", MsgMeta.ResponseOf(MsgIds.C2G_LoginRequest), MsgIds.G2C_LoginResponse);
         CheckEq("[0] KindOf(ChatPush)", MsgMeta.KindOf(MsgIds.ChatPush), MessageKind.Push);
         CheckEq("[0] KindOf(BroadcastNotify)", MsgMeta.KindOf(MsgIds.BroadcastNotify), MessageKind.Notify);
+        CheckEq("[0] KindOf(G2C_RedirectPush)", MsgMeta.KindOf(MsgIds.G2C_RedirectPush), MessageKind.Notify);
     }
 
     /// <summary>三个 --*-only 入口的共同实现：跑单条用例后按失败数退出。</summary>

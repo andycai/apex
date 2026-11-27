@@ -26,7 +26,7 @@ namespace Apex.Routing;
 public readonly record struct RedirectTarget(string Node, string? Host = null, int Port = 0)
 {
     /// <summary>是否有可直接连接的地址。没有时客户端只能退回「回登录页重来」。</summary>
-    public bool HasAddress => !string.IsNullOrEmpty(Host) && Port > 0;
+    public bool HasAddress => !string.IsNullOrEmpty(Host) && Port is > 0 and <= 65535;
 
     /// <summary>给人看的形状：有地址时带地址，没有时只有节点名。</summary>
     public override string ToString() =>

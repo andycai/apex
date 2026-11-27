@@ -33,6 +33,9 @@ public static class SelfTestRedirect
         await NoAddressAsync().ConfigureAwait(false);
         await BrokenNoticeAsync().ConfigureAwait(false);
         await BrokenResolveAsync().ConfigureAwait(false);
+        await ForwardFailureAsync().ConfigureAwait(false);
+        await ResolveOnlyAsync().ConfigureAwait(false);
+        PortBoundAsync();
     }
 
     /// <summary>没配钩子：仍然只有那句文本，且前端不会凭空多出一帧。</summary>
@@ -211,6 +214,79 @@ public static class SelfTestRedirect
             $"（notice={string.Join(" | ", notices)}）");
     }
 
+    /// <summary>只配解析、不配推送：421 带地址，但不发帧（两个钩子是独立的）。</summary>
+    private static async Task ResolveOnlyAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var (host, port) = await StartAsync(
+                uid,
+                resolve: node => new RedirectTarget(node, PeerHost, PeerPort),
+                notice: null)
+            .ConfigureAwait(false);
+        await using var _scope = host;
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 8, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 只配解析时第一帧就是拒绝（不发帧）", frame.IsError && frame.RequestId == 8,
+            $"(error={frame.IsError}, req={frame.RequestId})");
+        Check("[114] 只配解析时 421 文案也带地址（两个钩子互不依赖）",
+            error.Message.Contains("node-a（10.0.0.1:7101）", StringComparison.Ordinal), $"（实际「{error.Message}」）");
+    }
+
+    /// <summary>配了转发器的部署：转发失败的 503 也得告诉客户端去哪儿。</summary>
+    private static async Task ForwardFailureAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        await using var host = new ServerHost(transport, new ServerOptions
+        {
+            RequireAuthentication = false,
+            NodeId = Self,
+            ClusterNodes = Nodes,
+            Forwarder = new FailingForwarder(),
+            ResolveRedirect = node => new RedirectTarget(node, PeerHost, PeerPort),
+            RedirectNotice = target => new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
+                new G2C_RedirectPush
+                {
+                    Node = target.Node,
+                    Host = target.Host ?? string.Empty,
+                    Port = (uint)Math.Max(0, target.Port),
+                }.ToByteArray()),
+        });
+        host.Error += ex => Console.WriteLine($"   (server error) {ex.Message}");
+        host.Serializers.RegisterAll();
+        host.Router.Register(MsgIds.AddCoinsReq, new LoginHandler(host, uid), MsgIds.AddCoinsRes);
+        await host.StartAsync().ConfigureAwait(false);
+        using var client = new FrameClient(transport.BoundPort);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 7, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        var redirect = await client.ReadAsync().ConfigureAwait(false);
+        Check("[114] 转发失败的 503 之前也推了目标（503 的文案正是「重连到其它节点」）",
+            redirect.MsgId == MsgIds.G2C_RedirectPush, $"(msgId={redirect.MsgId})");
+
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 转发失败仍然是 503，没有被重定向顶掉",
+            error.Code == ErrorCodes.Unavailable, $"(code={error.Code})");
+    }
+
+    /// <summary>端口上界与「有地址」的判定：越界端口不许被当成可连地址。</summary>
+    private static void PortBoundAsync()
+    {
+        Check("[114] 端口越界不算有地址（70000 推给客户端只会让它连一个不存在的端口）",
+            !new RedirectTarget("node-a", PeerHost, 70000).HasAddress);
+        Check("[114] 没有 host 时不算有地址", !new RedirectTarget("node-a").HasAddress);
+        Check("[114] 正常端口才算有地址", new RedirectTarget("node-a", PeerHost, PeerPort).HasAddress);
+    }
+
     /// <summary>找第一个归 node-a 的 uid：环是算出来的，不写死。</summary>
     private static long UidOwnedBy(string node)
     {
@@ -227,6 +303,14 @@ public static class SelfTestRedirect
             .ConfigureAwait(false);
         var reply = await client.ReadAsync().ConfigureAwait(false);
         Check("[114] 登录成功（后续请求才会撞归属闸）", !reply.IsError, $"(msgId={reply.MsgId})");
+    }
+
+    private sealed class FailingForwarder : Apex.Distribution.ICrossServerForwarder
+    {
+        public Task<Apex.Distribution.ForwardedReply> ForwardAsync(
+            string targetNode, int msgId, long idemToken, ReadOnlyMemory<byte> payload, long uid,
+            CancellationToken ct)
+            => Task.FromResult(Apex.Distribution.ForwardedReply.Failure("对端在超时内没有应答"));
     }
 
     private sealed class LoginHandler : MessageHandlerBase<AddCoinsReq>

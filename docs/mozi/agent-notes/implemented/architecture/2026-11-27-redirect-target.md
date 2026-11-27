@@ -18,7 +18,8 @@ Status: implemented
 - `ResolveRedirect`：`Func<string, RedirectTarget?>?`，节点名 → `RedirectTarget(Node, Host?, Port)`
   （`src/Apex.Core/Routing/RedirectTarget.cs`）。没配、或返回 null，退化成「只知道节点名」。
 - `RedirectNotice`：`Func<RedirectTarget, Frame>?`，把目标变成一帧。**null = 不发这一帧**，
-  与改动前逐字节一致。
+  但**不等于与改动前逐字节一致**：421 的文本用的是 `RedirectTarget.ToString()`，只要配了
+  `ResolveRedirect` 且解析出地址，文本就会带地址。逐字节一致的条件是「两个钩子都不配」或「解析不出地址」。
 
 拒绝路径的顺序固定为：**先推重定向帧，再回 421**。
 
@@ -58,6 +59,8 @@ Status: implemented
   单机部署、未配钩子的部署行为完全不变。
 - `--node-address 节点名=主机:端口` 可重复；格式错是 `[args]` + exit 2，不是栈。
 - 只有 RPC 分支会推；单向帧仍然只记一行 `Notice`（与改动前一致）。
+- **转发失败的 503 也推**（`_forwarder` 非空时的失败分支）：那条 503 的文案正是「请重连到其它节点」，
+  不说去哪儿等于让客户端再猜一次。
 - 只有配了 `RedirectNotice` 的宿主才推；示例宿主无条件配了，所以「有没有 `--node-address`」只影响
   `host` 是否为空，不影响推不推。
 - 仍然没做的：客户端侧接线（本仓库只负责推出去）；客户端拿到目标后「带着会话续连」的握手（当前是重新登录）；

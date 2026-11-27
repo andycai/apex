@@ -215,8 +215,13 @@ internal static class Program
             string node = text[..eq];
             string host = text[(eq + 1)..colon];
             // IPv6 字面量习惯写成 [::1]：剥掉方括号再存，别把括号推给客户端。
-            if (host.Length > 2 && host[0] == '[' && host[^1] == ']')
+            if (host.Length >= 2 && host[0] == '[' && host[^1] == ']')
                 host = host[1..^1];
+            // 主机名以冒号结尾说明这个「地址」没写端口（`n=fe80::1` 会被 LastIndexOf
+            // 切成 host="fe80:"、port=1）：静默猜一个端口比报错危险得多。
+            if (host.EndsWith(':'))
+                throw new ArgumentException(
+                    $"--node-address 缺端口，IPv6 要写成 节点名=[地址]:端口：{text}", nameof(args));
             if (host.Length == 0)
                 throw new ArgumentException($"--node-address 缺主机名：{text}", nameof(args));
             if (!int.TryParse(text[(colon + 1)..], out int port) || port <= 0 || port > 65535)

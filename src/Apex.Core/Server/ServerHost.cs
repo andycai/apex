@@ -197,7 +197,11 @@ public sealed class ServerOptions
     /// 等于让旧客户端把二进制当人话显示。新增一条号表里的推送则天然向后兼容——
     /// 旧客户端不认识这个号，丢掉就是了，421 照样到达。
     /// </para>
-    /// <para>null = 不发这一帧，只回 421 文本（改动前的行为）。</para>
+    /// <para>
+    /// null = 不发这一帧。<b>但不等于「与改动前逐字节一致」</b>：只要宿主还配了
+    /// <see cref="ResolveRedirect"/>，421 的文本就会带上地址。真正的「逐字节一致」条件是
+    /// 两个钩子都不配、或解析不出地址。
+    /// </para>
     /// </summary>
     public Func<RedirectTarget, Frame>? RedirectNotice { get; init; }
 
@@ -1282,6 +1286,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     }
 
                     _metrics.ForwardFailed();
+                    // 转发失败正是客户端最需要知道「该去哪儿」的时刻：503 的文案让它
+                    // 「重连到其它节点」，却不说其它节点在哪。这里与 421 走同一套推送。
+                    await SendRedirectAsync(session, Target(owner)).ConfigureAwait(false);
                     await session.ReplyErrorAsync(
                             inbound.RequestId, ErrorCodes.Unavailable,
                             $"该玩家归节点 {owner}，转发失败：{forwarded.Error}")
