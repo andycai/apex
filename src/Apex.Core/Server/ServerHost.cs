@@ -1015,8 +1015,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         {
             return _options.ResolveRedirect?.Invoke(name) ?? new RedirectTarget(name);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
+            // 不豁免 OperationCanceledException：解析钩子（查服务发现之类）在 token 已取消时
+            // 抛的是 TaskCanceledException，那是 OCE 的子类，放过它就会让整条归属闸静默跳过，
+            // 客户端连 421 都收不到。这两处都没有调用方的 ct 需要向上传播。
             // Notice 的订阅者（日志）自己抛也不能改写拒绝语义：这条 421 是客户端唯一能据此
             // 重连的信号，而日志失败只是日志失败。
             try { Notice?.Invoke($"解析节点「{name}」的地址失败：{ex.Message}（退回只报节点名）"); }
@@ -1037,7 +1040,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         {
             await session.SendFrameAsync(notice(target)).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             try { Notice?.Invoke($"连接 {session.Id} 的重定向通知没发出去：{ex.Message}（421 照发）"); }
             catch { /* 观测失败不影响拒绝 */ }

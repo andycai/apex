@@ -33,6 +33,7 @@ public static class SelfTestRedirect
         await NoAddressAsync().ConfigureAwait(false);
         await BrokenNoticeAsync().ConfigureAwait(false);
         await BrokenResolveAsync().ConfigureAwait(false);
+        await CanceledResolveAsync().ConfigureAwait(false);
         await ForwardFailureAsync().ConfigureAwait(false);
         await ResolveOnlyAsync().ConfigureAwait(false);
         await NonRpcDoesNotPushAsync().ConfigureAwait(false);
@@ -243,6 +244,14 @@ public static class SelfTestRedirect
         await LoginAsync(client).ConfigureAwait(false);
 
         // 三条没有请求号的单向帧：都撞归属闸，按承诺只记账、不推送。
+        int rejected = 0;
+        int otherNotices = 0;
+        host.Notice += line =>
+        {
+            if (line.Contains("被拒", StringComparison.Ordinal) && line.Contains("uid=", StringComparison.Ordinal))
+                rejected++;
+            else otherNotices++;
+        };
         for (int i = 0; i < 3; i++)
             await client.SendAsync(
                     FrameCodec.ToArray(new Frame(FrameFlags.Notify, 71, 0, Array.Empty<byte>())))
@@ -259,6 +268,9 @@ public static class SelfTestRedirect
         Check("[114] 单向帧仍然被拒绝（只是不走推送）",
             frame.IsError && ErrorPayload.Decode(frame.Payload.Span).Code == ErrorCodes.WrongNode,
             $"(error={frame.IsError})");
+        // 上面那条看的是 RPC 的 421；三条单向帧是否真的进了归属闸，只能看服务端留下的记录。
+        Check("[114] 三条单向帧都进了归属闸（各自留了一行被拒记录）", rejected == 3,
+            $"（实际 {rejected} 条，另有 {otherNotices} 条其它记录）");
     }
 
     /// <summary>只配解析、不配推送：421 带地址，但不发帧（两个钩子是独立的）。</summary>
@@ -283,6 +295,31 @@ public static class SelfTestRedirect
             $"(error={frame.IsError}, req={frame.RequestId})");
         Check("[114] 只配解析时 421 文案也带地址（两个钩子互不依赖）",
             error.Message.Contains("node-a（10.0.0.1:7101）", StringComparison.Ordinal), $"（实际「{error.Message}」）");
+    }
+
+    /// <summary>解析钩子抛的是 TaskCanceledException（OCE 子类）时，421 也必须照发。</summary>
+    private static async Task CanceledResolveAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        // 不配推送钩子：这样流里只有那一条 421，读到的第一帧就是它。
+        var (engine, port) = await StartAsync(
+                uid,
+                resolve: _ => throw new TaskCanceledException("模拟：服务发现调用被取消"),
+                notice: null)
+            .ConfigureAwait(false);
+        await using var _scope = engine;
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 10, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 解析钩子抛取消类异常时仍然回 421（不豁免 OperationCanceledException）",
+            error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
+        Check("[114] 取消类异常下文案退回只有节点名",
+            error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）");
     }
 
     /// <summary>配了转发器的部署：转发失败的 503 也得告诉客户端去哪儿。</summary>

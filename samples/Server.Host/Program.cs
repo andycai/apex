@@ -204,8 +204,13 @@ internal static class Program
 
         // 上面的循环读不到「孤立的 --node-address」（它没有下一个参数可读）：不报错的话，
         // 结果就是「没有地址表」，客户端只收到 host 为空的推送，运维侧一点信号都没有。
-        if (Array.IndexOf(args, "--node-address") >= 0 && nodeAddresses.Count == 0)
-            throw new ArgumentException("--node-address 缺少值：要写成 节点名=主机:端口", nameof(args));
+        // 按**出现次数**比，不是「有没有条目」：`--node-address n1=… --node-address`（末尾那个
+        // 孤立）时循环看不到最后一项，而「已有条目」会让「一条都没有」的兜底失效。
+        int addressArgs = Array.FindAll(args, a => a == "--node-address").Length;
+        if (addressArgs != nodeAddresses.Count)
+            throw new ArgumentException(
+                $"--node-address 缺少值：出现了 {addressArgs} 次但只读到 {nodeAddresses.Count} 条，要写成 节点名=主机:端口",
+                nameof(args));
 
         // --node-address node-2=10.0.0.2:7102
         // 写成一句参数错误而不是 FormatException：这是运维手敲的东西，
@@ -217,8 +222,10 @@ internal static class Program
             if (eq <= 0 || colon <= eq + 1)
                 throw new ArgumentException(
                     $"--node-address 要写成 节点名=主机:端口（例如 node-2=10.0.0.2:7102）：{text}", nameof(args));
-            string node = text[..eq];
-            string host = text[(eq + 1)..colon];
+            // 去空白：`--node-address " node-1=10.0.0.1:7101"` 存成 " node-1" 会让它永远拼不上
+            // 拓扑里的节点名，表现为「配了却拿不到地址」——又是一种没有信号的失败。
+            string node = text[..eq].Trim();
+            string host = text[(eq + 1)..colon].Trim();
             // IPv6 字面量习惯写成 [::1]：剥掉方括号再存，别把括号推给客户端。
             if (host.Length >= 2 && host[0] == '[' && host[^1] == ']')
                 host = host[1..^1];
@@ -227,6 +234,8 @@ internal static class Program
             if (host.EndsWith(':'))
                 throw new ArgumentException(
                     $"--node-address 缺端口，IPv6 要写成 节点名=[地址]:端口：{text}", nameof(args));
+            if (node.Length == 0)
+                throw new ArgumentException($"--node-address 缺节点名：{text}", nameof(args));
             if (host.Length == 0)
                 throw new ArgumentException($"--node-address 缺主机名：{text}", nameof(args));
             if (!int.TryParse(text[(colon + 1)..], out int port) || port <= 0 || port > 65535)
@@ -734,6 +743,13 @@ internal static class Program
                     Port = (uint)Math.Max(0, target.Port),
                 }.ToByteArray()),
         };
+        // 地址表要打出来：`--node-address` 拼错/多空格/漏写的表现都是「配了却拿不到地址」，
+        // 而这条日志是唯一能在启动时看出「表里到底有什么」的地方。
+        Console.WriteLine(nodeAddresses.Count == 0
+            ? "[redirect] 没有 --node-address：421 只推节点名，客户端需要自己的寻址方式"
+            : $"[redirect] 节点地址表：{string.Join("、", nodeAddresses.Select(kv => $"{kv.Key}={kv.Value.Host}:{kv.Value.Port}"))}"
+              + "（表里没有的节点只推节点名）");
+
         var server = new ServerHost(transport, options);
 
         // 租约必须在恢复之前拿到：恢复会把「归本节点」的定时器与 outbox 装进来，

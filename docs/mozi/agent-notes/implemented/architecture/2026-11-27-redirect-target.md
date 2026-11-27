@@ -51,6 +51,19 @@ Status: implemented
   而重定向恰恰发生在那之后。
 - **让拓扑表自带地址**：把部署事实混进编译期数据，换机器要重新生成代码。
 
+## 号表与游戏仓的关系（实测）
+
+`G2C_RedirectPush = 18023` 在本仓是 Demo 段（18000–18999）的下一个空号，契约校验器能过
+（`kind: notify` 在 `VALID_KINDS` 内、无 `resp`、不在 `GAME_OWNED_IDS` 里）。
+
+但**本仓的 Demo 号表和游戏仓 `next` 的表本来就重叠**：`next/UnityProject/Assets/Proto/msg_id.json`
+的 18001–18004 与 18101 是 Setting 系列，而本仓 18001–18004 是 `ChatPush`/`GetProfile*`/`AddCoins*`
+（实测 `号码撞车: [18001, 18002, 18003, 18004]`）。`tools/check_contract.py` 只对
+`GAME_OWNED_IDS` 里的三个号做跨仓比对，所以这类整体重叠它**看不见**——模板 Demo 表与游戏号表
+各归各的约定，不是本次引入的问题。
+
+落地提醒：游戏项目要发这条推送时，号要从**游戏自己的**号表里挑空号，别照抄 18023。
+
 ## 后果
 
 - 新增一条客户端可见的推送号（`G2C_RedirectPush` = 18023，`kind: notify`），`proto/msg_id.json`
