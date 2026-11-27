@@ -1017,7 +1017,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Notice?.Invoke($"解析节点「{name}」的地址失败：{ex.Message}（退回只报节点名）");
+            // Notice 的订阅者（日志）自己抛也不能改写拒绝语义：这条 421 是客户端唯一能据此
+            // 重连的信号，而日志失败只是日志失败。
+            try { Notice?.Invoke($"解析节点「{name}」的地址失败：{ex.Message}（退回只报节点名）"); }
+            catch { /* 观测失败不影响拒绝 */ }
             return new RedirectTarget(name);
         }
     }
@@ -1036,7 +1039,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Notice?.Invoke($"连接 {session.Id} 的重定向通知没发出去：{ex.Message}（421 照发）");
+            try { Notice?.Invoke($"连接 {session.Id} 的重定向通知没发出去：{ex.Message}（421 照发）"); }
+            catch { /* 观测失败不影响拒绝 */ }
         }
     }
 

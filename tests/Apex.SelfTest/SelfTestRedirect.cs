@@ -35,6 +35,7 @@ public static class SelfTestRedirect
         await BrokenResolveAsync().ConfigureAwait(false);
         await ForwardFailureAsync().ConfigureAwait(false);
         await ResolveOnlyAsync().ConfigureAwait(false);
+        await NonRpcDoesNotPushAsync().ConfigureAwait(false);
         PortBoundAsync();
     }
 
@@ -212,6 +213,52 @@ public static class SelfTestRedirect
         Check("[114] 解析失败在服务端留下可见的一行",
             notices.Any(n => n.Contains("解析节点", StringComparison.Ordinal)),
             $"（notice={string.Join(" | ", notices)}）");
+    }
+
+    /// <summary>
+    /// 单向帧不推：一条停在错误节点上的连接，每发一条单向帧就多收一帧推送，
+    /// 出站缓冲会被自己的错误放大。用**计数**判，不靠超时。
+    /// </summary>
+    private static async Task NonRpcDoesNotPushAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        int pushes = 0;
+        var (host, port) = await StartAsync(
+                uid,
+                resolve: node => new RedirectTarget(node, PeerHost, PeerPort),
+                notice: target =>
+                {
+                    pushes++;
+                    return new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
+                        new G2C_RedirectPush
+                        {
+                            Node = target.Node ?? string.Empty,
+                            Host = target.Host ?? string.Empty,
+                            Port = (uint)Math.Max(0, target.Port),
+                        }.ToByteArray());
+                })
+            .ConfigureAwait(false);
+        await using var _scope = host;
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        // 三条没有请求号的单向帧：都撞归属闸，按承诺只记账、不推送。
+        for (int i = 0; i < 3; i++)
+            await client.SendAsync(
+                    FrameCodec.ToArray(new Frame(FrameFlags.Notify, 71, 0, Array.Empty<byte>())))
+                .ConfigureAwait(false);
+
+        // 最后一条是 RPC：TCP 有序，它被处理时前三条一定已经处理完了。
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 9, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+        var push = await client.ReadAsync().ConfigureAwait(false);
+        Check("[114] 只有 RPC 才推：三条单向帧之后第一帧推送来自那条 RPC",
+            push.MsgId == MsgIds.G2C_RedirectPush, $"(msgId={push.MsgId})");
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        Check("[114] 单向帧不产生额外推送（推送数等于 RPC 数）", pushes == 1, $"（实际 {pushes} 次）");
+        Check("[114] 单向帧仍然被拒绝（只是不走推送）",
+            frame.IsError && ErrorPayload.Decode(frame.Payload.Span).Code == ErrorCodes.WrongNode,
+            $"(error={frame.IsError})");
     }
 
     /// <summary>只配解析、不配推送：421 带地址，但不发帧（两个钩子是独立的）。</summary>

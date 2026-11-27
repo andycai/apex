@@ -202,6 +202,11 @@ internal static class Program
                 ? value
                 : throw new ArgumentException($"{name} 需要正整数：{text}", nameof(args));
 
+        // 上面的循环读不到「孤立的 --node-address」（它没有下一个参数可读）：不报错的话，
+        // 结果就是「没有地址表」，客户端只收到 host 为空的推送，运维侧一点信号都没有。
+        if (Array.IndexOf(args, "--node-address") >= 0 && nodeAddresses.Count == 0)
+            throw new ArgumentException("--node-address 缺少值：要写成 节点名=主机:端口", nameof(args));
+
         // --node-address node-2=10.0.0.2:7102
         // 写成一句参数错误而不是 FormatException：这是运维手敲的东西，
         // 打错一个字符不该看到栈。

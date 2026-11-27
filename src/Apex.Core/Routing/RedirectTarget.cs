@@ -23,12 +23,23 @@ namespace Apex.Routing;
 /// 把它塞进重定向消息只会给将来的人一个错误暗示：以为客户端能据此判断谁是正统。
 /// </para>
 /// </summary>
-public readonly record struct RedirectTarget(string Node, string? Host = null, int Port = 0)
+public readonly record struct RedirectTarget(string? Node, string? Host = null, int Port = 0)
 {
     /// <summary>是否有可直接连接的地址。没有时客户端只能退回「回登录页重来」。</summary>
     public bool HasAddress => !string.IsNullOrEmpty(Host) && Port is > 0 and <= 65535;
 
-    /// <summary>给人看的形状：有地址时带地址，没有时只有节点名。</summary>
-    public override string ToString() =>
-        HasAddress ? $"{Node}（{Host}:{Port}）" : Node;
+    /// <summary>
+    /// 给人看的形状：有地址时带地址，没有时只有节点名。
+    /// IPv6 要补回方括号——`node-1（::1:7101）` 分不清端口从哪开始，而这句话是给人照着连的。
+    /// <see cref="Node"/> 是可空的（record struct 总有 `default`）：宿主漏填时退化成空节点名，
+    /// 而不是在拼字符串时抛 `NullReferenceException`。
+    /// </summary>
+    public override string ToString()
+    {
+        var name = Node ?? string.Empty;
+        if (!HasAddress) return name;
+        var host = Host!;
+        if (host.Contains(':') && !host.StartsWith('[')) host = $"[{host}]";
+        return $"{name}（{host}:{Port}）";
+    }
 }
