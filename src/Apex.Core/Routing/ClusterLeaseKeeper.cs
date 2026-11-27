@@ -167,6 +167,9 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
 
     public string? LostReason => Volatile.Read(ref _lostReason);
 
+    /// <summary>日志 sink 抛异常的次数（只说明观测管道有问题，与租约状态无关）。</summary>
+    public long LogFailures => Interlocked.Read(ref _logFailures);
+
     /// <summary>续租尝试次数与失败次数，作为单调指标暴露给探针。</summary>
     public long RenewAttempts => Interlocked.Read(ref _renewAttempts);
 
@@ -179,6 +182,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     public long ReleaseFailures => Interlocked.Read(ref _releaseFailures);
 
     private long _renewAttempts;
+    private long _logFailures;
     private long _renewFailures;
     private long _releaseFailures;
 
@@ -501,10 +505,31 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                     // 「版本冲突」不等于「被接手」：写生效了但响应超时，本地没有 Adopt，
                     // 库里那份其实还写着我们自己的 holder（holder 带随机尾巴，判等是精确的）。
                     // 这种情形直接退出 3，等于让一个健康节点自己下线、还让编排以为发生了劫持。
-                    var current = await _store.LoadAsync(KeyOf(_nodeId), CancellationToken.None)
-                        .ConfigureAwait(false);
-                    if (current is not null
-                        && string.Equals(current.Value.State.Holder, _holder, StringComparison.Ordinal))
+                    // 读回这次探测自己要有保护：它就落在 catch 块里，抛出去不会回流到兄弟 catch，
+                    // 而是直接离开循环 —— 一次网络抖动就能把健康节点打成「失去归属」并让宿主 exit 3，
+                    // 正好违反「存储抖动与被抢不是一回事」这条契约。
+                    // 令牌名义上也用独立的一个：停机令牌会把读回打断成「取消」，把原因污染成「被取消」；
+                    // 但它必须有上界，否则卡住的存储会让停机无限等下去。
+                    StateEnvelope<LeaseState>? current;
+                    try
+                    {
+                        using var probe = new CancellationTokenSource(_renewEvery);
+                        current = await _store.LoadAsync(KeyOf(_nodeId), probe.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception probeEx)
+                    {
+                        SafeLog($"[lease] 节点「{_nodeId}」续租冲突后读回失败，按本轮失败处理（下个周期再试）：{probeEx.Message}");
+                        continue;
+                    }
+
+                    if (current is null)
+                    {
+                        // 记录被清空/集合被重建，与「被另一个进程接手」是两种事实，排查方向正好相反。
+                        Lose($"节点「{_nodeId}」的租约记录已不存在（被清理或集合被重建），本进程不再有权服务它的玩家");
+                        return;
+                    }
+
+                    if (string.Equals(current.Value.State.Holder, _holder, StringComparison.Ordinal))
                     {
                         Adopt(current.Value.State.Term, current.Value.Version, current.Value.State.ExpiresAtUtc);
                         SafeLog($"[lease] 节点「{_nodeId}」的续租响应超时但写已生效，读回后继续（term={Term}）");
@@ -573,7 +598,9 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
         }
         catch (Exception)
         {
-            Interlocked.Increment(ref _renewFailures);
+            // 单独记一笔：RenewFailures 是「续租失败」这个事实的探针指标，
+            // 把「日志管道坏了」也记进去，一个续租全成功的节点会让它一直涨（而且测试用它当信号）。
+            Interlocked.Increment(ref _logFailures);
         }
     }
 

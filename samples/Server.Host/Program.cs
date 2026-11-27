@@ -971,7 +971,9 @@ internal static class Program
                 // 所以在订阅之后立刻对一次账。
                 if (!lease.IsHeld)
                     gameHost.RequestShutdown(
-                        $"启动时已经不持有归属租约（{lease.LostReason ?? "原因未知"}）", HostExitCodes.LeaseLost);
+                        $"启动时已经不持有归属租约（{lease.LostReason ?? "续租循环还没给出原因，可能刚到到期时刻"}"
+                        + $"，term={lease.Term}，到期 {lease.ExpiresAtUtc:HH:mm:ss}，续租尝试 {lease.RenewAttempts} 次）",
+                        HostExitCodes.LeaseLost);
             }
             int exitCode = await gameHost.RunUntilShutdownAsync().ConfigureAwait(false);
             // 先停推（还没人对着一张即将消失的表做决定），再断链，最后关监听：

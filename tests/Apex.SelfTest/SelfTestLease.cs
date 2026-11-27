@@ -74,8 +74,15 @@ public static class SelfTestLease
     {
         public int Armed;
 
+        /// <summary>读回也失败（存储整体在抖）：这时不能判成「被接手」。</summary>
+        public int BreakReadBack;
+
         public Task<StateEnvelope<LeaseState>?> LoadAsync(StateKey key, CancellationToken ct)
-            => inner.LoadAsync(key, ct);
+        {
+            if (Volatile.Read(ref BreakReadBack) == 1)
+                throw new InvalidOperationException("模拟：读回也超时（存储整体在抖）");
+            return inner.LoadAsync(key, ct);
+        }
 
         public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
         {
@@ -339,6 +346,23 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 假冲突之后还能接着续租（读回了自己的记录）",
             await WaitUntilAsync(() => survivor.RenewAttempts > 2, TimeSpan.FromSeconds(3)).ConfigureAwait(false)
             && survivor.IsHeld);
+
+        // ── 7h) 冲突之后连读回都失败：按本轮失败处理，不能把健康节点打成失去归属 ──
+        var shakyInner = new InMemoryStateRepository<LeaseState>();
+        var shaky = new ConflictOnceStore(shakyInner);
+        var shakyClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var shaker = new ClusterLeaseKeeper(
+            shaky, "node-3d", "host-l:12", TimeSpan.FromSeconds(30), shakyClock,
+            renewEvery: TimeSpan.FromSeconds(1));
+        await shaker.StartAsync().ConfigureAwait(false);
+        shaky.Armed = 1;
+        Volatile.Write(ref shaky.BreakReadBack, 1);
+        shakyClock.Advance(TimeSpan.FromMilliseconds(1200));
+        SelfTestSuite.Check("[109] 冲突后读回也失败时，仍算持有（存储抖动不等于被接手）",
+            await WaitUntilAsync(() => shaker.RenewFailures > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false)
+            && shaker.IsHeld,
+            $"（失败 {shaker.RenewFailures} 次，held={shaker.IsHeld}，原因 {shaker.LostReason}）");
+        Volatile.Write(ref shaky.BreakReadBack, 0);
 
         // ── 7b) 失去归属要能被外部听见：宿主靠它让进程退出，而不是继续回 503 ──
         // 用一个全新的 keeper：上面那个已经失去过归属了，拿它测「恰好一次」只会测到「早就发过了」。
