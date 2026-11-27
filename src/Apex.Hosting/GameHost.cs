@@ -21,6 +21,7 @@ public sealed class GameHost
     private readonly CancellationTokenSource _stop = new();
     private string _reason = "外部请求";
     private int _requested;
+    private int _exitCode = HostExitCodes.Ok;
 
     public GameHost(ServerHost server, HostOptions? options = null)
     {
@@ -38,10 +39,11 @@ public sealed class GameHost
     /// 请求停机。<paramref name="reason"/> 只进日志，用来区分 SIGTERM / SIGINT / 管理指令——
     /// 「谁让它停的」是事后排查的第一个问题。
     /// </summary>
-    public void RequestShutdown(string reason)
+    public void RequestShutdown(string reason, int exitCode = HostExitCodes.Ok)
     {
         // 连按两次 Ctrl-C、信号与健康检查同时触发都很常见：摘流只该发生一次。
         if (Interlocked.Exchange(ref _requested, 1) == 1) return;
+        Volatile.Write(ref _exitCode, exitCode);
         Volatile.Write(ref _reason, reason);
         try { _stop.Cancel(); }
         catch (ObjectDisposedException) { }
@@ -83,13 +85,20 @@ public sealed class GameHost
         {
             await _server.StopAsync().ConfigureAwait(false);
             _options.Log("[host] 排空完成");
-            return HostExitCodes.Ok;
+            // 排空走完，但「为什么停」决定了这次退出算不算成功：失去归属租约不是重启，
+            // 把一个被接管的进程报成 0 会让编排按正常节奏再拉一次，然后立刻被顶回去。
+            return Volatile.Read(ref _exitCode);
         }
         catch (TimeoutException)
         {
             // 排空是有界的：超时不是「再等一会儿」，是有在途写入没落库。
             // 退出码必须让编排看得见，否则滚动重启会在丢数据的同时报成功。
-            _options.Log($"[host] 排空超时：仍有在途写入未完成（在线 {_server.Snapshot().Connections} 条）");
+            // 超时会盖掉「为什么停」的退出码（例如失去归属的 3）：两个信号都重要，
+            // 但「有在途写入没落库」是更需要立刻处理的那个。日志里两个都写出来，别让 3 悄悄消失。
+            Volatile.Write(ref _exitCode, HostExitCodes.DrainTimeout);
+            _options.Log(
+                $"[host] 排空超时：仍有在途写入未完成（在线 {_server.Snapshot().Connections} 条），"
+                + $"退出码按超时算（{HostExitCodes.DrainTimeout}），停机原因是 {Volatile.Read(ref _reason)}");
             return HostExitCodes.DrainTimeout;
         }
     }

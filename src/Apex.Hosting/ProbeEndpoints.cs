@@ -32,6 +32,16 @@ public sealed class HealthOptions
     public Action<string> Log { get; init; } = Console.WriteLine;
 
     /// <summary>
+    /// 「这台机器现在不该接流量」的额外判据，除了 <c>IsDraining</c> 之外。
+    /// <para>
+    /// 存在的理由很具体：失去归属租约的节点仍然活着，会回 503 但**不会**自己从负载均衡里消失——
+    /// 只有 <c>/healthz</c> 的状态码变了，LB 才会把它摘掉。少了这个钩子，
+    /// 「关闸」只挡住请求，不挡住新连接的分配。
+    /// </para>
+    /// </summary>
+    public Func<bool>? Unready { get; init; }
+
+    /// <summary>
     /// 指标收集器。给了就额外开 <c>/metrics</c>；不给就只有 <c>/healthz</c>。
     /// 分开是因为两者的消费者不同：<c>/healthz</c> 给负载均衡（每秒可能数十次），
     /// <c>/metrics</c> 给人（偶尔 curl 一次），后者的计算量不该压在前者身上。
@@ -151,6 +161,8 @@ public static class HealthProbe
                 // 摘流中必须在响应上看得见：负载均衡看的是状态码，人看的是 draining 字段。
                 // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
                 bool draining = host.IsDraining;
+                // 摘流与「不健康」对 LB 是同一件事：都不是 200。人的区分留在 body 里。
+                bool unready = IsUnready(draining, opts.Unready);
                 // 同一个 /metrics 出两种形态：抓取端要文本，人和脚本要 JSON。
                 // 用内容协商而不是两个路径——两个路径就是两份真相，加一个字段要改两处。
                 bool prometheus = metricsPath && WantsPrometheus(
@@ -160,7 +172,7 @@ public static class HealthProbe
                     : actorsPath
                     ? ActorsJson(opts.Actors!(Limit(ctx.Request.Url?.Query)))
                     : healthPath
-                    ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke())
+                    ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke(), unready)
                     : metricsPath
                         ? prometheus
                             ? PrometheusText.Write(opts.Metrics!.Snapshot(), host.Snapshot())
@@ -169,7 +181,9 @@ public static class HealthProbe
                 var bytes = Encoding.UTF8.GetBytes(body);
                 try
                 {
-                    ctx.Response.StatusCode = found ? StatusFor(draining) : 404;
+                    // 只让 /healthz 表达「不健康」：/metrics 与 /debug/* 是排障入口，
+            // 失去租约或排空时正是最需要它们保持可抓取的时候。做 503 会让监控与排障同时失明。
+            ctx.Response.StatusCode = found ? (healthPath ? StatusFor(unready) : StatusFor(draining)) : 404;
                     ctx.Response.ContentType = prometheus ? PrometheusText.ContentType : "application/json";
                     ctx.Response.ContentLength64 = bytes.Length;
                     await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
@@ -276,17 +290,32 @@ public static class HealthProbe
     /// <summary>摘流 → 503，否则 200。单独暴露是为了能直接断言这个映射。</summary>
     public static int StatusFor(bool draining) => draining ? 503 : 200;
 
+    /// <summary>
+    /// 这台机器现在该不该接新流量。<paramref name="draining"/> 是自己要摘，
+    /// <paramref name="unreadyHook"/> 是「外部授权没了」（例如归属租约被别人接手）。
+    /// <para>
+    /// 两者对负载均衡是同一件事，所以合成一个判据；分开保留是因为 body 里还要说明是哪一种。
+    /// </para>
+    /// </summary>
+    public static bool IsUnready(bool draining, Func<bool>? unreadyHook)
+        => draining || unreadyHook?.Invoke() == true;
+
     /// <summary>探针响应体。字段顺序固定，方便测试做字符串比较。</summary>
     /// <param name="c">服务端计数。</param>
     /// <param name="gamePort">游戏端口，原样报出去。</param>
     /// <param name="draining">是否在摘流。</param>
     /// <param name="mesh">跨节点快照；null 表示单服，<c>mesh</c> 段整个不出现。</param>
+    /// <param name="unready">
+    /// 是否因外部授权失效而不该接流量（例如失去归属租约）。状态码与 body 必须一致——
+    /// 只把状态码改成 503、body 还写着 ok:true，看 body 的探针和告警会以为一切正常。
+    /// </param>
     public static string Json(
-        ServerCounters c, int gamePort, bool draining, IReadOnlyList<MeshPeer>? mesh = null)
+        ServerCounters c, int gamePort, bool draining, IReadOnlyList<MeshPeer>? mesh = null, bool unready = false)
     {
         var sb = new StringBuilder(320);
-        sb.Append("{\"ok\":").Append(draining ? "false" : "true");
+        sb.Append("{\"ok\":").Append(draining || unready ? "false" : "true");
         sb.Append(",\"draining\":").Append(draining ? "true" : "false");
+        sb.Append(",\"ready\":").Append(draining || unready ? "false" : "true");
         sb.Append(",\"gamePort\":").Append(gamePort);
         sb.Append(",\"connections\":").Append(c.Connections).Append(",\"accepted\":").Append(c.Accepted);
         sb.Append(",\"rejectedOverflow\":").Append(c.RejectedOverflow)

@@ -87,6 +87,15 @@ internal static class Program
         // 拒绝信息里的「调大上限」就是一句空话——值写在示例宿主的代码里，运维改不到。
         int timerRecoveryLimit = 1_000_000;
         int outboxRecoveryLimit = 100_000;
+        int leaseTtlSeconds = 15;
+        // 用「参数出现过」而不是「值不等于 15」判断用户有没有显式给：后者在显式传 `--lease-ttl 15`
+        // 时静默，且一旦有人改默认值就会把判断反向。
+        bool leaseTtlGiven = Array.IndexOf(args, "--lease-ttl") >= 0;
+        // 续租用 PeriodicTimer，它的周期有表示上界；这里给一个远低于上界的天花板，
+        // 目的是把「手误多打几个 0」变成一句参数错误，而不是启动路径上的 ArgumentOutOfRangeException。
+        const int MaxLeaseTtlSeconds = 3600;
+        // 纯开关不能放在按「下一个参数」推进的循环里：落在最后一个位置就永远读不到（读到它时循环已结束）。
+        bool leaseDisabled = Array.IndexOf(args, "--no-lease") >= 0;
         string? mysqlProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
@@ -138,6 +147,16 @@ internal static class Program
             if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
             if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = PositiveLimit("--timer-recovery-limit", args[i + 1]);
             if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = PositiveLimit("--outbox-recovery-limit", args[i + 1]);
+            if (args[i] == "--lease-ttl")
+            {
+                leaseTtlSeconds = PositiveLimit("--lease-ttl", args[i + 1]);
+                // 上界不是为了拦运维，是为了别让一个手误变成 exit 134：续租用 PeriodicTimer，
+                // 周期越界时它在启动路径上同步抛 ArgumentOutOfRangeException，而那不是参数错误形态。
+                if (leaseTtlSeconds > MaxLeaseTtlSeconds)
+                    throw new ArgumentException(
+                        $"--lease-ttl 最长 {MaxLeaseTtlSeconds} 秒（{leaseTtlSeconds} 会超出计时器的表示范围）",
+                        nameof(args));
+            }
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -197,9 +216,11 @@ internal static class Program
         // 而密钥是这些东西里最不该留痕的一项。命令行仍优先（本地调试方便），
         // 但两个来源都过一遍 SecretSource 的占位值检查——「配了 changeme」和「没配」一样危险。
         bool secretFromCli = !string.IsNullOrEmpty(meshSecret);
-        meshSecret ??= SecretSource.Optional("APEX_MESH_SECRET");
+        // SecretSource 抛的是库异常（它不知道「用户把参数写错了」），在这里翻译成参数错误：
+        // 宿主对参数问题一律一句话 + exit 2，栈不该出现在运维眼前。
+        meshSecret ??= AsArgError(() => SecretSource.Optional("APEX_MESH_SECRET"));
         if (secretFromCli)
-            meshSecret = SecretSource.Require("--secret", _ => meshSecret);   // 同一套占位值检查
+            meshSecret = AsArgError(() => SecretSource.Require("--secret", _ => meshSecret)); // 同一套占位值检查
 
 
         // 跨服探活：发一条成员表帧（同版本在语义上是幂等的，不会改变对端状态），
@@ -542,6 +563,73 @@ internal static class Program
         await SchemaSetup.RunAsync(mysqlOptions, mongo, mysqlSchemaParts, mongoSchemaParts)
             .ConfigureAwait(false);
 
+        // 归属租约：多节点时才需要，也只在多节点时生效。
+        // 它回答的是路由答不了的那个问题——「我还算这个节点吗」。没有它，一次分区就能让两台机器
+        // 都算出「这批玩家归我」并同时写；有了它，失去租约的一方直接关闸，而不是继续服务到有人发现。
+        ClusterLeaseKeeper? lease = null;
+        // 自测里也要有一条「失去归属时闸门真的关上了」的断言，否则那道闸门就是没人验证过的代码。
+        // 自测模式（无 --serve）下挂一个可切换的假闸门；服务模式一律 null（真租约或什么都不挂）。
+        IOwnershipGuard? testGuard = serve ? null : SelfTestSuite.OwnershipGuard;
+        // 自测模式不建租约：自测进程自己就是唯一主人，而带上租约会让 [109] 的假闸门被真闸门顶掉，
+        // 于是「多节点 + --mongo + 自测」这一组合下闸门恒关，整个套件假红。
+        if (!serve) leaseDisabled = true;
+        if (Topology.Nodes.Length > 1 && !leaseDisabled)
+        {
+            if (mongo is null)
+            {
+                // 租约的意义是「两台机器看同一份记录」，没有共享库时它连自己都骗不过。
+                // 与其悄悄退回进程内租约（看起来在工作、实际不设防），不如拒绝启动。
+                Console.Error.WriteLine(
+                    "[lease] 拒绝启动：多节点部署需要共享的 MongoDB 才能持有归属租约（当前没配 --mongo）。");
+                Console.Error.WriteLine(
+                    "[lease] 配 --mongo，或用 --no-lease 明确接受「没有租约保护」——" +
+                    "那样之后别让两个进程顶同一个 --node。");
+                await transport.DisposeAsync().ConfigureAwait(false);
+                return 2;
+            }
+            var leaseMongo = new MongoOptions { ConnectionString = mongo, CollectionPrefix = "cluster_lease" };
+            var leaseStore = MongoStateRepository<LeaseState>.Create(leaseMongo);
+            var leaseTtl = TimeSpan.FromSeconds(leaseTtlSeconds);
+            // 续租写库自带超时（Mongo 客户端默认 5s）。租约比它还短的话，一次续租会在租约已经到期之后
+            // 才返回——「到期必关闸」就成了纸面上的上界。启动时拦住，比在生产里靠日志发现便宜得多。
+            if (leaseTtl <= leaseMongo.OperationTimeout)
+            {
+                Console.Error.WriteLine(
+                    $"[lease] 拒绝启动：租约时长 {leaseTtl.TotalSeconds:F0}s 不长于存储单次调用超时 "
+                    + $"{leaseMongo.OperationTimeout.TotalSeconds:F0}s——一次续租会在租约到期之后才返回。");
+                Console.Error.WriteLine(
+                    $"[lease] 用 --lease-ttl {(int)(leaseMongo.OperationTimeout.TotalSeconds * 3)} 或更大。");
+                await transport.DisposeAsync().ConfigureAwait(false);
+                return 2;
+            }
+
+            lease = new ClusterLeaseKeeper(
+                leaseStore, Topology.LocalNode,
+                $"{Environment.MachineName}:{Environment.ProcessId}",
+                leaseTtl,
+                SystemClock.Instance,
+                Console.WriteLine,
+                machineName: Environment.MachineName);
+        }
+        else if (serve && Topology.Nodes.Length > 1)
+        {
+            // 关掉租约必须是**看得见**的一行。静默关掉的话，读日志的人会以为自己在保护之下。
+            Console.WriteLine(
+                "[lease] 已关闭（--no-lease）：本进程不会因为「节点名被别的进程顶着」而拒绝服务，" +
+                "也不会因为租约失效而关闸。别让两个进程用同一个 --node。");
+        }
+        else if (serve)
+        {
+            // 单节点也要有一行。没有这一行，读日志的人分不清「租约没生效」是因为不需要，
+            // 还是因为配错了——而这两种情况的排查方向正好相反。
+            Console.WriteLine(
+                $"[placement] node={Topology.LocalNode}，拓扑里只有 1 个节点：本进程负责全部 kind 与全部 uid，"
+                + "不需要归属租约");
+            if (leaseTtlGiven)
+                Console.WriteLine(
+                    $"[lease] --lease-ttl {leaseTtlSeconds} 被忽略：单节点部署没有租约（TTL 只对多节点有意义）");
+        }
+
         var options = new ServerOptions
         {
             MaxUnauthenticatedConnections = maxUnauthenticated,
@@ -558,6 +646,7 @@ internal static class Program
             // 单节点不填：填了会让「未登记的 kind」从「不用管」变成「一律不归本地」。
             NodeId = Topology.Nodes.Length > 1 ? Topology.LocalNode : null,
             ClusterNodes = Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>(),
+            OwnershipGuard = lease ?? testGuard,
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
             // 串行时一个慢查询会把后面全堵住，而它们之间没有顺序依赖。
             ConcurrentLaneMsgIds = new[]
@@ -587,6 +676,27 @@ internal static class Program
                 new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         };
         var server = new ServerHost(transport, options);
+
+        // 租约必须在恢复之前拿到：恢复会把「归本节点」的定时器与 outbox 装进来，
+        // 而如果自己已经不是那个节点，装进来的东西马上就会被另一个进程重复执行一遍。
+        if (lease is not null)
+        {
+            try
+            {
+                await lease.StartAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // 抓全部而不是只抓 InvalidOperationException：抢不到租约的原因可能是版本冲突耗尽、
+                // 存储连不上、时钟差太大。三种都该带一句人话退出 2，而不是让运维去读一段栈——
+                // 那是配置/环境问题，不是程序缺陷。
+                // 同名的两个进程必须当场停一个：两边都觉得自己是主人，就是租约要防的事。
+                Console.Error.WriteLine($"[lease] 拒绝启动：{ex.Message}");
+                await lease.DisposeAsync().ConfigureAwait(false);
+                await transport.DisposeAsync().ConfigureAwait(false);
+                return 2;
+            }
+        }
 
         // 恢复必须在 StartAsync 之前：先让重启前排下的定时器回到时间轮，
         // 再开门接客。反过来的话，连接已经能登录了而老定时器还没装载，
@@ -855,6 +965,9 @@ internal static class Program
             {
                 Port = healthPort,
                 Address = healthAddr,
+                // 失去归属租约就等于「别再把新流量给我」：闸门会让请求回 503，
+                // 但只有健康检查变红，负载均衡才会停止往这台机器上分连接。
+                Unready = lease is null ? null : () => !lease.IsHeld,
                 Log = Console.WriteLine,
                 Metrics = metrics,
                 // 跨节点健康并进同一个探针：运维只该有一个「这台机器还好吗」的地址。
@@ -871,6 +984,15 @@ internal static class Program
                     new("transport", ws ? "ws" : kcp ? "kcp" : "tcp"),
                     new("persistence", storeName),
                     new("clusterNodes", Topology.Nodes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    // 租约是运行时状态，而且是最容易「以为生效了其实没有」的那一项：
+                    // 直接把持有者、任期、是否还握着、续租失败次数摆出来。
+                    new("lease", lease is null
+                        ? (Topology.Nodes.Length > 1 ? "off" : "not-required")
+                        : $"held={lease.IsHeld} term={lease.Term} holder={lease.Holder} "
+                          + $"renewFailures={lease.RenewFailures} releaseFailures={lease.ReleaseFailures} "
+                          + $"logFailures={lease.LogFailures}"),
+                    // 别在这里放密钥：ConfigProbe.Redact 会打掉名字里带 conn/secret/password 的键，
+                    // 但「靠别人的过滤器保护自己」不该是默认姿势。
                     // 连接串键名里带 conn，会被 ConfigProbe.Redact 打成 ***：
                     // 它能证明「连的是哪个库」，但不该把凭据留在任何人的截图里。
                     new("mongoConnection", mongo),
@@ -892,21 +1014,46 @@ internal static class Program
                 GracePeriod = TimeSpan.FromMilliseconds(graceMs),
                 Log = Console.WriteLine,
             });
+            // 失去归属租约就先回 503（闸门），然后走同一套停机编排退出——只回 503 不退出，
+            // 等于让一个不该再服务的进程继续占着端口和连接，等人来重启。
+            // 退出码用 LeaseLost：被接管的退出不是「滚动重启成功」，编排据此别再按原节奏拉起它。
+            if (lease is not null)
+            {
+                lease.Lost += reason => gameHost.RequestShutdown(
+                    $"失去归属租约（{reason}）", HostExitCodes.LeaseLost);
+                // 事件只在「发生那一刻」通知，不补发：失去可能发生在订阅之前（拿到租约、续租失败、
+                // 我们才走到这一行），那样这个进程会带着一扇关死的闸门一直活着——正是本次要消灭的僵尸。
+                // 所以在订阅之后立刻对一次账。
+                if (!lease.IsHeld)
+                    gameHost.RequestShutdown(
+                        $"启动时已经不持有归属租约（{lease.LostReason ?? "续租循环还没给出原因，可能刚到到期时刻"}"
+                        + $"，term={lease.Term}，到期 {lease.ExpiresAtUtc:HH:mm:ss}，续租尝试 {lease.RenewAttempts} 次）",
+                        HostExitCodes.LeaseLost);
+            }
             int exitCode = await gameHost.RunUntilShutdownAsync().ConfigureAwait(false);
             // 先停推（还没人对着一张即将消失的表做决定），再断链，最后关监听：
             // 反过来的话，最后几毫秒里对端会看到「连着但没人应答」，那不是停机信号。
             meshPublisher?.Dispose();
             if (meshClient is not null) await meshClient.DisposeAsync().ConfigureAwait(false);
             if (meshNode is not null) await meshNode.DisposeAsync().ConfigureAwait(false);
+            // 租约在排空之后释放：先让在途写入走完，再告诉别人「这个节点名可以接手了」。
+            // 顺序反了的话，新持有者会在旧进程还剩几十毫秒在途写入时就开始接同一批玩家。
+            if (lease is not null) await lease.StopAsync().ConfigureAwait(false);
             // 这一行是外部契约：scripts/drain.sh 靠它判断排空是否走完。
-            Console.WriteLine(exitCode == HostExitCodes.Ok
-                ? "== 排空完成 =="
-                : "== 排空超时：仍有在途写入未完成 ==");
+            // 三种退出码必须有三句不同的话：scripts/drain.sh 靠这一行判断排空是否走完，
+            // 把「失去归属」也打成「排空超时」会让它去查一个并不存在的在途写入。
+            Console.WriteLine(exitCode switch
+            {
+                HostExitCodes.Ok => "== 排空完成 ==",
+                HostExitCodes.LeaseLost => "== 已失去归属租约：排空完成，本进程退出 ==",
+                _ => "== 排空超时：仍有在途写入未完成 ==",
+            });
             return exitCode;
         }
 
         // 宿主只管装配与生命周期；断言、造帧、造登录请求都在 tests/Apex.SelfTest。
         // 传 usingDurableStore 而不是连接串：套件只需知道「落库是不是同步可读」，不该知道怎么连库。
+        if (lease is not null) await lease.StopAsync().ConfigureAwait(false);
         int failures = await SelfTestSuite
             .RunAsync(server, boundPort, clientTransport, repository,
                 usingDurableStore: mongo is not null || mysqlOptions is not null)
@@ -914,6 +1061,22 @@ internal static class Program
         await server.DisposeAsync().ConfigureAwait(false);
         Console.WriteLine(failures == 0 ? "== 自测通过 ==" : $"== 自测失败：{failures} 项 ==");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// 把「库层的配置校验」翻译成「参数错误」：<c>SecretSource</c> 之类不知道自己在处理命令行，
+    /// 抛的是 <see cref="InvalidOperationException"/>，宿主不该因此吐栈——它只该说一句话并 exit 2。
+    /// </summary>
+    private static T AsArgError<T>(Func<T> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new ArgumentException(ex.Message, "args", ex);
+        }
     }
 
     /// <summary>

@@ -41,3 +41,5 @@
 - 同一类错误在本项目出现第二次；一次性笔误与 3 个月内不会再遇到的事件不写，当场改正即可。
 - 写之前先搜相近标题：已有同类条目就改写它，不新增重复条目。
 - 超过 15 条先合并相近条目，再写新的。
+- [2026-11-27｜缺陷] **`OperationCanceledException` 有两种来源，不要用类型区分：** 续租循环里 `catch (Exception ex) when (ex is not OperationCanceledException)` 加外层 `catch (OperationCanceledException) {}`，把「存储单次调用超时」（Mongo 客户端 `CancelAfter` 抛的）当成「自己停机取消」静默吞掉 → 续租循环永久退出而 `IsHeld` 仍为 true，库里租约到期别人接手并开始写，旧进程毫不知情。**任何后台循环里的取消异常都要问一句「这是我取消的，还是下游超时」**：判 `ct.IsCancellationRequested`，其余按失败处理。同理停机路径上的 `catch` 要么彻底尽力而为（含取消异常），要么会变成「数据库连不上时进程关不掉」 ｜ 执行者: type（`[109]` 的 `BreakingStore` 用例；反向：去掉到期判定即变红）
+- [2026-11-27｜流程] **提交前不要 `git add -A`：这个仓的 checkout 有多个写者同时用。** 我用 `git add -A` 提交时把另一个会话未提交的「actor 卡死看门狗」（`Actor.cs` / `ActorSystem.cs` / `ApexTelemetry.cs` / `SelfTestActorLifecycle.cs`）一起卷进了我的提交：别人的活被塞进我的信息里，我的提交也不再是「一个逻辑改动」。发现方式是 `git status` 突然出现我没改的文件。**按 mozi 的收尾要求逐片 `git add <精确路径>`**；已经卷进去了就 `git reset --soft HEAD~1` → `git restore --staged` 外来文件 → 重新提交，外来改动原样留在工作区。 ｜ 执行者: doc

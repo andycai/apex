@@ -288,6 +288,19 @@ public sealed class ServerOptions
     public IReadOnlyList<string> ClusterNodes { get; init; } = Array.Empty<string>();
 
     /// <summary>
+    /// 「本进程现在还该不该服务自己名下的玩家」的运行时闸门，典型实现是
+    /// <see cref="ClusterLeaseKeeper"/>。为 null 时只剩 <see cref="PlayerRouter"/> 的静态判定。
+    /// <para>
+    /// 两条闸门管的是不同问题：路由回答「按节点名该不该归我」，它假定节点集合与自己都还活着；
+    /// 这一层回答「我还算这个节点吗」。少了后者时，一次分区就能让两台机器都算出「归我」并同时写。
+    /// 闸门为 false 时拒绝的理由用 <see cref="ErrorCodes.WrongNode"/>：客户端该做的是重连到别人，
+    /// 而不是在本节点上换个玩法——重试在这里没有意义（租约只会在别的进程手里）。
+    /// </para>
+    /// </summary>
+    public IOwnershipGuard? OwnershipGuard { get; init; }
+
+
+    /// <summary>
     /// 框架内所有时间读取的唯一入口（限速窗口、去重窗口、Actor 空闲回收）。
     /// 不传用系统时钟；传 <see cref="ManualClock"/> 就能把"过了两分钟"变成一次函数调用。
     /// </summary>
@@ -942,16 +955,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 return;
             }
 
-            if ((flags & FrameFlags.Heartbeat) != 0)
-            {
-                if (_options.AutoPong)
-                    await session.SendFrameAsync(
-                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
-                // 只带心跳就到此为止；但 Heartbeat|RpcRequest 的组合帧不能在这里 return，
-                // 否则 pong 回了、请求被静默丢掉，客户端只能等到超时。
-                if ((flags & FrameFlags.RpcRequest) == 0) return;
-            }
-
             // 认证闸门放在最前面：未认证的连接连消息体都不该被路由/执行。
             if (_options.RequireAuthentication && !session.IsAuthenticated && !_anonymousMsgIds.Contains(inbound.MsgId))
             {
@@ -960,6 +963,40 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                         inbound.RequestId, ErrorCodes.Unauthorized,
                         "未认证：请先完成登录").ConfigureAwait(false);
                 return;
+            }
+
+            // 租约闸门在路由闸门之前：「我还算这个节点吗」是比「这个 uid 归谁」更靠前的问题。
+            // 失去租约时连自己名下的玩家都不能服务——那批玩家此刻可能已经在别人的进程里活着，
+            // 继续服务就是两份可写状态。这里不做「看起来更友好」的降级（只读、只排队），
+            // 因为降级后的行为没有任何一方验证过。
+            if (_options.OwnershipGuard is { IsHeld: false } leaseGuard)
+            {
+                // 503 而不是 421：421 的语义是「这个玩家归别的节点」，答案是一次路由查询；
+                // 整台机器失去归属是「这个进程现在不该服务任何人」，客户端该做的是换一台重连。
+                // 两者混用会让客户端按「问 owner 要地址」的逻辑处理一次整机下线。
+                //
+                // 回给客户端的话是固定的：LostReason 带 holder、任期、时钟差，是运维看的，
+                // 而这个分支在鉴权之后、业务之前，回显内部状态没有任何用处。
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.Unavailable,
+                        "本节点已失去归属租约，请重连到其它节点").ConfigureAwait(false);
+                else
+                    Notice?.Invoke(
+                        $"连接 {session.Id} 的消息被拒：本节点已失去归属租约（{leaseGuard.LostReason ?? "原因未知"}）");
+                return;
+            }
+
+            // 心跳回在闸门之后：pong 是客户端判断「这台机器还能用」的依据。放在闸门之前，
+            // 一个已经不该服务任何人的进程会照常回 pong，客户端就一直挂在这台机器上重试。
+            if ((flags & FrameFlags.Heartbeat) != 0)
+            {
+                if (_options.AutoPong)
+                    await session.SendFrameAsync(
+                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+                // 只带心跳就到此为止；但 Heartbeat|RpcRequest 的组合帧不能在这里 return，
+                // 否则 pong 回了、请求被静默丢掉，客户端只能等到超时。
+                if ((flags & FrameFlags.RpcRequest) == 0) return;
             }
 
             // 归属闸门：这个 uid 归别的节点时，在本节点执行就会出现「同一个玩家两份可写状态」。
