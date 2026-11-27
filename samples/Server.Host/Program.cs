@@ -61,6 +61,20 @@ internal static class Program
             Console.Error.WriteLine($"[args] {text}");
             return 2;
         }
+        // 库连不上/读不下去也要一句话 + 2，不能是整栈 + 134：134 在编排眼里是「进程崩了，
+        // 拉起来重试」，而这类失败（库没起、连接串写错、DNS 挂了）重试一百次也一样。
+        // 这里只在**批处理子命令**上收口：服务进程自己的库故障不该被降级成一句人话就退出。
+        catch (Exception ex) when (ex is MongoDB.Driver.MongoException or TimeoutException
+                                      or System.Net.Sockets.SocketException
+                                      or InvalidOperationException { InnerException: MongoDB.Driver.MongoException })
+        {
+            // 驱动那句话本身能印二十行（选择器、拓扑、心跳异常…），运维要的是「连不上哪」：
+            // 取第一行，再截断到一段能读完的长度。
+            var firstLine = ex.Message.Split('\n')[0].Trim();
+            if (firstLine.Length > 220) firstLine = firstLine[..220] + "…";
+            Console.Error.WriteLine($"[mongo] 连不上库或读不下去：{firstLine}");
+            return 2;
+        }
     }
 
     private static async Task<int> RunAsync(string[] args)
