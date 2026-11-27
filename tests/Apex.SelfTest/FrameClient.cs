@@ -87,6 +87,9 @@ internal sealed class FrameClient : IDisposable
         }
     }
 
+    /// <summary>被跳过的帧留在这里：下一条等待相同的帧时还能拿到，而不是凭空消失。</summary>
+    private readonly List<Frame> _backlog = [];
+
     public async Task<Frame> WaitForAsync(
         Func<Frame, bool> predicate, string label, CancellationToken ct = default)
     {
@@ -97,6 +100,18 @@ internal sealed class FrameClient : IDisposable
         cts.CancelAfter(timeoutMs);
         int skipped = 0;
         long lastMsgId = 0;
+
+        // 跳过 ≠ 丢弃：等「回包」时先到的推送会被跳过，若直接扔掉，后面那条「等推送」就永远等不到
+        // （帧已经从 socket 读走，不会再出现第二次）。谁先到取决于服务端两条写路径谁先拿到闸门，
+        // 满负载下会翻面——这是 [70] 偶发超时的真正成因，不是服务端漏发。
+        for (int i = 0; i < _backlog.Count; i++)
+        {
+            if (!predicate(_backlog[i])) continue;
+            var hit = _backlog[i];
+            _backlog.RemoveAt(i);
+            return hit;
+        }
+
         try
         {
             while (true)
@@ -105,6 +120,7 @@ internal sealed class FrameClient : IDisposable
                 if (predicate(frame)) return frame;
                 skipped++;
                 lastMsgId = frame.MsgId;
+                _backlog.Add(frame);
                 Console.WriteLine($"   (跳过) 0x{frame.MsgId:X} reqId={frame.RequestId} flags={frame.Flags}");
             }
         }
