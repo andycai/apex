@@ -76,12 +76,32 @@ internal static class MySqlSchema
         CREATE TABLE IF NOT EXISTS {Quote(table)} (
             id          VARCHAR(191) NOT NULL,
             version     BIGINT       NOT NULL,
+            fence       BIGINT       NOT NULL DEFAULT 0,
             body        MEDIUMBLOB   NOT NULL,
             updated_at  DATETIME(6)  NOT NULL,
             PRIMARY KEY (id),
             KEY ix_updated_at (updated_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
         """;
+
+    /// <summary>
+    /// v2 迁移动作用：给已有的状态表补上 <c>fence</c> 列。
+    /// <para>
+    /// <c>CREATE TABLE IF NOT EXISTS</c> 对已存在的表是空转，所以光改建表语句升不上去——老库必须真的 <c>ALTER</c>。
+    /// 先查 <c>information_schema</c> 再决定要不要改，这样这一步是幂等的：迁移器要求每一步都能重跑，
+    /// 跑到一半崩了再跑一遍不能报「列已存在」。
+    /// </para>
+    /// <c>DEFAULT 0</c> 让历史行落在「没有围栏」上，与 Mongo 侧「字段缺失 = 没有围栏」对齐；
+    /// <c>NOT NULL</c> 是为了让写入条件 <c>fence &lt;= @fence</c> 不会因为 NULL 变成永不匹配。
+    /// </summary>
+    internal static string FenceColumnCheckSql(string table) => $"""
+        SELECT COUNT(*) FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}' AND COLUMN_NAME = 'fence'
+        """;
+
+    /// <summary>补列语句。只在 <see cref="FenceColumnCheckSql"/> 返回 0 时执行。</summary>
+    internal static string FenceColumnDdl(string table)
+        => $"ALTER TABLE {Quote(table)} ADD COLUMN `fence` BIGINT NOT NULL DEFAULT 0";
 
     /// <summary>
     /// 分区表：<c>id = {状态键}#{分区名}</c>，<c>state_key</c> 冗余一份并建索引——
@@ -181,6 +201,28 @@ internal static class MySqlSchema
             KEY ix_uid (uid)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
         """;
+
+    /// <summary>
+    /// 幂等地把 <c>fence</c> 列补上：查 <c>information_schema</c>，缺了才 <c>ALTER</c>。
+    /// 返回是否真的执行了 DDL（运维关心「这次启动到底改没改表」）。
+    /// </summary>
+    internal static async Task<bool> EnsureFenceColumnAsync(string connectionString, string table, CancellationToken ct)
+    {
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+
+        await using (var check = conn.CreateCommand())
+        {
+            check.CommandText = FenceColumnCheckSql(table);
+            var present = Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            if (present > 0) return false;
+        }
+
+        await using var alter = conn.CreateCommand();
+        alter.CommandText = FenceColumnDdl(table);
+        await alter.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return true;
+    }
 
     /// <summary>执行一条 DDL。DDL 不参与事务，命令超时也要给足（建索引在大表上是分钟级）。</summary>
     internal static async Task ExecuteAsync(string connectionString, string sql, CancellationToken ct)

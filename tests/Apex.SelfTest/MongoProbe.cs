@@ -106,6 +106,39 @@ public static class MongoProbe
         SelfTestSuite.CheckEq("陈旧写入没有覆盖数据",
             (await repo.LoadAsync(key, ct).ConfigureAwait(false))?.State.Coins, 20L);
 
+        // ── 围栏：任期进库，旧任期写不进去；老文档没有 fence 字段也要能升级后继续写 ──
+        // 这段必须跑在真库上：InMemory 的围栏是「比对一条 record」，而 Mongo 的围栏是 filter 里的
+        // `$or: [{fence 不存在}, {fence <= 本任期}]`——写错一个操作符就变成「要么永远写不进去，
+        // 要么永远写得进去」，两种错在内存仓储上都看不出来。
+        var fenceKey = StateKey.Of(ActorId.Room(31));
+        var fenceVersion = await repo.SaveAsync(fenceKey, new PlayerState { Coins = 1 }, 0, 9, ct)
+            .ConfigureAwait(false);
+        SelfTestSuite.CheckEq("带任期的首次写入返回 1", fenceVersion, 1L);
+
+        // 模拟升级前写下的老文档：把 fence 字段删掉，再确认它仍然能被带围栏的写入改到。
+        // （老库上线后第一笔写入就走这条路，写不进去等于「升级即停摆」。）
+        await repo.Collection.UpdateOneAsync(
+            Builders<StateDocument<PlayerState>>.Filter.Eq(d => d.Id, fenceKey.Value),
+            Builders<StateDocument<PlayerState>>.Update.Unset(d => d.Fence),
+            cancellationToken: ct).ConfigureAwait(false);
+        var legacy = await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("老文档（没有 fence 字段）仍能被带围栏的写入改到",
+            await repo.SaveAsync(fenceKey, new PlayerState { Coins = 2 }, legacy?.Version ?? 0, 9, ct)
+                .ConfigureAwait(false), (legacy?.Version ?? 0) + 1);
+
+        var cur = await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false);
+        SelfTestSuite.CheckEq("更高任期的写入成功",
+            await repo.SaveAsync(fenceKey, new PlayerState { Coins = 3 }, cur?.Version ?? 0, 12, ct)
+                .ConfigureAwait(false), (cur?.Version ?? 0) + 1);
+        var afterHigher = await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false);
+        var fenced = await ExpectFencedAsync(
+            () => repo.SaveAsync(fenceKey, new PlayerState { Coins = 999 }, afterHigher?.Version ?? 0, 5, ct))
+            .ConfigureAwait(false);
+        SelfTestSuite.Check("更低任期写入被围栏拒绝", fenced is not null);
+        SelfTestSuite.CheckEq("围栏异常报出库里的任期", fenced?.StoredFence, 12L);
+        SelfTestSuite.CheckEq("被围栏拒绝的写入没有覆盖数据",
+            (await repo.LoadAsync(fenceKey, ct).ConfigureAwait(false))?.State.Coins, 3L);
+
         // ── 并发：这是乐观锁唯一真正的证明 ──
         // 仓库若改成无条件 ReplaceOne，下面第一个断言会变成 20 而不是 1。
         int winners = 0, conflicts = 0;
@@ -217,6 +250,24 @@ public static class MongoProbe
     }
 
     /// <summary>把「预期抛 StateConflictException」收成一个返回值；不抛或抛别的都返回 null。</summary>
+    private static async Task<StateFencedException?> ExpectFencedAsync(Func<Task> action)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return null;
+        }
+        catch (StateFencedException ex)
+        {
+            return ex;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  （预期 StateFencedException，实际 {ex.GetType().Name}: {ex.Message}）");
+            return null;
+        }
+    }
+
     private static async Task<StateConflictException?> ExpectConflictAsync(Func<Task> action)
     {
         try

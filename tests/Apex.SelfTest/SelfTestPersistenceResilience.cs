@@ -101,7 +101,7 @@ public static partial class SelfTestSuite
             return Task.FromResult<StateEnvelope<PlayerState>?>(null);
         }
 
-        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             int n = Interlocked.Increment(ref Attempts);
             if (Conflict) return Task.FromException<long>(new StateConflictException(key, expectedVersion, expectedVersion + 1));

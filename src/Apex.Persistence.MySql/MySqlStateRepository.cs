@@ -78,8 +78,13 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
     private JsonTypeInfo<TState>? TypeInfo => _typeInfo ?? DefaultTypeInfo;
 
     /// <summary>建表。<b>必须在第一次 <see cref="LoadAsync"/> 之前调</b>：MySQL 不会像 Mongo 那样凭空造表。</summary>
-    public Task CreateSchemaAsync(CancellationToken ct = default)
-        => MySqlSchema.ExecuteAsync(_connectionString, MySqlSchema.StateDdl(_table), ct);
+    public async Task CreateSchemaAsync(CancellationToken ct = default)
+    {
+        await MySqlSchema.ExecuteAsync(_connectionString, MySqlSchema.StateDdl(_table), ct).ConfigureAwait(false);
+        // 对已存在的表 CREATE TABLE IF NOT EXISTS 是空转，老库的 fence 列只能靠这一句补（v2 迁移的落地动作）。
+        // 放在这里而不是迁移器里：建表动作本来就归仓储，「让这张表符合当前代码」是同一件事。
+        await MySqlSchema.EnsureFenceColumnAsync(_connectionString, _table, ct).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// 状态 JSON 的字节数。它不查库，只算「这份状态序列化后多大」——
@@ -126,7 +131,11 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
         return new StateEnvelope<TState>(state, version);
     }
 
-    public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+    /// <summary>不带围栏的写入（单节点部署，或这块状态不归任何租约管）。</summary>
+    public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+        => SaveAsync(key, state, expectedVersion, null, ct);
+
+    public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(state);
         using var timeout = MySqlSession.LinkedTimeout(ct, _operationTimeout);
@@ -142,13 +151,14 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
             // 首次写入：INSERT 撞主键就是「别人先建了这一行」，正好是冲突该有的结果。
             await using var insert = conn.CreateCommand();
             insert.CommandText = $"""
-                INSERT INTO {MySqlSchema.Quote(_table)} (`id`, `version`, `body`, `updated_at`)
-                VALUES (@id, @version, @body, @updated_at)
+                INSERT INTO {MySqlSchema.Quote(_table)} (`id`, `version`, `body`, `updated_at`, `fence`)
+                VALUES (@id, @version, @body, @updated_at, @fence)
                 """;
             insert.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
             insert.Parameters.Add(MySqlSession.Param("@version", MySqlDbType.Int64, next));
             insert.Parameters.Add(MySqlSession.Param("@body", MySqlDbType.MediumBlob, body));
             insert.Parameters.Add(MySqlSession.Param("@updated_at", MySqlDbType.DateTime, now));
+            insert.Parameters.Add(MySqlSession.Param("@fence", MySqlDbType.Int64, fence ?? 0));
 
             try
             {
@@ -164,24 +174,55 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
 
         // 条件写：WHERE 带上版本，别人先写了就一行都不匹配，绝不覆盖。
         // 连接串开了 UseAffectedRows=true，所以「匹配到但内容完全没变」不会伪装成成功。
+        // 围栏条件与版本条件在同一条 UPDATE 的 WHERE 里：判任期和写状态是一个原子操作，
+        // 中间没有「查完发现任期够、写之前任期被抬高」的窗口。
         await using var update = conn.CreateCommand();
-        update.CommandText = $"""
-            UPDATE {MySqlSchema.Quote(_table)}
-               SET `version` = @version, `body` = @body, `updated_at` = @updated_at
-             WHERE `id` = @id AND `version` = @expected
-            """;
+        update.CommandText = fence is null
+            ? $"""
+              UPDATE {MySqlSchema.Quote(_table)}
+                 SET `version` = @version, `body` = @body, `updated_at` = @updated_at
+               WHERE `id` = @id AND `version` = @expected
+              """
+            : $"""
+              UPDATE {MySqlSchema.Quote(_table)}
+                 SET `version` = @version, `body` = @body, `updated_at` = @updated_at, `fence` = @fence
+               WHERE `id` = @id AND `version` = @expected AND `fence` <= @fence
+              """;
         update.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
         update.Parameters.Add(MySqlSession.Param("@version", MySqlDbType.Int64, next));
         update.Parameters.Add(MySqlSession.Param("@expected", MySqlDbType.Int64, expectedVersion));
         update.Parameters.Add(MySqlSession.Param("@body", MySqlDbType.MediumBlob, body));
         update.Parameters.Add(MySqlSession.Param("@updated_at", MySqlDbType.DateTime, now));
+        if (fence is { } writer)
+            update.Parameters.Add(MySqlSession.Param("@fence", MySqlDbType.Int64, writer));
 
         var affected = await update.ExecuteNonQueryAsync(timeout.Token).ConfigureAwait(false);
         if (affected == 0)
-            throw new StateConflictException(key, expectedVersion,
-                await ReadVersionAsync(conn, key, timeout.Token).ConfigureAwait(false));
+        {
+            var version = await ReadVersionAsync(conn, key, timeout.Token).ConfigureAwait(false);
+            var storedFence = await ReadFenceAsync(conn, key, timeout.Token).ConfigureAwait(false);
+            // 版本对得上却写不进去，只可能是围栏挡的：报「围栏」而不是「版本冲突」，
+            // 后者会让上层重载重试，而这条路重试多少次都写不进去。
+            if (fence is { } mine && version == expectedVersion && mine < storedFence)
+                throw new StateFencedException(key, mine, storedFence);
+            throw new StateConflictException(key, expectedVersion, version);
+        }
 
         return next;
+    }
+
+    /// <summary>冲突时回读库里的任期，读不出来报 0（只影响错误信息，不影响判定顺序）。</summary>
+    private async Task<long> ReadFenceAsync(MySqlConnection conn, StateKey key, CancellationToken ct)
+    {
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT `fence` FROM {MySqlSchema.Quote(_table)} WHERE `id` = @id";
+            cmd.Parameters.Add(MySqlSession.Param("@id", MySqlDbType.VarChar, key.Value));
+            var value = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            return value is null or DBNull ? 0 : Convert.ToInt64(value);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return 0; }
     }
 
     public async Task DeleteAsync(StateKey key, CancellationToken ct)

@@ -62,6 +62,16 @@ public interface IActor
     ValueTask<TResp> AskAsync<TResp>(object message, TimeSpan? timeout = null, CancellationToken ct = default);
     Task StopAsync();
 
+    /// <summary>
+    /// 落库时要声明的任期（租约的 <c>Term</c>）。默认 <c>null</c> = 不设围栏。
+    /// <para>
+    /// 放在 <see cref="IActor"/> 上而不是 <see cref="ActorBase{TState}"/> 上：<see cref="ActorSystem"/>
+    /// 只看得见接口，而围栏必须由容器在授予所有权时统一挂上——让每个业务 Actor 自己去拿租约，
+    /// 结果一定是有的 Actor 挂了、有的没挂，而「没挂」不会报错，只会静默不受保护。
+    /// </para>
+    /// </summary>
+    Func<long?>? Fence { get => null; set { } }
+
     /// <summary>激活失败的根因；非 null 说明这个实例已废，容器应该把它换掉而不是继续复用它。</summary>
     Exception? ActivationError { get; }
 
@@ -172,6 +182,16 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     /// <summary>真 = 本次激活用的是 <see cref="OnCreateDefault"/> 的默认值（库里没有这份状态）。</summary>
     protected bool IsNewState => _isNewState;
+
+    /// <summary>
+    /// 本次写入要声明的任期（租约的 <c>Term</c>）。<c>null</c> = 不设围栏。
+    /// <para>
+    /// 由 <see cref="ActorSystem"/> 在授予所有权时挂上，Actor 自己不关心租约怎么来的——
+    /// 它只需要在每次落库时问一句「我现在是第几任」。做成委托而不是值，是因为每次落库都要现取：
+    /// 缓存一次就等于在租约易手之后继续用旧任期写，而那正是围栏要拦的事。
+    /// </para>
+    /// </summary>
+    public Func<long?>? Fence { get; set; }
 
     public event Action<ActorId, Exception>? PersistError;
 
@@ -380,6 +400,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private async ValueTask<long> WriteStateAsync(CancellationToken ct)
     {
         var key = StateKey.Of(Id);
+        // 围栏：本次写入声明的任期（租约的 Term）。null = 不设围栏（单节点，或这块状态不归租约管）。
+        // 每次落库现取，不用构造时那一次：租约可能在两次落库之间易手，取到旧值就等于没保护。
+        long? fence = Fence?.Invoke();
         if (_partitioned is not null && !_dirtyAll && _dirtyPartitions.Count > 0
             && State is IPartitionedState partitioned)
         {
@@ -393,7 +416,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             {
                 if (_writeBatcher is null)
                     return await _partitioned
-                        .SavePartitionsAsync(key, State, _version, dirty, ct).ConfigureAwait(false);
+                        .SavePartitionsAsync(key, State, _version, dirty, fence, ct).ConfigureAwait(false);
+
+                // 合批路径还不支持围栏（每批里混着不同租约的状态，围栏要跟版本号一样进批量条件）。
+                // 这里明确拒绝而不是把任期丢掉：丢掉任期等于「配了租约但写入不受保护」，
+                // 而那正是围栏存在要防的事，且它在单机上跑得好好的，只有真出现双主时才暴露。
+                if (fence is not null)
+                    throw new NotSupportedException(
+                        $"合批写入不支持围栏（Actor {Id}，任期 {fence}）：" +
+                        "多节点部署请关掉写合批（StateWriteBatcher）或改用单文档状态仓储。");
 
                 var outcome = await _writeBatcher
                     .SubmitAsync(new StateWrite<TState>(key, State, _version, dirty), ct).ConfigureAwait(false);
@@ -406,7 +437,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             }
         }
 
-        return await _repository.SaveAsync(key, State, _version, ct).ConfigureAwait(false);
+        return await _repository.SaveAsync(key, State, _version, fence, ct).ConfigureAwait(false);
     }
 
     /// <summary>写成功之后清脏标记。两条落库路径共用，少一处就会永久重写同一批分区。</summary>

@@ -23,6 +23,35 @@ public sealed class StateConflictException : Exception
     }
 }
 
+/// <summary>
+/// 写入被围栏拒绝：库里那份状态是由「更高任期」的节点写的。
+/// <para>
+/// 与 <see cref="StateConflictException"/> 的区别是<b>该怎么办</b>：版本冲突通常是「重载再试」，
+/// 围栏拒绝是「你已经不是这块状态的合法持有者」——重载再试只会写坏数据，
+/// 正确的反应是停止服务、让新的持有者接手。把它和版本冲突混成一个类型，
+/// 调用方一定会按版本冲突处理，于是旧节点把新节点的写入覆盖回去。
+/// </para>
+/// </summary>
+public sealed class StateFencedException : Exception
+{
+    public string StateId { get; }
+
+    /// <summary>本节点写入时声明的任期。</summary>
+    public long WriterFence { get; }
+
+    /// <summary>库里已经记下的任期（比 <see cref="WriterFence"/> 大）。</summary>
+    public long StoredFence { get; }
+
+    public StateFencedException(StateKey key, long writerFence, long storedFence)
+        : base($"状态 {key} 已被任期 {storedFence} 的节点写过，本节点的任期是 {writerFence}：" +
+               "说明租约已经易手，这次写入不能落库。")
+    {
+        StateId = key.Value;
+        WriterFence = writerFence;
+        StoredFence = storedFence;
+    }
+}
+
 /// <summary>从仓储读回来的状态 + 它的版本号（0 = 不存在）。</summary>
 public readonly record struct StateEnvelope<TState>(TState State, long Version) where TState : class, new();
 
@@ -44,7 +73,27 @@ public interface IStateRepository<TState> where TState : class, new()
     Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct);
 
     /// <summary>写入并返回新版本号；<paramref name="expectedVersion"/> 不匹配时抛 <see cref="StateConflictException"/>。</summary>
-    Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct);
+    /// <remarks>等价于 <see cref="SaveAsync(StateKey, TState, long, long?, CancellationToken)"/> 传 <c>fence: null</c>。</remarks>
+    Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+        => SaveAsync(key, state, expectedVersion, null, ct);
+
+    /// <summary>
+    /// 带围栏的写入：<paramref name="fence"/> 是本次写入声明的任期（租约的 <c>Term</c>）。
+    /// <para>
+    /// <c>null</c> 表示「这次写入不设围栏」（单节点部署，或这个状态不归任何租约管）：行为与四参重载一致，
+    /// 也不会去改库里记下的任期。给了值就必须 <b>不小于</b> 库里记下的任期，否则抛
+    /// <see cref="StateFencedException"/>；写成功时把库里的任期更新成这个值。
+    /// </para>
+    /// <para>
+    /// 为什么必须是「不小于」而不是「大于」：同一个任期要能反复写（一个任期内有多少次落库都合法），
+    /// 而任期只在一个节点接手另一个节点时递增。用「大于」会让同一个节点的第二次写入被自己挡住。
+    /// </para>
+    /// <para>
+    /// 为什么围栏要跟状态存在同一条记录里：分两次读写（先查任期再写状态）之间就是那个要防的窗口，
+    /// 旧节点在窗口里照样能写进去。校验必须和写入是同一个原子操作。
+    /// </para>
+    /// </summary>
+    Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct);
 
     Task DeleteAsync(StateKey key, CancellationToken ct);
 
@@ -82,7 +131,7 @@ public interface IStateRepository<TState> where TState : class, new()
 public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
     where TState : class, new()
 {
-    private sealed record Entry(byte[] Bytes, long Version);
+    private sealed record Entry(byte[] Bytes, long Version, long Fence);
 
     /// <summary>
     /// 状态快照用的 JSON 元数据。默认 <c>null</c> 走反射（JIT 宿主上的老行为）。
@@ -121,7 +170,11 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
     public int EstimateBytes(StateKey key, TState state)
         => _store.TryGetValue(key.Value, out var entry) ? entry.Bytes.Length : -1;
 
+    /// <summary>不带围栏的写入（单节点部署，或这块状态不归任何租约管）。</summary>
     public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+        => SaveAsync(key, state, expectedVersion, null, ct);
+
+    public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct)
     {
         while (true)
         {
@@ -130,10 +183,15 @@ public sealed class InMemoryStateRepository<TState> : IStateRepository<TState>
             if (actual != expectedVersion)
                 throw new StateConflictException(key, expectedVersion, actual);
 
+            // 围栏先判再写：与版本检查同一次 TryUpdate 里生效，所以不存在「查过了、写之前被别人抬走」的窗口
+            long storedFence = existing?.Fence ?? 0;
+            if (fence is { } writer && writer < storedFence)
+                throw new StateFencedException(key, writer, storedFence);
+
             var bytes = TypeInfo is null
                 ? JsonSerializer.SerializeToUtf8Bytes(state)
                 : JsonSerializer.SerializeToUtf8Bytes(state, TypeInfo);
-            var next = new Entry(bytes, expectedVersion + 1);
+            var next = new Entry(bytes, expectedVersion + 1, fence ?? storedFence);
             bool ok = existing is null
                 ? _store.TryAdd(key.Value, next)
                 : _store.TryUpdate(key.Value, next, existing);   // 比对整条，等价于「版本没被别人改过」

@@ -259,7 +259,7 @@ public static partial class SelfTestSuite
         public bool Fail;
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
-        public Task<long> SaveAsync(StateKey key, PlayerState state, long version, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long version, long? fence, CancellationToken ct)
             => Fail ? Task.FromException<long>(new IOException("injected save failure"))
                 : _inner.SaveAsync(key, state, version, ct);
         public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);

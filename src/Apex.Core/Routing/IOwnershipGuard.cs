@@ -15,4 +15,18 @@ public interface IOwnershipGuard
 
     /// <summary>失去归属的原因，给运维看的一句话；<see cref="IsHeld"/> 为 true 时是 null。</summary>
     string? LostReason { get; }
+
+    /// <summary>
+    /// 当前任期的编号，每次易手 +1；没有租约的实现返回 <c>null</c>（= 落库不设围栏）。
+    /// <para>
+    /// 它同时是「换手次数」和「写入许可的代号」：<see cref="Apex.Actors.ActorBase{TState}"/> 每次落库都把它
+    /// 交给仓储，仓储只接受不小于库里已记任期的写入。这样「旧节点在租约易手之后还在写」会被数据库挡掉，
+    /// 而不再只依赖旧节点自己有没有发现租约丢了。
+    /// </para>
+    /// <para>
+    /// 默认 <c>null</c>：假闸门（测试用）与单节点实现不必为此编一个假任期——编一个 0 会让
+    /// 库里记下 0 并让之后的多节点部署永远写不进去。
+    /// </para>
+    /// </summary>
+    long? Term => null;
 }

@@ -812,6 +812,7 @@ public static partial class SelfTestSuite
         await SelfTestLease.RunAsync(clientTransport);
         await SelfTestLoginClaims.RunAsync();
         await SelfTestRedirect.RunAsync();
+        await SelfTestFencing.RunAsync();
         await DeviceKickAsync();
         await AdminMessagesAsync();
         PartitionContractAsync();
@@ -915,7 +916,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => throw new InvalidOperationException("仓储不可用（自测注入）");
 
-        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
             => Task.FromResult(expectedVersion + 1);
 
         public Task DeleteAsync(StateKey key, CancellationToken ct) => Task.CompletedTask;
@@ -939,7 +940,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
 
-        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
             => _inner.SaveAsync(key, state, expectedVersion, ct);
 
         public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);

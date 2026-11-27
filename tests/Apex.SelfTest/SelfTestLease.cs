@@ -52,7 +52,7 @@ public static class SelfTestLease
         public Task<StateEnvelope<LeaseState>?> LoadAsync(StateKey key, CancellationToken ct)
             => inner.LoadAsync(key, ct);
 
-        public Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             if (Break) throw new OperationCanceledException("模拟：存储层单次调用超时（不是停机）");
             return inner.SaveAsync(key, state, expectedVersion, ct);
@@ -95,7 +95,7 @@ public static class SelfTestLease
             return null;
         }
 
-        public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
+        public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             var written = await inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);
             if (expectedVersion > 0 && Interlocked.Exchange(ref Armed, 0) == 1)
@@ -113,7 +113,7 @@ public static class SelfTestLease
         public Task<StateEnvelope<LeaseState>?> LoadAsync(StateKey key, CancellationToken ct)
             => inner.LoadAsync(key, ct);
 
-        public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
+        public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             if (Hang) await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
             return await inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);

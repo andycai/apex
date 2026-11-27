@@ -115,7 +115,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
 
-        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             Saves++;
             return _inner.SaveAsync(key, state, expectedVersion, ct);
@@ -133,7 +133,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => Task.FromResult<StateEnvelope<PlayerState>?>(null);
 
-        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
             => Task.FromResult(expectedVersion + 1);
 
         public Task DeleteAsync(StateKey key, CancellationToken ct) => Task.CompletedTask;

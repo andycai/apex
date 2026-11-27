@@ -35,8 +35,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
 
-        public async Task<long> SaveAsync(
-            StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public async Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             Interlocked.Increment(ref Saves);
             if (Gate is { } gate) await gate().ConfigureAwait(false);

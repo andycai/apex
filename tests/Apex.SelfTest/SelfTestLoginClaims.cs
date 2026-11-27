@@ -229,7 +229,7 @@ public static class SelfTestLoginClaims
             Holder = "node-b:1",
             Term = (now?.State.Term ?? 0) + 1,
         };
-        await gated.SaveAsync(LoginClaimRegistry.KeyOf(Uid), theirs, now?.Version ?? 0, default).ConfigureAwait(false);
+        await gated.SaveAsync(LoginClaimRegistry.KeyOf(Uid), theirs, now?.Version ?? 0, null, default).ConfigureAwait(false);
         CheckEq("[110] 新会话那一代仍在被校验（被别的节点顶掉时能踢）",
             await host.SweepClaimsAsync().ConfigureAwait(false), 1);
     }
@@ -305,7 +305,7 @@ public static class SelfTestLoginClaims
         public Task<StateEnvelope<LoginClaim>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
 
-        public async Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, CancellationToken ct)
+        public async Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, long? fence, CancellationToken ct)
         {
             var now = Interlocked.Increment(ref _inFlight);
             InterlockedMax(ref _maxConcurrent, now);
@@ -363,7 +363,7 @@ public static class SelfTestLoginClaims
         public Task<StateEnvelope<LoginClaim>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
 
-        public async Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, CancellationToken ct)
+        public async Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, long? fence, CancellationToken ct)
         {
             // 只卡第一笔：第二笔（重登那一笔）必须能正常往下走，否则测不出「晚到的旧笔」。
             if (Interlocked.Increment(ref _saves) == 1)
@@ -390,7 +390,7 @@ public static class SelfTestLoginClaims
         public Task<StateEnvelope<LoginClaim>?> LoadAsync(StateKey key, CancellationToken ct)
             => FailLoads > 0 ? throw new InvalidOperationException("模拟：读超时") : _inner.LoadAsync(key, ct);
 
-        public Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, long? fence, CancellationToken ct)
             => FailSaves > 0 ? throw new InvalidOperationException("模拟：写超时") : _inner.SaveAsync(key, state, expectedVersion, ct);
 
         public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);

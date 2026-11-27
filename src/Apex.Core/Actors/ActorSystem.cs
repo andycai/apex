@@ -18,6 +18,7 @@ public sealed class ActorSystem : IAsyncDisposable
     }
 
     private readonly Func<ActorId, IClock, IActor> _factory;
+    private readonly Func<long?>? _fence;
     private readonly ConcurrentDictionary<ActorId, Slot> _actors = new();
     private readonly TimeSpan _idleTimeout;
     private readonly int _maxActors;
@@ -170,13 +171,19 @@ public sealed class ActorSystem : IAsyncDisposable
     /// （走 StopAsync：内存状态必须先落库，光从字典删掉不叫释放）。
     /// 这不是限流：没有可退休的实例时它拒绝新 Actor——另一种做法是把内存涨到 OOM。
     /// </param>
+    /// <param name="fence">
+    /// 落库时要声明的任期（租约的 <c>Term</c>），<c>null</c> = 不设围栏。
+    /// 每次落库都调用一次，不要在启动时求值后缓存：租约会在两次落库之间易手。
+    /// </param>
     public ActorSystem(
         Func<ActorId, IClock, IActor> factory,
         TimeSpan? idleTimeout = null,
         IClock? clock = null,
         int maxActors = 0,
-        TimeSpan? stuckThreshold = null)
+        TimeSpan? stuckThreshold = null,
+        Func<long?>? fence = null)
     {
+        _fence = fence;
         _factory = factory;
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
         _clock = clock ?? SystemClock.Instance;
@@ -197,6 +204,9 @@ public sealed class ActorSystem : IAsyncDisposable
     /// </summary>
     private IActor Track(IActor actor)
     {
+        // 围栏在这里挂、而不是在工厂里：容器是唯一知道「这个部署有没有租约」的地方，
+        // 让每个 Actor 自己去拿租约的组织方式，结果一定是有的挂了、有的没挂，而没挂不会报错。
+        if (_fence is not null) actor.Fence = _fence;
         actor.PersistError += OnPersistError;
         return actor;
     }

@@ -146,6 +146,9 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     /// <summary>当前任期号。易手时 +1，是「第几任持有者」的唯一标识。</summary>
     public long Term => Interlocked.Read(ref _term);
 
+    /// <summary>显式实现：接口上的是 <c>long?</c>（没有租约 = 不设围栏），实现类上是非空的 <c>long</c>。</summary>
+    long? IOwnershipGuard.Term => Term;
+
     /// <summary>最后一次续租成功的到期时刻，运维用它判断「还剩多久就会被别人接手」。</summary>
     public DateTimeOffset ExpiresAtUtc =>
         new(Interlocked.Read(ref _expiresAtTicks), TimeSpan.Zero);

@@ -186,6 +186,17 @@ public sealed class MySqlPartitionedStateRepository<TState> : IPartitionedStateB
     public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
         => SavePartitionsAsync(key, state, expectedVersion, state.Partitions, ct);
 
+    /// <summary>
+    /// 带围栏的写：分区仓储暂不支持，给了任期就明确抛错。
+    /// <para>
+    /// 为什么不是「忽略任期照写」：那等于给出一个不成立的保证——调用方以为租约易手后的旧写会被拒，
+    /// 实际照写不误，而症状只会在真正发生双主时才出现。半做的围栏比没有围栏更危险，
+    /// 所以这里选「立刻失败」而不是「静默降级」。要支持的话，围栏列得跟 <c>v</c> 一样进每一条分区行。
+    /// </para>
+    /// </summary>
+    public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct)
+        => ((IPartitionedStateRepository<TState>)this).SavePartitionsAsync(key, state, expectedVersion, state.Partitions, fence, ct);
+
     public async Task<long> SavePartitionsAsync(StateKey key, TState state, long expectedVersion,
         IReadOnlyList<StatePartition> dirty, CancellationToken ct)
     {

@@ -167,7 +167,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<ProbeState>?> LoadAsync(StateKey key, CancellationToken ct)
             => Task.FromResult<StateEnvelope<ProbeState>?>(null);
 
-        public Task<long> SaveAsync(StateKey key, ProbeState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, ProbeState state, long expectedVersion, long? fence, CancellationToken ct)
             => Task.FromResult(expectedVersion + 1);
 
         public Task<long> SavePartitionsAsync(

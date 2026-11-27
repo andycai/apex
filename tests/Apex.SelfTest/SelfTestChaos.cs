@@ -193,7 +193,7 @@ public static partial class SelfTestSuite
             return await _inner.LoadAsync(key, ct).ConfigureAwait(false);
         }
 
-        public async Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public async Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             await Task.Delay(_delay, ct).ConfigureAwait(false);
             return await _inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);
@@ -213,7 +213,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
 
-        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
         {
             if (Interlocked.Decrement(ref _remainingFailures) >= 0)
                 throw new IOException("injected slow-disk failure");

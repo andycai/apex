@@ -225,9 +225,13 @@ public sealed class ResilientStateRepository<TState> : IStateRepository<TState>
     public Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
         => _kernel.ExecuteAsync($"load {key.Value}", token => _inner.LoadAsync(key, token), ct);
 
+    /// <summary>不带围栏的写入：转发给内层时显式传 <c>null</c>，与装饰前的行为一致。</summary>
     public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+        => SaveAsync(key, state, expectedVersion, null, ct);
+
+    public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct)
         => _kernel.ExecuteAsync(
-            $"save {key.Value}", token => _inner.SaveAsync(key, state, expectedVersion, token), ct);
+            $"save {key.Value}", token => _inner.SaveAsync(key, state, expectedVersion, fence, token), ct);
 
     public Task DeleteAsync(StateKey key, CancellationToken ct)
         => _kernel.ExecuteAsync($"delete {key.Value}", token => _inner.DeleteAsync(key, token), ct);
@@ -267,9 +271,13 @@ public sealed class ResilientPartitionedStateRepository<TState> : IPartitionedSt
     public Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
         => _kernel.ExecuteAsync($"load {key.Value}", token => _inner.LoadAsync(key, token), ct);
 
+    /// <summary>不带围栏的写入：转发给内层时显式传 <c>null</c>，与装饰前的行为一致。</summary>
     public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+        => SaveAsync(key, state, expectedVersion, null, ct);
+
+    public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct)
         => _kernel.ExecuteAsync(
-            $"save {key.Value}", token => _inner.SaveAsync(key, state, expectedVersion, token), ct);
+            $"save {key.Value}", token => _inner.SaveAsync(key, state, expectedVersion, fence, token), ct);
 
     public Task<long> SavePartitionsAsync(
         StateKey key, TState state, long expectedVersion, IReadOnlyList<StatePartition> dirty, CancellationToken ct)

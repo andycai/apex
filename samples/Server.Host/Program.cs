@@ -1054,6 +1054,13 @@ internal static class Program
                 GracePeriod = TimeSpan.FromMilliseconds(graceMs),
                 Log = Console.WriteLine,
             });
+            // 落库被围栏拒绝 = 库里的任期已经比本节点新（租约被别人接手了）。
+            // 这时不能只记日志：闸门要到下一轮对账才关，而中间这段时间本节点写什么都写不进去，
+            // 内存里的状态却在往前走。走同一套停机编排，退出码同样用 LeaseLost——
+            // 对编排器来说「我被接管了」和「我发现我被接管了」是同一件事。
+            server.FencedWrite += (id, fenced) => gameHost.RequestShutdown(
+                $"写入被围栏拒绝（{id}：任期 {fenced.WriterFence} < 库里的 {fenced.StoredFence}）",
+                HostExitCodes.LeaseLost);
             // 失去归属租约就先回 503（闸门），然后走同一套停机编排退出——只回 503 不退出，
             // 等于让一个不该再服务的进程继续占着端口和连接，等人来重启。
             // 退出码用 LeaseLost：被接管的退出不是「滚动重启成功」，编排据此别再按原节奏拉起它。

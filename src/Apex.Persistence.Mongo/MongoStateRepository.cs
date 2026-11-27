@@ -100,6 +100,16 @@ public sealed class StateDocument<TState> where TState : class, new()
 
     [BsonElement("updatedAt")]
     public DateTime UpdatedAtUtc { get; set; }
+
+    /// <summary>
+    /// 最后一次成功写入时声明的任期（租约的 <c>Term</c>）。0/缺失 = 没有围栏。
+    /// <para>
+    /// 与 <see cref="Version"/> 是两件事：版本防「同一任期内两个人同时写」，围栏防
+    /// 「上一个任期的节点在租约易手之后还在写」。前者可以重载重试，后者重试一辈子也写不进去。
+    /// </para>
+    /// </summary>
+    [BsonElement("fence")]
+    public long Fence { get; set; }
 }
 
 public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAtomicListAppend
@@ -202,7 +212,11 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
         }
     }
 
-    public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+    /// <summary>不带围栏的写入（单节点部署，或这块状态不归任何租约管）。</summary>
+    public Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, CancellationToken ct)
+        => SaveAsync(key, state, expectedVersion, null, ct);
+
+    public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct)
     {
         using var timeout = LinkedTimeout(ct);
         var id = key.Value;
@@ -213,6 +227,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
             State = state,
             Version = next,
             UpdatedAtUtc = DateTime.UtcNow,
+            Fence = fence ?? 0,
         };
 
         if (expectedVersion == 0)
@@ -230,20 +245,53 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
             }
         }
 
-        // 条件写：filter 带上版本，别人先写了就匹配不到，绝不覆盖
+        // 条件写：filter 带上版本（别人先写了就匹配不到），再带上围栏（任期比自己新的就匹配不到）。
+        // 两者放在同一个 filter 里，所以「查任期」和「写状态」之间没有可乘之机。
+        var filter = Builders<StateDocument<TState>>.Filter.And(
+            Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, id),
+            Builders<StateDocument<TState>>.Filter.Eq(d => d.Version, expectedVersion));
+
+        if (fence is { } writer)
+        {
+            // 老文档没有 fence 字段，而 Mongo 的类型括号比较不会让「缺失」匹配 $lte 数字，
+            // 所以必须显式把「字段不存在」也放进来，否则升级后第一笔写入就永远写不进去。
+            var fenceFilter = Builders<StateDocument<TState>>.Filter.Or(
+                Builders<StateDocument<TState>>.Filter.Exists(d => d.Fence, false),
+                Builders<StateDocument<TState>>.Filter.Lte(d => d.Fence, writer));
+            filter = Builders<StateDocument<TState>>.Filter.And(filter, fenceFilter);
+        }
+
         var result = await _collection.ReplaceOneAsync(
-            Builders<StateDocument<TState>>.Filter.And(
-                Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, id),
-                Builders<StateDocument<TState>>.Filter.Eq(d => d.Version, expectedVersion)),
+            filter,
             doc,
             new ReplaceOptions { IsUpsert = false },
             timeout.Token).ConfigureAwait(false);
 
         if (result.MatchedCount == 0)
-            throw new StateConflictException(key, expectedVersion,
-                await ReadVersionAsync(id, timeout.Token).ConfigureAwait(false));
+        {
+            var (version, storedFence) = await ReadVersionAndFenceAsync(id, timeout.Token).ConfigureAwait(false);
+            // 版本对得上却写不进去，只可能是围栏挡的——必须报「围栏」而不是「版本冲突」，
+            // 否则上层会重载重试，而这条路重试多少次都写不进去。
+            if (fence is { } mine && version == expectedVersion && mine < storedFence)
+                throw new StateFencedException(key, mine, storedFence);
+            throw new StateConflictException(key, expectedVersion, version);
+        }
 
         return next;
+    }
+
+    /// <summary>冲突时回读版本与任期；读不出来退化成 (当前版本, 0) —— 只影响错误信息，不影响判定顺序。</summary>
+    private async Task<(long Version, long Fence)> ReadVersionAndFenceAsync(string id, CancellationToken ct)
+    {
+        try
+        {
+            var current = await _collection
+                .Find(Builders<StateDocument<TState>>.Filter.Eq(d => d.Id, id))
+                .Project(d => new StateDocument<TState> { Version = d.Version, Fence = d.Fence })
+                .FirstOrDefaultAsync(ct).ConfigureAwait(false);
+            return current is null ? (-1, 0) : (current.Version, current.Fence);
+        }
+        catch (Exception) { return (-1, 0); }
     }
 
     /// <summary>

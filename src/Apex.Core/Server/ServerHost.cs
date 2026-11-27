@@ -475,6 +475,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// </summary>
     public event Action<string>? Notice;
 
+    /// <summary>
+    /// 某次落库被围栏拒绝（库里那份状态的任期比本节点新）。
+    /// <para>
+    /// 这不是「偶发失败」，是<b>本节点已经不该再服务</b>的硬证据：租约被别人接手了，
+    /// 本进程接下来写什么都写不进去，而内存里的状态还在往前走。所以宿主要拿它触发停机，
+    /// 而不是记一笔日志继续跑——继续跑的唯一结果是对玩家显示成功、对库没生效。
+    /// </para>
+    /// </summary>
+    public event Action<ActorId, Persistence.StateFencedException>? FencedWrite;
+
+    /// <summary>被围栏拒绝的落库次数，供探针与日志尾部看出趋势。</summary>
+    public long FencedWrites => Interlocked.Read(ref _fencedWrites);
+
+    private long _fencedWrites;
+
     public ServerHost(ITransport transport, ServerOptions? options = null)
     {
         _transport = transport;
@@ -538,7 +553,23 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         Actors = _options.ActorFactory is null
             ? null
             : new ActorSystem(_options.ActorFactory, _options.ActorIdleTimeout, _options.Clock, _options.ActorMaxCount,
-                _options.ActorStuckThreshold);
+                _options.ActorStuckThreshold,
+                // 围栏只在配了租约时挂：单节点没有「任期」这回事，编一个 0 会让库记下 0
+                // 并让之后启用的多节点部署永远写不进去（0 不大于任何已经记下的任期）。
+                _options.OwnershipGuard is { } ownershipGuard ? () => ownershipGuard.Term : null);
+        if (Actors is not null)
+        {
+            // 围栏拒绝必须是「立刻停机」，不能像普通落库失败那样重试：任期已经被别人抬高了，
+            // 这个进程写进去的每一笔都会被拒，而它内存里的状态还在往前走——那是最坏的一种「看起来在服务」。
+            Actors.PersistError += (id, error) =>
+            {
+                if (error is not StateFencedException fenced) return;
+                Interlocked.Increment(ref _fencedWrites);
+                Notice?.Invoke($"[fence] 写入被围栏拒绝：{id}（{error.Message}）");
+                FencedWrite?.Invoke(id, fenced);
+            };
+        }
+
         // 这里就是「handler 的依赖从哪来」的唯一答案。故意不登记 ServerHost 自己：
         // 登记了等于把 session.Server 那条后门换个门牌重新开出来。
         Services = new ServerServices()

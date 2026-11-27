@@ -260,7 +260,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<BatchTestState>?> LoadAsync(StateKey key, CancellationToken ct)
             => Task.FromResult<StateEnvelope<BatchTestState>?>(null);
 
-        public Task<long> SaveAsync(StateKey key, BatchTestState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, BatchTestState state, long expectedVersion, long? fence, CancellationToken ct)
             => Task.FromResult(expectedVersion + 1);
 
         public Task<long> SavePartitionsAsync(StateKey key, BatchTestState state, long expectedVersion,
@@ -323,7 +323,7 @@ public static partial class SelfTestSuite
         public Task<StateEnvelope<BatchTestState>?> LoadAsync(StateKey key, CancellationToken ct)
             => Task.FromResult<StateEnvelope<BatchTestState>?>(null);
 
-        public Task<long> SaveAsync(StateKey key, BatchTestState state, long expectedVersion, CancellationToken ct)
+        public Task<long> SaveAsync(StateKey key, BatchTestState state, long expectedVersion, long? fence, CancellationToken ct)
             => Task.FromResult(expectedVersion + 1);
 
         public Task<long> SavePartitionsAsync(StateKey key, BatchTestState state, long expectedVersion,

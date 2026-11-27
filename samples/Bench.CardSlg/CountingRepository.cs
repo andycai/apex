@@ -86,7 +86,7 @@ public sealed class CountingRepository : IPartitionedStateBatchWriter<BenchPlaye
         return envelope;
     }
 
-    public Task<long> SaveAsync(StateKey key, BenchPlayerState state, long expectedVersion, CancellationToken ct)
+    public Task<long> SaveAsync(StateKey key, BenchPlayerState state, long expectedVersion, long? fence, CancellationToken ct)
     {
         // 分区仓储的整份写就是「把所有分区都算脏」——走同一条记账口径，
         // 否则两条路径的数字不可比。

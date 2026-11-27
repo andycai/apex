@@ -117,4 +117,28 @@ public interface IPartitionedStateRepository<TState> : IStateRepository<TState>
         long expectedVersion,
         IReadOnlyList<StatePartition> dirty,
         CancellationToken ct);
+
+    /// <summary>
+    /// 带围栏的分区写入。默认实现是<b>明确拒绝</b>，而不是忽略任期照写。
+    /// <para>
+    /// 为什么默认拒绝：围栏的意义是「租约易手之后旧节点的写落不了库」。忽略任期照写等于给出一个
+    /// 不成立的保证——调用方以为有保护，实际没有，而症状只会在真出现双主时暴露（那时损失已经发生）。
+    /// 半做的围栏比没有围栏更危险，所以这里选「立刻失败」。
+    /// </para>
+    /// <para>
+    /// 要支持的话：围栏值得像分区版本号 <c>v</c> 一样进每一条分区行，并与 <c>v</c> 同一个原子写。
+    /// </para>
+    /// </summary>
+    Task<long> SavePartitionsAsync(
+        StateKey key,
+        TState state,
+        long expectedVersion,
+        IReadOnlyList<StatePartition> dirty,
+        long? fence,
+        CancellationToken ct)
+        => fence is null
+            ? SavePartitionsAsync(key, state, expectedVersion, dirty, ct)
+            : throw new NotSupportedException(
+                $"分区仓储不支持围栏写入（状态 {key}，任期 {fence}）：" +
+                "多节点部署请改用单文档仓储，或先把围栏列扩展到分区表。");
 }

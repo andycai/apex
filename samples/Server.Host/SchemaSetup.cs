@@ -34,7 +34,12 @@ internal static class SchemaSetup
             // 版本表自己不能是迁移的一部分（要先有表才能记版本），所以单独建一次。
             await store.CreateSchemaAsync(ct).ConfigureAwait(false);
             var migrations = new SchemaMigrations(
-                [new SchemaStep(1, "基线：状态/定时器/outbox/审计/录像表", ct2 => RunParts(mysqlParts, ct2))]);
+            [
+                new SchemaStep(1, "基线：状态/定时器/outbox/审计/录像表", ct2 => RunParts(mysqlParts, ct2)),
+                // v2：状态表补 fence 列（归属租约的任期）。基线是 IF NOT EXISTS，对已有的表是空转，
+                // 所以老库必须真的 ALTER 一次——这一步重跑安全，建表动作自己会先查 information_schema。
+                new SchemaStep(2, "状态表补 fence 列（围栏任期）", ct2 => RunParts(mysqlParts, ct2)),
+            ]);
             await migrations.RunAsync(store, action, Console.WriteLine, ct: ct).ConfigureAwait(false);
         }
 

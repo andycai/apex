@@ -158,7 +158,7 @@ public static partial class SelfTestSuite
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
             => _inner.LoadAsync(key, ct);
-        public async Task<long> SaveAsync(StateKey key, PlayerState state, long version, CancellationToken ct)
+        public async Task<long> SaveAsync(StateKey key, PlayerState state, long version, long? fence, CancellationToken ct)
         {
             if (Fail) throw new IOException("injected host save failure");
             if (Hold) { Entered.TrySetResult(); await Release.Task; }
