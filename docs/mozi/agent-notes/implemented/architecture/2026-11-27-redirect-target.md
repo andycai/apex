@@ -81,6 +81,15 @@ Status: implemented
 - 仍然没做的：客户端侧接线（本仓库只负责推出去）；客户端拿到目标后「带着会话续连」的握手（当前是重新登录）；
   环不随节点增减变化（`PlayerRouter.SetNodes` 至今没有调用者）；写入 fencing。
 
+## 映射为什么不写在宿主的 `Program.cs` 里
+
+最初的重定向映射是 `samples/Server.Host/Program.cs` 里的两个 lambda，自测又各写一份同样的 lambda——
+那种断言测的是自测自己：**宿主把 `port` 丢了，`[114]` 照样全绿**（独立验收 B 指出）。现在映射在
+`samples/Demo.Server/RedirectWiring.cs`（`Resolve` / `Notice`），宿主与自测共用一份；`[114]` 的
+`WiringAsync` 直接断言它（含 `port` 越界按「没有地址」下发、`null` 节点名不抛、IPv6 补方括号）。
+反向检查：把 `Notice` 的 `Port` 写死成 0 → `FAIL [114] 重定向里带可直接连接的地址 (10.0.0.1:0)`
+与 `FAIL [114] 推送帧里的 host/port 原样过一遍 protobuf`。
+
 ## 回归入口
 
 - `tests/Apex.SelfTest/SelfTestRedirect.cs`（`[114]`）：没配钩子时第一帧就是 `421` 本身且文案一字不差；

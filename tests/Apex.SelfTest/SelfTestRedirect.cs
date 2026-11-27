@@ -26,6 +26,10 @@ public static class SelfTestRedirect
     private const int PeerPort = 7101;
     private const string PeerHost = "10.0.0.1";
 
+    /// <summary>运维会写进 --node-address 的那种表。生产路径与自测共用 <see cref="RedirectWiring"/>。</summary>
+    private static readonly Dictionary<string, (string Host, int Port)> Addresses =
+        new(StringComparer.Ordinal) { ["node-a"] = (PeerHost, PeerPort) };
+
     public static async Task RunAsync()
     {
         await TextOnlyAsync().ConfigureAwait(false);
@@ -37,6 +41,7 @@ public static class SelfTestRedirect
         await ForwardFailureAsync().ConfigureAwait(false);
         await ResolveOnlyAsync().ConfigureAwait(false);
         await NonRpcDoesNotPushAsync().ConfigureAwait(false);
+        WiringAsync();
         PortBoundAsync();
     }
 
@@ -53,7 +58,7 @@ public static class SelfTestRedirect
             .ConfigureAwait(false);
 
         // 第一帧就必须是那条拒绝本身：多出来的推送会说明「没配钩子也发了帧」。
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 没配重定向钩子时第一帧就是拒绝本身（不多发帧）",
             frame.IsError && frame.RequestId == 2, $"(error={frame.IsError}, req={frame.RequestId})");
@@ -68,16 +73,8 @@ public static class SelfTestRedirect
         long uid = UidOwnedBy("node-a");
         var (host, port) = await StartAsync(
                 uid,
-                resolve: node => node == "node-a"
-                    ? new RedirectTarget(node, PeerHost, PeerPort)
-                    : new RedirectTarget(node),
-                notice: target => new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
-                    new G2C_RedirectPush
-                    {
-                        Node = target.Node,
-                        Host = target.Host ?? string.Empty,
-                        Port = (uint)Math.Max(0, target.Port),
-                    }.ToByteArray()))
+                resolve: node => RedirectWiring.Resolve(Addresses, node),
+                notice: RedirectWiring.Notice)
             .ConfigureAwait(false);
         await using var _scope = host;
         using var client = new FrameClient(port);
@@ -86,7 +83,7 @@ public static class SelfTestRedirect
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 3, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
 
-        var redirect = await client.ReadAsync().ConfigureAwait(false);
+        var redirect = await ReadFrameAsync(client).ConfigureAwait(false);
         Check("[114] 拒绝之前先推一帧可解析的重定向",
             redirect.MsgId == MsgIds.G2C_RedirectPush && !redirect.IsError, $"(msgId={redirect.MsgId})");
         var target = G2C_RedirectPush.Parser.ParseFrom(redirect.Payload.ToArray());
@@ -94,7 +91,7 @@ public static class SelfTestRedirect
         Check("[114] 重定向里带可直接连接的地址",
             target.Host == PeerHost && target.Port == PeerPort, $"({target.Host}:{target.Port})");
 
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 重定向之后仍然回 421（不是替换掉拒绝）",
             frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
@@ -146,13 +143,13 @@ public static class SelfTestRedirect
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 4, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
 
-        var redirect = await client.ReadAsync().ConfigureAwait(false);
+        var redirect = await ReadFrameAsync(client).ConfigureAwait(false);
         var target = G2C_RedirectPush.Parser.ParseFrom(redirect.Payload.ToArray());
         Check("[114] 解析不到地址时仍推这一帧，只是 host 为空",
             redirect.MsgId == MsgIds.G2C_RedirectPush && target.Host.Length == 0 && target.Port == 0,
             $"(msgId={redirect.MsgId}, host=「{target.Host}」, port={target.Port})");
 
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 没有地址时文案退回改动前那一句",
             error.Code == ErrorCodes.WrongNode && error.Message == "该玩家归节点 node-a，请重连",
@@ -165,7 +162,7 @@ public static class SelfTestRedirect
         long uid = UidOwnedBy("node-a");
         var (host, port) = await StartAsync(
                 uid,
-                resolve: node => new RedirectTarget(node, PeerHost, PeerPort),
+                resolve: node => RedirectWiring.Resolve(Addresses, node),
                 notice: _ => throw new InvalidOperationException("模拟：客户端编解码器炸了"))
             .ConfigureAwait(false);
         await using var _scope = host;
@@ -177,7 +174,7 @@ public static class SelfTestRedirect
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 5, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
 
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 推送钩子抛异常时 421 仍然到达",
             frame.IsError && error.Code == ErrorCodes.WrongNode && error.Message.Contains("10.0.0.1:7101", StringComparison.Ordinal),
@@ -205,7 +202,7 @@ public static class SelfTestRedirect
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 6, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
 
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 解析钩子抛异常时不把 421 换成 500",
             frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
@@ -226,17 +223,11 @@ public static class SelfTestRedirect
         int pushes = 0;
         var (host, port) = await StartAsync(
                 uid,
-                resolve: node => new RedirectTarget(node, PeerHost, PeerPort),
+                resolve: node => RedirectWiring.Resolve(Addresses, node),
                 notice: target =>
                 {
                     pushes++;
-                    return new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
-                        new G2C_RedirectPush
-                        {
-                            Node = target.Node ?? string.Empty,
-                            Host = target.Host ?? string.Empty,
-                            Port = (uint)Math.Max(0, target.Port),
-                        }.ToByteArray());
+                    return RedirectWiring.Notice(target);
                 })
             .ConfigureAwait(false);
         await using var _scope = host;
@@ -260,10 +251,10 @@ public static class SelfTestRedirect
         // 最后一条是 RPC：TCP 有序，它被处理时前三条一定已经处理完了。
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 9, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
-        var push = await client.ReadAsync().ConfigureAwait(false);
+        var push = await ReadFrameAsync(client).ConfigureAwait(false);
         Check("[114] 只有 RPC 才推：三条单向帧之后第一帧推送来自那条 RPC",
             push.MsgId == MsgIds.G2C_RedirectPush, $"(msgId={push.MsgId})");
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         Check("[114] 单向帧不产生额外推送（推送数等于 RPC 数）", pushes == 1, $"（实际 {pushes} 次）");
         Check("[114] 单向帧仍然被拒绝（只是不走推送）",
             frame.IsError && ErrorPayload.Decode(frame.Payload.Span).Code == ErrorCodes.WrongNode,
@@ -279,7 +270,7 @@ public static class SelfTestRedirect
         long uid = UidOwnedBy("node-a");
         var (host, port) = await StartAsync(
                 uid,
-                resolve: node => new RedirectTarget(node, PeerHost, PeerPort),
+                resolve: node => RedirectWiring.Resolve(Addresses, node),
                 notice: null)
             .ConfigureAwait(false);
         await using var _scope = host;
@@ -289,7 +280,7 @@ public static class SelfTestRedirect
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 8, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
 
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 只配解析时第一帧就是拒绝（不发帧）", frame.IsError && frame.RequestId == 8,
             $"(error={frame.IsError}, req={frame.RequestId})");
@@ -314,7 +305,7 @@ public static class SelfTestRedirect
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 10, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
 
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 解析钩子抛取消类异常时仍然回 421（不豁免 OperationCanceledException）",
             error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
@@ -352,11 +343,11 @@ public static class SelfTestRedirect
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 7, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
 
-        var redirect = await client.ReadAsync().ConfigureAwait(false);
+        var redirect = await ReadFrameAsync(client).ConfigureAwait(false);
         Check("[114] 转发失败的 503 之前也推了目标（503 的文案正是「重连到其它节点」）",
             redirect.MsgId == MsgIds.G2C_RedirectPush, $"(msgId={redirect.MsgId})");
 
-        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 转发失败仍然是 503，没有被重定向顶掉",
             error.Code == ErrorCodes.Unavailable, $"(code={error.Code})");
@@ -370,6 +361,47 @@ public static class SelfTestRedirect
         Check("[114] 没有 host 时不算有地址", !new RedirectTarget("node-a").HasAddress);
         Check("[114] 正常端口才算有地址", new RedirectTarget("node-a", PeerHost, PeerPort).HasAddress);
     }
+
+    /// <summary>
+    /// 生产用的那份映射（<see cref="RedirectWiring"/>）本身：宿主与自测共用它，
+    /// 所以「宿主把 port 写丢」这种错在这里就会红。
+    /// </summary>
+    private static void WiringAsync()
+    {
+        var resolved = RedirectWiring.Resolve(Addresses, "node-a");
+        Check("[114] 地址表命中的节点带地址", resolved.HasAddress && resolved.Host == PeerHost,
+            $"({resolved.Host}:{resolved.Port})");
+        var unknown = RedirectWiring.Resolve(Addresses, "node-z");
+        Check("[114] 地址表里没有的节点只带节点名", !unknown.HasAddress && unknown.Node == "node-z",
+            $"({unknown.Node}/{unknown.Host})");
+
+        var frame = RedirectWiring.Notice(resolved);
+        Check("[114] 推送帧的号与角色是 notify", frame.MsgId == MsgIds.G2C_RedirectPush
+            && (frame.Flags & FrameFlags.Notify) != 0, $"(msgId={frame.MsgId}, flags={frame.Flags})");
+        var decoded = G2C_RedirectPush.Parser.ParseFrom(frame.Payload.ToArray());
+        Check("[114] 推送帧里的 host/port 原样过一遍 protobuf",
+            decoded.Host == PeerHost && decoded.Port == PeerPort, $"({decoded.Host}:{decoded.Port})");
+
+        var noAddress = G2C_RedirectPush.Parser.ParseFrom(RedirectWiring.Notice(unknown).Payload.ToArray());
+        Check("[114] 没有地址时两个字段是空值而不是 null（protobuf 拒绝 null 字符串）",
+            noAddress.Host.Length == 0 && noAddress.Port == 0 && noAddress.Node == "node-z",
+            $"({noAddress.Host}/{noAddress.Port})");
+        var outOfRange = G2C_RedirectPush.Parser.ParseFrom(
+            RedirectWiring.Notice(new RedirectTarget("node-a", PeerHost, 70000)).Payload.ToArray());
+        Check("[114] 端口越界时按「没有地址」下发，不把连不上的端口推给客户端",
+            outOfRange.Host.Length == 0 && outOfRange.Port == 0, $"({outOfRange.Host}:{outOfRange.Port})");
+
+        Check("[114] IPv6 地址在人话里补方括号",
+            new RedirectTarget("node-a", "::1", 7101).ToString() == "node-a（[::1]:7101）",
+            new RedirectTarget("node-a", "::1", 7101).ToString());
+        Check("[114] 节点名为空时不抛，只留括号里那截",
+            new RedirectTarget(null).ToString().Length == 0,
+            new RedirectTarget(null).ToString());
+    }
+
+    /// <summary>读一帧，但带超时：推送被短路时应当变红，而不是把整套自测挂住。</summary>
+    private static Task<Frame> ReadFrameAsync(FrameClient client)
+        => client.ReadAsync().WaitAsync(TimeSpan.FromSeconds(15));
 
     /// <summary>找第一个归 node-a 的 uid：环是算出来的，不写死。</summary>
     private static long UidOwnedBy(string node)
@@ -385,7 +417,7 @@ public static class SelfTestRedirect
     {
         await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 1, new AddCoinsReq { Delta = 1 }))
             .ConfigureAwait(false);
-        var reply = await client.ReadAsync().ConfigureAwait(false);
+        var reply = await ReadFrameAsync(client).ConfigureAwait(false);
         Check("[114] 登录成功（后续请求才会撞归属闸）", !reply.IsError, $"(msgId={reply.MsgId})");
     }
 

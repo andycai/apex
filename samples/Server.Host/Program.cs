@@ -53,7 +53,12 @@ internal static class Program
         // 那是「你配的东西不对」，不是程序缺陷——带栈冒出去会让人去查代码。
         catch (ArgumentException ex) when (ex.ParamName is "args" or "options")
         {
-            Console.Error.WriteLine($"[args] {ex.Message}");
+            // .NET 会把 paramName 拼进 Message（"… (Parameter 'args')"）：运维看到这个
+            // 尾巴只会去查参数名，而这里要传达的是「哪一段输入错了」。
+            var text = ex.ParamName is null
+                ? ex.Message
+                : ex.Message.Replace($" (Parameter '{ex.ParamName}')", string.Empty, StringComparison.Ordinal);
+            Console.Error.WriteLine($"[args] {text}");
             return 2;
         }
     }
@@ -732,16 +737,10 @@ internal static class Program
                 new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
             // 客户端拿到「去哪儿」就不用回登录页重走一遍 DNS。没配 --node-address 时
             // 仍然推这一帧，只是不带地址——节点名本身就能说明「不是你连错了机器」。
-            ResolveRedirect = node => nodeAddresses.TryGetValue(node, out var addr)
-                ? new RedirectTarget(node, addr.Host, addr.Port)
-                : new RedirectTarget(node),
-            RedirectNotice = target => new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
-                new G2C_RedirectPush
-                {
-                    Node = target.Node,
-                    Host = target.Host ?? string.Empty,
-                    Port = (uint)Math.Max(0, target.Port),
-                }.ToByteArray()),
+            // 映射本身在 Demo.Server 里（RedirectWiring）：自测用的就是这一份，
+            // 不然「宿主把 port 写丢」这种错自测永远发现不了。
+            ResolveRedirect = node => RedirectWiring.Resolve(nodeAddresses, node),
+            RedirectNotice = RedirectWiring.Notice,
         };
         // 地址表要打出来：`--node-address` 拼错/多空格/漏写的表现都是「配了却拿不到地址」，
         // 而这条日志是唯一能在启动时看出「表里到底有什么」的地方。
