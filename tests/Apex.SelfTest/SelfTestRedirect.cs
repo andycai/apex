@@ -366,7 +366,8 @@ public static class SelfTestRedirect
     }
 
     /// <summary>
-    /// 钩子把节点名漏填时，框架必须回填 owner：421 是这条链路上唯一保证带节点名的通道。
+    /// 节点名只信路由：钩子漏填时空名字不能发出去，钩子填了别的名字也不能盖过 owner
+    /// （421 是这条链路上唯一保证带节点名的通道，指错节点比指不出更糟）。
     /// </summary>
     private static async Task HookLosesNodeNameAsync()
     {
@@ -391,6 +392,25 @@ public static class SelfTestRedirect
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 钩子漏填节点名时 421 文案仍带 owner 而不是空名字",
             error.Message == "该玩家归节点 node-a（10.0.0.1:7101），请重连", $"（实际「{error.Message}」）");
+
+        // 钩子返回一个**别的**节点名：路由算出来的 owner 才是权威，不能被钩子改写。
+        var (host2, port2) = await StartAsync(
+                uid,
+                resolve: _ => new RedirectTarget("node-b", PeerHost, PeerPort),
+                notice: RedirectWiring.Notice)
+            .ConfigureAwait(false);
+        await using var _scope2 = host2;
+        using var client2 = new FrameClient(port2);
+        await LoginAsync(client2).ConfigureAwait(false);
+        await client2.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 12, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+        var push2 = await ReadFrameAsync(client2).ConfigureAwait(false);
+        var target2 = G2C_RedirectPush.Parser.ParseFrom(push2.Payload.ToArray());
+        Check("[114] 钩子填了别的节点名也盖不过 owner", target2.Node == "node-a", $"(node=「{target2.Node}」)");
+        var frame2 = await ReadFrameAsync(client2).ConfigureAwait(false);
+        var error2 = ErrorPayload.Decode(frame2.Payload.Span);
+        Check("[114] 钩子填了别的节点名时 421 文案仍是 owner",
+            error2.Message == "该玩家归节点 node-a（10.0.0.1:7101），请重连", $"（实际「{error2.Message}」）");
     }
 
     /// <summary>
@@ -464,6 +484,11 @@ public static class SelfTestRedirect
         try { RedirectWiring.EnsureAddressArgs(["--node-address", "n5=10.0.0.5:7105", "--node-address"], lonely); }
         catch (ArgumentException ex) { missed = ex.Message.Contains("缺少值", StringComparison.Ordinal) && ex.ParamName == "args"; }
         Check("[114] 末尾孤立的 --node-address 要报错", missed);
+
+        bool equalsForm = false;
+        try { RedirectWiring.EnsureAddressArgs(["--node-address=n1=10.0.0.1:7101"], table); }
+        catch (ArgumentException ex) { equalsForm = ex.Message.Contains("空格分隔", StringComparison.Ordinal); }
+        Check("[114] 带等号的 --node-address=… 写法要报错（那样表会是空的）", equalsForm);
 
         void CheckThrows(string label, string text, string expected)
         {

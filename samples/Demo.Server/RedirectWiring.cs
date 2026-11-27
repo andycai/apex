@@ -92,8 +92,15 @@ public static class RedirectWiring
         ArgumentNullException.ThrowIfNull(table);
         int given = 0;
         foreach (var arg in args)
+        {
+            // `--node-address=节点名=主机:端口` 这种带等号的写法，宿主那个循环和这里的计数
+            // 都看不见它：检查通过、地址表为空，正好是这条防线要消灭的「配了却拿不到地址」。
+            if (arg.StartsWith("--node-address=", StringComparison.Ordinal))
+                throw new ArgumentException(
+                    $"--node-address 要用空格分隔的写法（--node-address 节点名=主机:端口）：{arg}", "args");
             if (arg == "--node-address")
                 given++;
+        }
         if (given != table.Count)
             throw new ArgumentException(
                 $"--node-address 缺少值：出现了 {given} 次但只读到 {table.Count} 条，要写成 节点名=主机:端口", "args");

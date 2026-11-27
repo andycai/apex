@@ -1016,12 +1016,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             if (_options.ResolveRedirect?.Invoke(name) is not { } resolved)
                 return new RedirectTarget(name);
 
-            // 钩子只关心地址、把节点名漏填（或填了别的名字）时，421 文案里那条「稳定、逐字节可比」
-            // 的通道就断了：421 是这条链路上唯一保证带节点名的东西（推送是宿主自己造的帧，
-            // 老客户端可能整帧丢掉），所以这里回填 owner，而不是把空名字发出去。
-            return string.IsNullOrEmpty(resolved.Node)
-                ? new RedirectTarget(name, resolved.Host, resolved.Port)
-                : resolved;
+            // 节点名**只信路由**（owner 是 OwnerOf 算出来的权威归属），钩子只提供地址：
+            // 漏填名字会让 421 文案里那条「稳定、逐字节可比」的通道断掉，填了别的名字更糟
+            // ——会把客户端指向一个错误的节点。两种都靠这一行收口，不留分支。
+            return new RedirectTarget(name, resolved.Host, resolved.Port);
         }
         catch (Exception ex)
         {
@@ -1046,7 +1044,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             return;
         try
         {
-            await session.SendFrameAsync(notice(target)).ConfigureAwait(false);
+            // 推送本身要有上界：出站队列被慢客户端撑满时，没有上界的写入会把这条拒绝一起拖住，
+            // 而拒绝才是客户端唯一的救援信号。超时按「没推出去」处理，421 照发。
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await session.SendFrameAsync(notice(target), deadline.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
