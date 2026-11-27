@@ -125,6 +125,7 @@ internal static class Program
         // 跨服链路是逐帧 HMAC（完整性/认证/防重放，不加密）。绑到非环回必须显式承认，
         // 否则框架的 PlaintextBinding 会拒启动——那个拒绝是对的，不是要绕过的障碍。
         bool meshAllowPlaintext = false;
+        bool noMeshForward = false;
         string? meshPeers = null;
         string? meshMaster = null;
         string? meshSecret = null;
@@ -175,6 +176,7 @@ internal static class Program
             if (args[i] == "--port") bindPort = Number(name: "--port", text: args[i + 1]);
             if (args[i] == "--node") meshNodeName = args[i + 1];
             if (args[i] == "--node-allow-plaintext") meshAllowPlaintext = true;
+            if (args[i] == "--no-mesh-forward") noMeshForward = true;
             if (args[i] == "--node-listen")
             {
                 if (!IPAddress.TryParse(args[i + 1], out IPAddress? meshListen))
@@ -928,6 +930,11 @@ internal static class Program
                 int seedVersion = string.Equals(meshMaster, self, StringComparison.Ordinal) ? 2 : 1;
                 meshNode.Membership.TryApply(seedVersion, ParsePeers(meshPeers, self, meshPort == 0 ? meshNode.Port : meshPort, bindAddress));
                 meshClient = new CrossServerClient(meshOptions, meshNode.Membership);
+                // 客户端连到哪台是负载均衡决定的，玩家归哪台是路由表决定的，两者对不上是常态
+                // （扩容/缩容/重连时必然发生）。不装转发就只能回 WrongNode 让客户端重连，
+                // 而客户端并不知道该连哪台——表现是「扩容后一部分人登录不了」。
+                if (!noMeshForward)
+                    server.Forwarder = new CrossServerForwarder(meshClient, self);
                 await meshNode.StartAsync().ConfigureAwait(false);
                 Console.WriteLine($"[mesh] 节点 {self} 监听 {meshNode.Port}，表内 {meshNode.Membership.Count} 个节点，master={meshMaster ?? "无"}");
 

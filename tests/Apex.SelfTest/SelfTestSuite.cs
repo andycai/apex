@@ -782,6 +782,7 @@ public static partial class SelfTestSuite
         await IdempotencyLedgerAsync();
         await HotMessageAsync();
         await ProtocolVersionAsync();
+        await ForwardingAsync();
         await MeshHealthAsync();
         await PrometheusAsync();
         await DebugActorsAsync();

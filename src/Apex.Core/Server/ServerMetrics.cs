@@ -32,7 +32,11 @@ public sealed record ServerCounters(
     /// <summary>被节点级在途上限（<see cref="ServerOptions.MaxConcurrentHandlers"/>）挡回去的请求数。</summary>
     long Shed = 0,
     /// <summary>被协议版本闸挡回去的请求数（426）。</summary>
-    long ProtocolRejected = 0)
+    long ProtocolRejected = 0,
+    /// <summary>成功转给 owner 节点的请求数（本节点不负责该玩家）。</summary>
+    long Forwarded = 0,
+    /// <summary>转发失败的请求数；与 <see cref="Forwarded"/> 对照才知道转发链路是否可用。</summary>
+    long ForwardFailed = 0)
 {
     /// <summary>全零快照，给「还没启动」或测试用。</summary>
     public static ServerCounters Empty { get; } = new(0, 0, 0, 0, 0, 0);
@@ -57,6 +61,8 @@ internal sealed class ServerMetrics
     private long _rateLimited;
     private long _shed;
     private long _protocolRejected;
+    private long _forwarded;
+    private long _forwardFailed;
     private long _slowConsumerDropped;
     private long _frames;
 
@@ -98,6 +104,12 @@ internal sealed class ServerMetrics
     /// </summary>
     public void ProtocolRejected() => Interlocked.Increment(ref _protocolRejected);
 
+    /// <summary>成功转给 owner 节点的请求数。与 <see cref="ForwardFailed"/> 一起看才有意义：只有失败数没有成功数，
+    /// 分不清「没配转发」和「配了但全失败」。</summary>
+    public void Forwarded() => Interlocked.Increment(ref _forwarded);
+
+    public void ForwardFailed() => Interlocked.Increment(ref _forwardFailed);
+
     public void SlowConsumerDropped() => Interlocked.Increment(ref _slowConsumerDropped);
 
     /// <summary>每处理一帧加一。分配归因的分母，没有它就只能看总量猜。</summary>
@@ -115,5 +127,7 @@ internal sealed class ServerMetrics
         // precise: true 是精确的托管分配计数，代价远小于一次 GC，但也不适合每帧调——只在快照时读。
         GC.GetTotalAllocatedBytes(precise: true),
         Interlocked.Read(ref _shed),
-        Interlocked.Read(ref _protocolRejected));
+        Interlocked.Read(ref _protocolRejected),
+        Interlocked.Read(ref _forwarded),
+        Interlocked.Read(ref _forwardFailed));
 }

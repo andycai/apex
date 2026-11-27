@@ -62,6 +62,9 @@ public static class ApexTelemetry
     /// 协议版本闸挡回去的请求数（426）。只在灰度窗口里应当非零。
     /// 与 <see cref="RateLimited"/>（429）分开：一个重试没用（要更新客户端），一个重试有用。
     /// </summary>
+    public static readonly Counter<long> Forwarded = Meter.CreateCounter<long>(
+        "apex.request.forwarded", unit: "{request}", description: "转给 owner 节点的请求数");
+
     public static readonly Counter<long> ProtocolRejected = Meter.CreateCounter<long>(
         "apex.protocol.rejected", unit: "{request}", description: "客户端协议版本理解不了的消息数");
 

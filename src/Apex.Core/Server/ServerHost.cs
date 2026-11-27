@@ -4,6 +4,7 @@ using Apex.Actors;
 using Apex.Battle;
 using Apex.Diagnostics;
 using Apex.HotReload;
+using Apex.Persistence;
 using Apex.Protocol;
 using Apex.Push;
 using Apex.Routing;
@@ -181,6 +182,25 @@ public sealed class ServerOptions
     public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
 
     /// <summary>
+    /// 跨节点登录占位的共享仓储；null = 只做进程内顶号（旧行为）。
+    /// <para>
+    /// 给它的理由：进程内的 <see cref="PlayerSessionRegistry"/> 答不了「同一账号在别的节点上是否也登录着」，
+    /// 于是两台机器各登一次就有两条会话、两份状态。给了共享库之后，登录会写一条带 TTL 的占位，
+    /// 后登的那台拿到更大的 term，先登的那台在校验时把本地会话踢掉。
+    /// </para>
+    /// </summary>
+    public IStateRepository<Sessions.LoginClaim>? LoginClaims { get; init; }
+
+    /// <summary>登录占位的有效期：节点崩溃后靠它自动让位，不需要清理任务。</summary>
+    public TimeSpan LoginClaimTtl { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// 多久校验一次「我的占位还是我的」。发现窗口就是它——顶号不是实时的，
+    /// 但读者应该知道这个数字：窗口内两条连接可能都在。
+    /// </summary>
+    public TimeSpan LoginClaimInterval { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// 未认证名额的实际生效值：显式配了就用配置，没配取 MaxConnections 的 25%（至少 <see cref="MinUnauthenticatedConnections"/>）。
     /// 下限的意义：百分比在小服务上会退化到 1，而重连风暴里同时处于登录中的真客户端远不止一个。
     /// 上限永远是 MaxConnections 本身，所以不会把表留空。
@@ -288,6 +308,12 @@ public sealed class ServerOptions
     public IReadOnlyList<string> ClusterNodes { get; init; } = Array.Empty<string>();
 
     /// <summary>
+    /// 本节点不负责的玩家请求转给 owner 节点（见 <see cref="Apex.Distribution.ICrossServerForwarder"/>）。
+    /// null = 只回 <see cref="ErrorCodes.WrongNode"/> 让客户端重连（默认，行为不变）。
+    /// </summary>
+    public Apex.Distribution.ICrossServerForwarder? Forwarder { get; init; }
+
+    /// <summary>
     /// 「本进程现在还该不该服务自己名下的玩家」的运行时闸门，典型实现是
     /// <see cref="ClusterLeaseKeeper"/>。为 null 时只剩 <see cref="PlayerRouter"/> 的静态判定。
     /// <para>
@@ -324,6 +350,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private Task? _stopTask;
     private CancellationTokenSource? _sweepCts;
     private Task? _sweep;
+    private CancellationTokenSource? _claimCts;
+    private Task? _claimSweep;
+    private readonly LoginClaimRegistry? _claims;
+    private readonly ConcurrentDictionary<long, LoginClaimEntry> _myClaims = new();
     private Task? _disposeTask;
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
@@ -332,6 +362,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private readonly IReadOnlyDictionary<int, int> _messageMinProtocol;
     private readonly RequestDeduplicator? _dedupe;
     private readonly PlayerRouter? _ownership;
+    private Apex.Distribution.ICrossServerForwarder? _forwarder;
 
     /// <summary>当前生效的配置。handler 要取时钟与会话票有效期时只能从这里读。</summary>
     public ServerOptions Options => _options;
@@ -373,6 +404,17 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     public PlayerRouter? Ownership { get; }
 
     /// <summary>
+    /// 转发的接收方。装配得比 <see cref="ServerOptions.Forwarder"/> 晚是常态：
+    /// 跨服客户端要等节点起来、成员表就位才能建，而构造函数早就跑完了。
+    /// 所以这里既可 init、也可运行期设置——null 表示「不转发，只回 WrongNode」。
+    /// </summary>
+    public Apex.Distribution.ICrossServerForwarder? Forwarder
+    {
+        get => Volatile.Read(ref _forwarder);
+        set => Volatile.Write(ref _forwarder, value);
+    }
+
+    /// <summary>
     /// 读一次计数快照。只读：给 /healthz、周期日志与告警用，不提供任何写入口。
     /// 各计数各自读，所以不保证同一瞬间的原子快照，但每个数本身都是准的。
     /// </summary>
@@ -408,6 +450,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _options = options ?? new ServerOptions();
         _inFlight = new InFlightGate(_options.MaxConcurrentHandlers);
         Players = new PlayerSessionRegistry(_options.Clock);
+        // 没有共享仓储就没有跨节点这回事：建 registry 只会让每次登录多一次存储往返。
+        _claims = _options.LoginClaims is null
+            ? null
+            : new LoginClaimRegistry(_options.LoginClaims, _options.NodeId ?? "unknown",
+                _options.Clock, _options.LoginClaimTtl,
+                message => Notice?.Invoke(message));
         Push = new PushGroups();
         BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
         Audit = new AuditLog(_options.AuditSink, _options.Clock);
@@ -454,6 +502,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         if (_options.NodeId is not null && cluster.Count > 0 && !cluster.Contains(_options.NodeId, StringComparer.Ordinal))
             throw new ArgumentException($"NodeId「{_options.NodeId}」不在 ClusterNodes 里", nameof(options));
         _ownership = cluster.Count == 0 && _options.NodeId is null ? null : new PlayerRouter(cluster, _options.NodeId);
+        _forwarder = _options.Forwarder;
         Ownership = _ownership;
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
@@ -485,6 +534,11 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         RebuildPipeline();
         _sweepCts = new CancellationTokenSource();
         _sweep = SweepLoopAsync(_sweepCts.Token);
+        if (_claims is not null)
+        {
+            _claimCts = new CancellationTokenSource();
+            _claimSweep = ClaimSweepLoopAsync(_claimCts.Token);
+        }
         return _transport.StartAsync(ct);
     }
 
@@ -595,6 +649,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             try { await _sweep.ConfigureAwait(false); } catch (Exception ex) { Error?.Invoke(ex); }
         }
         _sweepCts?.Dispose();
+        _claimCts?.Cancel();
+        if (_claimSweep is not null)
+        {
+            try { await _claimSweep.ConfigureAwait(false); } catch (Exception ex) { Error?.Invoke(ex); }
+        }
+        _claimCts?.Dispose();
         await _transport.DisposeAsync().ConfigureAwait(false);
     }
 
@@ -703,6 +763,56 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             && Players.TryGet(uid, out var existing) && existing is not null && !ReferenceEquals(existing, session))
             _ = KickDuplicateLoginAsync(existing, uid);
         Players.Bind(uid, session);
+        if (_claims is not null) _ = RecordClaimAsync(uid, session);
+    }
+
+    /// <summary>
+    /// 登录占位的写入。不 await：登录应答不该为了「顶号信息落库」多等一次往返。
+    /// 失败已在 registry 里计过数——登录照常成功，代价只是顶号慢一个周期。
+    /// </summary>
+    private async Task RecordClaimAsync(long uid, Session session)
+    {
+        var holder = $"{_claims!.Node}:{session.Id}";
+        var term = await _claims.ClaimAsync(uid, holder).ConfigureAwait(false);
+        // term = 0 表示写失败：不登记本地这一代，于是校验时不会拿一份没落库的号去比。
+        if (term > 0) _myClaims[uid] = new LoginClaimEntry(uid, holder, term);
+    }
+
+    private async Task ClaimSweepLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(_options.LoginClaimInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+                await SweepClaimsAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    /// <summary>校验一轮；返回被踢掉的会话数（测试与诊断都靠它，不必等真实时间）。</summary>
+    internal async Task<int> SweepClaimsAsync(CancellationToken ct = default)
+    {
+        if (_claims is null) return 0;
+        var live = _myClaims.Values.ToArray();
+        if (live.Length == 0) return 0;
+
+        var stolen = await _claims.StolenAsync(live, ct).ConfigureAwait(false);
+        if (stolen.Count == 0) return 0;
+
+        var kicked = 0;
+        foreach (var uid in stolen)
+        {
+            _myClaims.TryRemove(uid, out var mine);
+            if (!Players.TryGet(uid, out var session) || session is null) continue;
+            // 只踢「我记着的那一代」：这期间玩家可能已经在本机重新登录过一次，
+            // 那个新连接持有的是更大的号，踢它就是把刚进来的玩家又踢出去。
+            if (mine.Holder is { Length: > 0 } holder
+                && !string.Equals(holder, $"{_claims.Node}:{session.Id}", StringComparison.Ordinal))
+                continue;
+            await KickSessionAsync(session, uid, "同一账号已在其它节点登录（跨节点顶号）").ConfigureAwait(false);
+            kicked++;
+        }
+        return kicked;
     }
 
     /// <summary>
@@ -809,6 +919,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private void Detach(Session session)
     {
         if (!_sessions.TryRemove(session.Id, out _)) return;
+        if (_claims is not null && session.UserId != 0 && _myClaims.TryRemove(session.UserId, out var mine))
+            _ = _claims.ReleaseAsync(mine);
         _metrics.ConnectionClosed();
         if (session.UserId != 0)
             Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接
@@ -1004,6 +1116,34 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             if (_ownership is not null && session.UserId != 0 && !_ownership.IsOwnedHere(session.UserId))
             {
                 var owner = _ownership.OwnerOf(session.UserId);
+                // 转发优先于「请重连」：客户端不知道自己该连哪台，能接住请求的就只有 owner。
+                // 只有配置了转发器（集群装配时才有）且这条帧带请求号时才走这条路——
+                // 单向帧没有回程，转发失败连一句“没送到”都回不去，留在本地拒掉更好排查。
+                if (_forwarder is not null && (flags & FrameFlags.RpcRequest) != 0 && owner is not null)
+                {
+                    var forwarded = await _forwarder.ForwardAsync(
+                            owner, inbound.MsgId, inbound.IdemToken, inbound.Payload, session.UserId,
+                            CancellationToken.None)
+                        .ConfigureAwait(false);
+                    if (forwarded.Ok)
+                    {
+                        _metrics.Forwarded();
+                        ApexTelemetry.Forwarded.Add(1);
+                        // 对端已经序列化好了：这里只搬字节，不动契约。
+                        await session.SendFrameAsync(
+                                new Frame(FrameFlags.RpcResponse, inbound.MsgId, inbound.RequestId, forwarded.Payload))
+                            .ConfigureAwait(false);
+                        return;
+                    }
+
+                    _metrics.ForwardFailed();
+                    await session.ReplyErrorAsync(
+                            inbound.RequestId, ErrorCodes.Unavailable,
+                            $"该玩家归节点 {owner}，转发失败：{forwarded.Error}")
+                        .ConfigureAwait(false);
+                    return;
+                }
+
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.WrongNode,

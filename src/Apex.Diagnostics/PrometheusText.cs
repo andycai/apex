@@ -53,6 +53,10 @@ public static class PrometheusText
             // 503 与 429 是两件事：前者是节点级在途上限（不分消息号），后者是每连接每消息号配额。
             Counter(sb, "apex_request_shed_total",
                 "节点级在途上限拒绝的请求（503）", c.Shed);
+            // 转发的两个数必须成对出现：只有失败数时，分不清「没配转发」和「配了但全失败」。
+            Counter(sb, "apex_request_forwarded_total", "成功转给 owner 节点的请求", c.Forwarded);
+            Counter(sb, "apex_request_forward_failed_total", "转发失败的请求（客户端收到 503）", c.ForwardFailed);
+            Counter(sb, "apex_protocol_rejected_total", "协议版本不足被拒的请求（426）", c.ProtocolRejected);
         }
 
         Gauge(sb, "apex_rpc_in_flight", "当前在途的 RPC 数（出站）", report.InFlightRpc);

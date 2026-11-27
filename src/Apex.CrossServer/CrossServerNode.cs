@@ -245,9 +245,12 @@ public sealed class CrossServerNode : IAsyncDisposable
     /// <summary>注册一个消息号的处理器。重复注册直接抛：静默覆盖会让后注册的那个永远收不到消息，而两端都不会报错。</summary>
     public void Map(int msgId, CrossServerHandler handler)
     {
-        if (msgId < CrossServerWire.BusinessMsgIdBase)
+        // 判据是「不是控制号」而不是「≥ 业务号段下界」：转发（CrossServerForwarder）把客户端
+        // 发来的消息号原样带过去，那个号和本端业务号是同一个——要求它 ≥0x30000000 等于要求
+        // 两侧各维护一张翻译表，而翻译表错位的症状是「对端说没注册处理器」。
+        if (msgId <= 0 || CrossServerWire.IsControlMsgId(msgId))
             throw new ArgumentOutOfRangeException(nameof(msgId),
-                $"跨服业务消息号必须 ≥ 0x{CrossServerWire.BusinessMsgIdBase:X8}（内部号段被控制帧占用）");
+                $"跨服处理器不能注册控制帧消息号 0x{msgId:X8}（握手/调用/应答由节点自己处理）");
         if (!_handlers.TryAdd(msgId, handler))
             throw new InvalidOperationException($"消息号 0x{msgId:X8} 已注册过处理器");
     }
