@@ -773,6 +773,7 @@ public static partial class SelfTestSuite
         await WaitCycleAsync();
         await IdempotencyLedgerAsync();
         await HotMessageAsync();
+        await ProtocolVersionAsync();
         await MeshHealthAsync();
         await PrometheusAsync();
         await DebugActorsAsync();
@@ -787,6 +788,7 @@ public static partial class SelfTestSuite
         NodeTableAsync();
         await MembershipWireAsync();
         await OutboxAsync();
+        await HotMessageAsync();
         await PushAsync();
         await DistributionAsync();
         await IdemTokenAsync();

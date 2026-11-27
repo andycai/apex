@@ -23,6 +23,9 @@ public static partial class SelfTestSuite
         {
             RpcTimeout = TimeSpan.FromSeconds(2),
             AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
+            // 版本闸是「区间」：比本端新的客户端在握手这一步就该被拒，
+            // 而不是等到每条新消息各炸一次（宿主装配同一条规则，这里必须一致）。
+            Protocol = new ProtocolRange(ProtocolRange.Baseline, MsgIds.ContractVersion),
             ActorIdleTimeout = TimeSpan.FromSeconds(30),
             ActorFactory = (id, clock) => new PlayerActor(id, repo, clock, TimeSpan.FromMilliseconds(60)),
         });
