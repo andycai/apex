@@ -34,6 +34,7 @@
 | 可变状态 | 唯一所有者 | 唯一写入口 | 其它模块的访问方式 |
 | --- | --- | --- | --- |
 | `PlayerState`（金币/昵称/等级…） | 该玩家的 `ActorBase<PlayerState>` 实例 | 邮箱内 `HandleAsync`（单 reader） | `ActorSystem.AskAsync/TellAsync`，禁止直接持有 State |
+| 落库的任期（`fence` 字段） | 该状态所属节点的 `ClusterLeaseKeeper.Term`（单节点部署 = `null`，即不设围栏） | `IStateRepository.SaveAsync(..., long? fence, ct)` 内部的条件写 | 没有其它写入口，且「无任期写入不动这个字段」是硬约束：Mongo 侧必须是 `$set` 而不是整份 `replace`（整份替换会把它写成 0，等于用一次单节点启动把围栏关掉）。读侧按 `long?` 处理（`null`/缺失当 0），严格 `long` 会让一条脏数据让整份状态读不出来。判据是「本任期 ≥ 库里任期」而不是大于——同一任期要能反复写 |
 | 连接身份（`Session.UserId`） | `Session` 实例 | `ServerHost.CompleteLogin` → `Session.MarkAuthenticated` | handler 只读 |
 | uid → 连接绑定 | `PlayerSessionRegistry` | `ServerHost.CompleteLogin` / `Detach` | handler 只读 `TryGet`；`check_arch.py` 禁止其它文件调用 `Bind`/`Unbind` |
 | 重发去重表 | `RequestDeduplicator` | `ServerHost.ProcessAsync`（`TryBegin`/`Complete`） | 不存在其它访问者 |
