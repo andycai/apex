@@ -1,0 +1,311 @@
+using Apex.Actors;
+using Apex.Persistence;
+using Apex.Time;
+
+namespace Apex.Routing;
+
+/// <summary>
+/// 一个节点名的租约记录。存在共享存储里，是「这个节点名当前由哪个进程顶着」的唯一权威。
+///
+/// 为什么是「节点名的租约」而不是「玩家的租约」：玩家的归属是算出来的（<see cref="PlayerRouter"/>），
+/// 算出来的东西不需要租约，需要的是「算它的那个节点还在不在」。所以租约的粒度是节点名，
+/// 一条记录管一个节点名下的全部玩家，写放大与玩家数无关。
+/// </summary>
+public sealed class LeaseState
+{
+    /// <summary>节点名，与 <see cref="PlayerRouter"/> 的环成员同名。</summary>
+    public string NodeId { get; set; } = string.Empty;
+
+    /// <summary>持有者标识：同一节点名被两个进程同时顶替时，靠它分辨谁是后来者。</summary>
+    public string Holder { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 任期号，每次易手 +1。<b>它只增不减，且只在别的 holder 接手时增长</b>——
+    /// 有了它，「这次请求是在第几任手里处理的」才有答案，写入侧将来加 fencing 时用它。
+    /// </summary>
+    public long Term { get; set; }
+
+    /// <summary>租约到期的墙钟时刻。过了这个点任何人都可以接手，这是分区恢复的唯一依据。</summary>
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+}
+
+/// <summary>
+/// 节点名租约的持有者：定时续租，续不上就把自己判成「不再有权服务」。
+///
+/// 为什么用 <see cref="IStateRepository{TState}"/> 而不是另造一套：它的
+/// <c>SaveAsync(key, state, expectedVersion)</c> 已经是「版本没被别人改过才写成功」的 CAS，
+/// 租约需要的正是这个语义。另造一套存储接口的代价是又一个只在生产才生效的实现，
+/// 而这里能直接复用 Mongo/内存两种已有实现，连测试都不用换。
+///
+/// 为什么续租失败要失败关闭而不是重试到成功：租约过期的含义是「别人现在可以接手了」。
+/// 一个还在重试的旧持有者会与新持有者同时写同一批玩家状态——那正是租约要防的事。
+/// 所以只要「当前时刻」越过自己最后一次成功的到期时间，就立刻停止服务，等重启重新竞争。
+/// </summary>
+public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
+{
+    /// <summary>租约键：<c>lease:&lt;节点名&gt;</c>。与玩家状态同库不同集合前缀。</summary>
+    public static StateKey KeyOf(string nodeId) => StateKey.Of(new ActorId("lease", nodeId));
+
+    private readonly IStateRepository<LeaseState> _store;
+    private readonly string _nodeId;
+    private readonly string _holder;
+    private readonly TimeSpan _ttl;
+    private readonly TimeSpan _renewEvery;
+    private readonly IClock _clock;
+    private readonly Action<string>? _log;
+
+    private long _version;
+    private long _term;
+    private DateTimeOffset _expiresAtUtc;
+    private string? _lostReason;
+    private bool _held;
+
+    private const string ReleasedReason = "已释放";
+    private CancellationTokenSource? _loopCts;
+    private Task? _loop;
+
+    /// <param name="holder">持有者标识，建议 <c>进程名@主机名:pid</c>。同一节点名被顶替时靠它分辨。</param>
+    /// <param name="ttl">租约时长。续租间隔取它的三分之一，所以容忍连续两次续租失败。</param>
+    public ClusterLeaseKeeper(
+        IStateRepository<LeaseState> store,
+        string nodeId,
+        string holder,
+        TimeSpan ttl,
+        IClock clock,
+        Action<string>? log = null,
+        TimeSpan? renewEvery = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentException.ThrowIfNullOrWhiteSpace(nodeId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(holder);
+        ArgumentNullException.ThrowIfNull(clock);
+        if (ttl < TimeSpan.FromSeconds(1))
+            throw new ArgumentOutOfRangeException(nameof(ttl), ttl, "租约时长至少 1 秒：再短就会把网络抖动当成节点死亡");
+        var every = renewEvery ?? TimeSpan.FromTicks(ttl.Ticks / 3);
+        if (every <= TimeSpan.Zero || every >= ttl)
+            throw new ArgumentOutOfRangeException(nameof(renewEvery), every, "续租间隔必须大于 0 且小于租约时长");
+
+        _store = store;
+        _nodeId = nodeId;
+        _holder = holder;
+        _ttl = ttl;
+        _renewEvery = every;
+        _clock = clock;
+        _log = log;
+    }
+
+    public string NodeId => _nodeId;
+
+    public string Holder => _holder;
+
+    /// <summary>当前任期号。易手时 +1，是「第几任持有者」的唯一标识。</summary>
+    public long Term => Interlocked.Read(ref _term);
+
+    /// <summary>最后一次续租成功的到期时刻，运维用它判断「还剩多久就会被别人接手」。</summary>
+    public DateTimeOffset ExpiresAtUtc => _expiresAtUtc;
+
+    /// <summary>
+    /// 现在能不能服务自己名下的玩家。
+    /// <para>
+    /// 这是「已经拿到并且还握着」，不是「没被夺走过」：从构造到 <see cref="StartAsync"/> 成功之间必须是
+    /// false，否则一个压根没去抢租约的进程也会对外声称自己是主人——那正是这道闸门要防的第一种情形。
+    /// </para>
+    /// </summary>
+    public bool IsHeld => Volatile.Read(ref _held);
+
+    public string? LostReason => Volatile.Read(ref _lostReason);
+
+    /// <summary>续租尝试次数与失败次数，作为单调指标暴露给探针。</summary>
+    public long RenewAttempts => Interlocked.Read(ref _renewAttempts);
+
+    public long RenewFailures => Interlocked.Read(ref _renewFailures);
+
+    private long _renewAttempts;
+    private long _renewFailures;
+
+    /// <summary>
+    /// 拿到租约并开始续租。拿不到就抛——两个进程顶同一个节点名时必须当场停一个，
+    /// 让它带着人话退出，而不是两边都觉得自己是主人然后互相覆盖状态。
+    /// </summary>
+    public async Task StartAsync(CancellationToken ct = default)
+    {
+        await AcquireAsync(ct).ConfigureAwait(false);
+        Volatile.Write(ref _held, true);
+        Volatile.Write(ref _lostReason, null);
+        _loopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _loop = RenewLoopAsync(_loopCts.Token);
+        _log?.Invoke($"[lease] 拿到节点「{_nodeId}」的租约（term={Term}，到期 {ExpiresAtUtc:HH:mm:ss}，持有者 {_holder}）");
+    }
+
+    /// <summary>释放租约（把到期时间推到过去），让别的进程立刻能接手，不必等 TTL。</summary>
+    public async Task StopAsync(CancellationToken ct = default)
+    {
+        if (_loopCts is not null)
+        {
+            await _loopCts.CancelAsync().ConfigureAwait(false);
+            if (_loop is not null) await _loop.ContinueWith(static t => t, ct, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).ConfigureAwait(false);
+        }
+        if (Volatile.Read(ref _lostReason) == ReleasedReason) return;
+        try
+        {
+            // 不用 CAS：释放是幂等的，别人已经接手时写失败也无所谓，唯一目的是「别让它继续有效」。
+            await _store.SaveAsync(KeyOf(_nodeId), new LeaseState
+            {
+                NodeId = _nodeId,
+                Holder = _holder,
+                Term = Term,
+                ExpiresAtUtc = _clock.UtcNow - TimeSpan.FromSeconds(1),
+            }, _version, ct).ConfigureAwait(false);
+            Volatile.Write(ref _held, false);
+            Volatile.Write(ref _lostReason, ReleasedReason);
+            _log?.Invoke($"[lease] 已释放节点「{_nodeId}」的租约（term={Term}），别的进程可以立刻接手");
+        }
+        catch (StateConflictException)
+        {
+            _log?.Invoke($"[lease] 释放时发现节点「{_nodeId}」已被别人接手，跳过释放");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 释放失败只能靠 TTL 兜底，记一笔就够，不该让停机流程因此失败
+            _log?.Invoke($"[lease] 释放失败（将等租约自然到期）：{ex.Message}");
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        _loopCts?.Dispose();
+    }
+
+    private async Task AcquireAsync(CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var key = KeyOf(_nodeId);
+            var env = await _store.LoadAsync(key, ct).ConfigureAwait(false);
+            var now = _clock.UtcNow;
+            if (env is null)
+            {
+                var fresh = new LeaseState
+                {
+                    NodeId = _nodeId, Holder = _holder, Term = 1, ExpiresAtUtc = now + _ttl,
+                };
+                try
+                {
+                    var v = await _store.SaveAsync(key, fresh, 0, ct).ConfigureAwait(false);
+                    Adopt(fresh.Term, v, fresh.ExpiresAtUtc);
+                    return;
+                }
+                catch (StateConflictException) when (attempt < 3)
+                {
+                    continue; // 同时有人建，回到循环顶部按已有记录判断
+                }
+            }
+
+            var entry = env.GetValueOrDefault();
+            var current = entry.State;
+            var mine = string.Equals(current.Holder, _holder, StringComparison.Ordinal);
+            if (mine)
+            {
+                // 同一个进程重启：延续任期，不制造一次假的「易手」
+                var renewed = new LeaseState
+                {
+                    NodeId = _nodeId, Holder = _holder, Term = current.Term, ExpiresAtUtc = now + _ttl,
+                };
+                try
+                {
+                    var v = await _store.SaveAsync(key, renewed, entry.Version, ct).ConfigureAwait(false);
+                    Adopt(renewed.Term, v, renewed.ExpiresAtUtc);
+                    return;
+                }
+                catch (StateConflictException) when (attempt < 3)
+                {
+                    continue;
+                }
+            }
+
+            if (current.ExpiresAtUtc > now)
+                throw new InvalidOperationException(
+                    $"节点「{_nodeId}」的租约还在 {current.Holder} 手里（term={current.Term}，到期 {current.ExpiresAtUtc:O}）。"
+                    + "同一个节点名同时起两个进程，它们会分别往同一批玩家状态写——这是租约存在的唯一理由，所以这里直接拒绝启动。"
+                    + "要么关掉另一个进程，要么改 --node 的名字。");
+
+            // 前任已经过期：接手，任期 +1。这一步的 CAS 保证同一时刻只有一个进程能接上。
+            var taken = new LeaseState
+            {
+                NodeId = _nodeId, Holder = _holder, Term = current.Term + 1, ExpiresAtUtc = now + _ttl,
+            };
+            try
+            {
+                var v = await _store.SaveAsync(key, taken, entry.Version, ct).ConfigureAwait(false);
+                Adopt(taken.Term, v, taken.ExpiresAtUtc);
+                _log?.Invoke(
+                    $"[lease] 接手节点「{_nodeId}」：前任 {current.Holder} 的租约在 {current.ExpiresAtUtc:HH:mm:ss} 到期，任期 {current.Term} → {taken.Term}");
+                return;
+            }
+            catch (StateConflictException) when (attempt < 3)
+            {
+                continue; // 有别人先接了，重来一轮看新情况
+            }
+        }
+    }
+
+    private void Adopt(long term, long version, DateTimeOffset expiresAtUtc)
+    {
+        Interlocked.Exchange(ref _term, term);
+        Interlocked.Exchange(ref _version, version);
+        _expiresAtUtc = expiresAtUtc;
+    }
+
+    private async Task RenewLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(_renewEvery);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                if (!IsHeld) return;
+                Interlocked.Increment(ref _renewAttempts);
+                try
+                {
+                    var now = _clock.UtcNow;
+                    var next = new LeaseState
+                    {
+                        NodeId = _nodeId, Holder = _holder, Term = Term, ExpiresAtUtc = now + _ttl,
+                    };
+                    var v = await _store.SaveAsync(KeyOf(_nodeId), next, Interlocked.Read(ref _version), ct)
+                        .ConfigureAwait(false);
+                    Adopt(next.Term, v, next.ExpiresAtUtc);
+                }
+                catch (StateConflictException)
+                {
+                    Interlocked.Increment(ref _renewFailures);
+                    // 被接手：任期已经过去，此刻起不能再服务任何人。
+                    Lose($"节点「{_nodeId}」的租约被另一个进程接手（term={Term}），本进程不再有权服务它的玩家");
+                    return;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Interlocked.Increment(ref _renewFailures);
+                    // 续租失败的判据只有一个：自己的到期时间过没过。没过就还能撑着等下个 tick，
+                    // 过了就必须停——再撑下去就是与新持有者同时写同一批状态。
+                    if (_clock.UtcNow >= _expiresAtUtc)
+                    {
+                        Lose($"节点「{_nodeId}」的租约在 {_expiresAtUtc:O} 到期且续租一直失败（{ex.Message}），本进程不再有权服务它的玩家");
+                        return;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void Lose(string reason)
+    {
+        Volatile.Write(ref _held, false);
+        Volatile.Write(ref _lostReason, reason);
+        _log?.Invoke($"[lease] 失去归属：{reason}");
+    }
+}

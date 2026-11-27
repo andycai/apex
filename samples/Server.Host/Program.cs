@@ -87,6 +87,8 @@ internal static class Program
         // 拒绝信息里的「调大上限」就是一句空话——值写在示例宿主的代码里，运维改不到。
         int timerRecoveryLimit = 1_000_000;
         int outboxRecoveryLimit = 100_000;
+        int leaseTtlSeconds = 15;
+        bool leaseDisabled = false;
         string? mysqlProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
@@ -132,6 +134,8 @@ internal static class Program
             if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
             if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = PositiveLimit("--timer-recovery-limit", args[i + 1]);
             if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = PositiveLimit("--outbox-recovery-limit", args[i + 1]);
+            if (args[i] == "--lease-ttl") leaseTtlSeconds = PositiveLimit("--lease-ttl", args[i + 1]);
+            if (args[i] == "--no-lease") leaseDisabled = true;
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
@@ -525,6 +529,37 @@ internal static class Program
         await SchemaSetup.RunAsync(mysqlOptions, mongo, mysqlSchemaParts, mongoSchemaParts)
             .ConfigureAwait(false);
 
+        // 归属租约：多节点时才需要，也只在多节点时生效。
+        // 它回答的是路由答不了的那个问题——「我还算这个节点吗」。没有它，一次分区就能让两台机器
+        // 都算出「这批玩家归我」并同时写；有了它，失去租约的一方直接关闸，而不是继续服务到有人发现。
+        ClusterLeaseKeeper? lease = null;
+        // 自测里也要有一条「失去归属时闸门真的关上了」的断言，否则那道闸门就是没人验证过的代码。
+        // 自测模式（无 --serve）下挂一个可切换的假闸门；服务模式一律 null（真租约或什么都不挂）。
+        IOwnershipGuard? testGuard = serve ? null : SelfTestSuite.OwnershipGuard;
+        if (Topology.Nodes.Length > 1 && !leaseDisabled)
+        {
+            if (mongo is null)
+            {
+                // 租约的意义是「两台机器看同一份记录」，没有共享库时它连自己都骗不过。
+                // 与其悄悄退回进程内租约（看起来在工作、实际不设防），不如拒绝启动。
+                Console.Error.WriteLine(
+                    "[lease] 拒绝启动：多节点部署需要共享的 MongoDB 才能持有归属租约（当前没配 --mongo）。");
+                Console.Error.WriteLine(
+                    "[lease] 配 --mongo，或用 --no-lease 明确接受「没有租约保护」——" +
+                    "那样之后别让两个进程顶同一个 --node。");
+                await transport.DisposeAsync().ConfigureAwait(false);
+                return 2;
+            }
+            var leaseStore = MongoStateRepository<LeaseState>.Create(
+                new MongoOptions { ConnectionString = mongo, CollectionPrefix = "cluster_lease" });
+            lease = new ClusterLeaseKeeper(
+                leaseStore, Topology.LocalNode,
+                $"{Environment.MachineName}:{Environment.ProcessId}",
+                TimeSpan.FromSeconds(leaseTtlSeconds),
+                SystemClock.Instance,
+                Console.WriteLine);
+        }
+
         var options = new ServerOptions
         {
             MaxUnauthenticatedConnections = maxUnauthenticated,
@@ -541,6 +576,7 @@ internal static class Program
             // 单节点不填：填了会让「未登记的 kind」从「不用管」变成「一律不归本地」。
             NodeId = Topology.Nodes.Length > 1 ? Topology.LocalNode : null,
             ClusterNodes = Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>(),
+            OwnershipGuard = lease ?? testGuard,
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
             // 串行时一个慢查询会把后面全堵住，而它们之间没有顺序依赖。
             ConcurrentLaneMsgIds = new[]
@@ -566,6 +602,24 @@ internal static class Program
                 new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
         };
         var server = new ServerHost(transport, options);
+
+        // 租约必须在恢复之前拿到：恢复会把「归本节点」的定时器与 outbox 装进来，
+        // 而如果自己已经不是那个节点，装进来的东西马上就会被另一个进程重复执行一遍。
+        if (lease is not null)
+        {
+            try
+            {
+                await lease.StartAsync().ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                // 同名的两个进程必须当场停一个：两边都觉得自己是主人，就是租约要防的事。
+                Console.Error.WriteLine($"[lease] 拒绝启动：{ex.Message}");
+                await lease.DisposeAsync().ConfigureAwait(false);
+                await transport.DisposeAsync().ConfigureAwait(false);
+                return 2;
+            }
+        }
 
         // 恢复必须在 StartAsync 之前：先让重启前排下的定时器回到时间轮，
         // 再开门接客。反过来的话，连接已经能登录了而老定时器还没装载，
@@ -872,6 +926,9 @@ internal static class Program
             meshPublisher?.Dispose();
             if (meshClient is not null) await meshClient.DisposeAsync().ConfigureAwait(false);
             if (meshNode is not null) await meshNode.DisposeAsync().ConfigureAwait(false);
+            // 租约在排空之后释放：先让在途写入走完，再告诉别人「这个节点名可以接手了」。
+            // 顺序反了的话，新持有者会在旧进程还剩几十毫秒在途写入时就开始接同一批玩家。
+            if (lease is not null) await lease.StopAsync().ConfigureAwait(false);
             // 这一行是外部契约：scripts/drain.sh 靠它判断排空是否走完。
             Console.WriteLine(exitCode == HostExitCodes.Ok
                 ? "== 排空完成 =="
@@ -881,6 +938,7 @@ internal static class Program
 
         // 宿主只管装配与生命周期；断言、造帧、造登录请求都在 tests/Apex.SelfTest。
         // 传 usingDurableStore 而不是连接串：套件只需知道「落库是不是同步可读」，不该知道怎么连库。
+        if (lease is not null) await lease.StopAsync().ConfigureAwait(false);
         int failures = await SelfTestSuite
             .RunAsync(server, boundPort, clientTransport, repository,
                 usingDurableStore: mongo is not null || mysqlOptions is not null)

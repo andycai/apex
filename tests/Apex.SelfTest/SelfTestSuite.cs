@@ -84,6 +84,12 @@ public static partial class SelfTestSuite
     /// <summary>失败条数。宿主用它决定退出码，测试套件自己不返回退出码。</summary>
     public static int Failures => _failures;
 
+    /// <summary>宿主交给自测的归属闸门（自测模式下是一枚可切换的假闸门，见 SelfTestLease）。</summary>
+    public static SwitchableOwnershipGuard OwnershipGuard { get; } = new();
+
+    /// <summary>本次自测服务端监听的端口；[88] 要自己连上来验一道闸门。</summary>
+    public static int BoundPort { get; private set; }
+
     /// <summary>[0] 契约自检：由 msg_id.json 的 kinds/resp 编译期推导，不是手写常量。</summary>
     public static void ContractSelfCheck()
     {
@@ -104,6 +110,7 @@ public static partial class SelfTestSuite
     {
         const string account = "tom";
         long uid = 0;
+        BoundPort = boundPort;
         using (var c1 = FrameClient.For(boundPort, clientTransport))
         {
             // ── 粘包：C2G_LoginRequest + Heartbeat 一次写入 ──
@@ -797,6 +804,7 @@ public static partial class SelfTestSuite
         await CrossServerAsync();
         await PlaintextBindingAsync();
         await SelfTestPlacement.RunAsync();
+        await SelfTestLease.RunAsync(clientTransport);
         await DeviceKickAsync();
         await AdminMessagesAsync();
         PartitionContractAsync();

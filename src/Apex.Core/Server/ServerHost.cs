@@ -274,6 +274,19 @@ public sealed class ServerOptions
     public IReadOnlyList<string> ClusterNodes { get; init; } = Array.Empty<string>();
 
     /// <summary>
+    /// 「本进程现在还该不该服务自己名下的玩家」的运行时闸门，典型实现是
+    /// <see cref="ClusterLeaseKeeper"/>。为 null 时只剩 <see cref="PlayerRouter"/> 的静态判定。
+    /// <para>
+    /// 两条闸门管的是不同问题：路由回答「按节点名该不该归我」，它假定节点集合与自己都还活着；
+    /// 这一层回答「我还算这个节点吗」。少了后者时，一次分区就能让两台机器都算出「归我」并同时写。
+    /// 闸门为 false 时拒绝的理由用 <see cref="ErrorCodes.WrongNode"/>：客户端该做的是重连到别人，
+    /// 而不是在本节点上换个玩法——重试在这里没有意义（租约只会在别的进程手里）。
+    /// </para>
+    /// </summary>
+    public IOwnershipGuard? OwnershipGuard { get; init; }
+
+
+    /// <summary>
     /// 框架内所有时间读取的唯一入口（限速窗口、去重窗口、Actor 空闲回收）。
     /// 不传用系统时钟；传 <see cref="ManualClock"/> 就能把"过了两分钟"变成一次函数调用。
     /// </summary>
@@ -926,6 +939,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.Unauthorized,
                         "未认证：请先完成登录").ConfigureAwait(false);
+                return;
+            }
+
+            // 租约闸门在路由闸门之前：「我还算这个节点吗」是比「这个 uid 归谁」更靠前的问题。
+            // 失去租约时连自己名下的玩家都不能服务——那批玩家此刻可能已经在别人的进程里活着，
+            // 继续服务就是两份可写状态。这里不做「看起来更友好」的降级（只读、只排队），
+            // 因为降级后的行为没有任何一方验证过。
+            if (_options.OwnershipGuard is { IsHeld: false } leaseGuard)
+            {
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.WrongNode,
+                        $"本节点已失去归属租约（{leaseGuard.LostReason}），请重连").ConfigureAwait(false);
+                else
+                    Notice?.Invoke($"连接 {session.Id} 的消息被拒：本节点已失去归属租约");
                 return;
             }
 
