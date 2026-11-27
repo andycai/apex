@@ -185,6 +185,10 @@ public sealed class ServerOptions
     /// 所以不塞进拓扑表：换台机器不该重新生成拓扑代码。
     /// 返回 null 或没配这个钩子，都退化成「只知道节点名」——与改动前完全一致。
     /// </para>
+    /// <para>
+    /// 返回值的 <c>Node</c> 一律被忽略：节点名是路由算出来的权威归属，钩子只提供地址。
+    /// 填了别的名字会让客户端被指向一台并不拥有这个号的机器，所以这里不留情面。
+    /// </para>
     /// </summary>
     public Func<string, RedirectTarget?>? ResolveRedirect { get; init; }
 
@@ -1048,6 +1052,17 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 而拒绝才是客户端唯一的救援信号。超时按「没推出去」处理，421 照发。
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await session.SendFrameAsync(notice(target), deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // 上界开火时这一帧可能已经写出了一半（socket 缓冲区恰好快满），而**调用方取消**
+            // 是这条写路径上唯一不会自动关连接的取消源（框架自己的发送超时会 Close）。
+            // 接着的 421 会写进同一条流，被客户端的 FrameAssembler 当成截断帧的剩余载荷，
+            // 于是「421 照发」在服务端成立、在客户端读不出来。已取消的写不可续用：
+            // 关掉这条连接，让客户端重连（收不到拒绝，好过收一条解析不了的拒绝）。
+            try { Notice?.Invoke($"连接 {session.Id} 的重定向通知在 2 秒内没写完，已断开该连接（421 不再发）"); }
+            catch { /* 观测失败不影响断开 */ }
+            session.Connection.Close();
         }
         catch (Exception ex)
         {

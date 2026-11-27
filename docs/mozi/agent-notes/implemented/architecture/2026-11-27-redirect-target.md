@@ -17,6 +17,8 @@ Status: implemented
 
 - `ResolveRedirect`：`Func<string, RedirectTarget?>?`，节点名 → `RedirectTarget(Node, Host?, Port)`
   （`src/Apex.Core/Routing/RedirectTarget.cs`）。没配、或返回 null，退化成「只知道节点名」。
+  **返回值的 `Node` 被忽略**：节点名是路由算出来的权威归属，钩子只提供 `Host`/`Port`——
+  填了别的名字等于把客户端指向一台并不拥有这个号的机器。
 - `RedirectNotice`：`Func<RedirectTarget, Frame>?`，把目标变成一帧。**null = 不发这一帧**，
   但**不等于与改动前逐字节一致**：421 的文本用的是 `RedirectTarget.ToString()`，只要配了
   `ResolveRedirect` 且解析出地址，文本就会带地址。逐字节一致的条件是「两个钩子都不配」或「解析不出地址」。
@@ -65,12 +67,20 @@ Status: implemented
 游戏仓 180xx 实测只有 18001–18004 与 18101，**没有 18023**，所以 18023 在那边目前也是空的
 （但这属于巧合，不是保证）。
 
+`--node-address` 只认空格分隔的写法：`--node-address=节点名=主机:端口` 会被
+`RedirectWiring.EnsureAddressArgs` 拒掉（那个循环和次数统计都看不见带等号的形态，
+不拒就是「配了却拿不到地址、没有信号」）。
+
 号表里出站消息一律不标 `since`：`G2C_LoginPush`、`ChatPush`、`BroadcastNotify` 三条都没有，
 `MsgMeta.MinProtocols` 只管入站版本闸。`G2C_RedirectPush` 跟它们保持一致。
 
 落地提醒：游戏项目要发这条推送时，号要从**游戏自己的**号表里挑空号，别照抄 18023。
 
 ## 后果
+
+- 推送本身有 2 秒上界；上界开火时这条写可能只写出半帧，而**调用方取消**是这条写路径上
+  唯一不会自动关连接的取消源，所以 `SendRedirectAsync` 在取消时直接断开连接——
+  随后那条 421 不再发（收不到拒绝，好过收一条客户端解析不了的拒绝）。
 
 - 新增一条客户端可见的推送号（`G2C_RedirectPush` = 18023，`kind: notify`），`proto/msg_id.json`
   与 `proto/messages.proto` 同改，契约校验器管辖。
