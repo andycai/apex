@@ -342,9 +342,33 @@ dotnet run -- --inspect /backup/apex-2026-11-26.jsonl
 **已经做到的**（本轮）：按 `player` uid 的一致性哈希归属闸会在配了多节点拓扑时真正生效
 （此前 `ServerOptions.NodeId` / `ClusterNodes` 从未被宿主赋值，那道闸等于不存在），
 启动时打一行 `[placement]` 说明本机负责哪些 kind；定时器与 outbox 的恢复只装归本节点的部分
-（`src/Apex.Core/Distribution/ActorPlacement.cs`）。**没做到的**是下面三条，以及「归属判出来之后怎么办」——
+（`src/Apex.Core/Distribution/ActorPlacement.cs`）；节点级**归属租约**（见下一节）能在同一个节点名
+被两个进程顶住时当场停一个。**没做到的**是下面三条，以及「归属判出来之后怎么办」——
 被判为别人的请求现在只回 `421` 加一句节点名，没有地址、没有接管，环也不会随节点增减变化
 （`PlayerRouter.SetNodes` 至今没有调用者）。
+
+### 归属租约：`ClusterLeaseKeeper`
+
+多节点时必须显式开启（`--mongo` 提供共享存储，默认 TTL 15s，可用 `--lease-ttl` 调）：
+
+```bash
+dotnet run --project samples/Server.Host -- --serve --mongo "mongodb://127.0.0.1:27017" \
+  --addr 0.0.0.0 --port 7000 --lease-ttl 15
+```
+
+它管的问题与路由闸门不同。路由回答「按节点名，这个 uid 该不该归我」，前提是「节点集合与我本人都还活着」；
+租约回答「我现在还算这个节点吗」。少了后者，一次网络分区就能让两台机器都算出「归我」并同时写。
+三条行为值得记住：
+
+- **同一节点名第二个进程会被当场拒绝**（消息里带当前持有者的 PID 和改 `--node` 的提示），
+  而不是两个进程都觉得自己是主人。
+- **续租 CAS 失败就立刻关闸**（失败关闭，不是继续重试）。闸门关上后本节点连自己名下的玩家都不服务，
+  RPC 回 `421` 并注明原因；不做「只读/只排队」的降级，因为降级后的行为没有任何一方验证过。
+- **正常停机把到期时间推到过去**，接手进程不必等 TTL 走完；任期号 `Term` 每次易手 +1，是将来加写入
+  fencing 的挂载点（当前**没有** fencing：老进程在失去租约后仍可能完成一次已开始的写）。
+
+没做的：租约只挂在 `ServerHost` 的请求入口与恢复入口上，不保护后台任务；跨节点备份编排
+（每个节点备份自己名下部分）还没做；`421` 仍不带目标节点地址。
 
 1. **重发去重表在网络里没有副本。** `RequestDeduplicator` 是一张进程内 `Dictionary`，
    键是 `(Uid, ConnectionId, MsgId, RequestId)`（客户端带幂等键时是 `(Uid, MsgId, IdemToken)`，
