@@ -839,6 +839,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         if (!Players.TryGet(uid, out var live) || live is null || ReferenceEquals(live, gone)) return;
         if (!_sessions.TryGetValue(live.Id, out var current) || !ReferenceEquals(current, live)) return;
 
+        // 只在「库里那条死了的号确实是本机写的」时才收回。若期间别的节点已经登录过
+        // （库里换成了它的号），收回就等于把后登的一方顶回去——后登赢是这条线的全部语义。
+        var dead = $"{_claims.Node}:{gone.Id}";
+        var record = await _claims.ReadAsync(uid, CancellationToken.None).ConfigureAwait(false);
+        if (record is null || !string.Equals(record.Holder, dead, StringComparison.Ordinal)) return;
+
         var holder = $"{_claims.Node}:{live.Id}";
         var term = await _claims.ClaimAsync(uid, holder).ConfigureAwait(false);
         if (term <= 0) return;

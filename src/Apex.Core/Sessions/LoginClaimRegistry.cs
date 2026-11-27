@@ -153,6 +153,21 @@ public sealed class LoginClaimRegistry
     /// 单条查询会让「在线人数」变成存储侧的 QPS 倍数。
     /// </para>
     /// </summary>
+    /// <summary>读当前占位（不写、不改号）。给「把号收回当前会话」这类修复用：先看清库里是谁的号。</summary>
+    public async Task<LoginClaim?> ReadAsync(long uid, CancellationToken ct = default)
+    {
+        try
+        {
+            var current = await _store.LoadAsync(KeyOf(uid), ct).ConfigureAwait(false);
+            return current?.State;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Interlocked.Increment(ref _verifyFailures);
+            return null;
+        }
+    }
+
     public async Task<IReadOnlyList<long>> StolenAsync(IReadOnlyList<LoginClaimEntry> live, CancellationToken ct = default)
     {
         if (live.Count == 0) return Array.Empty<long>();
