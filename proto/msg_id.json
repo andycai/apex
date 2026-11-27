@@ -72,7 +72,7 @@
     "AdminKickUserRes": 18020,
     "AdminKickDeviceReq": 18021,
     "AdminKickDeviceRes": 18022,
-    "S2C_RedirectTo": 18023
+    "G2C_RedirectPush": 18023
   },
   "kinds": {
     "C2G_LoginRequest": {
@@ -193,7 +193,7 @@
     "AdminKickDeviceRes": {
       "kind": "rpc_resp"
     },
-    "S2C_RedirectTo": {
+    "G2C_RedirectPush": {
       "kind": "notify"
     }
   },

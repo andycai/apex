@@ -30,6 +30,9 @@ public static class SelfTestRedirect
     {
         await TextOnlyAsync().ConfigureAwait(false);
         await StructuredAsync().ConfigureAwait(false);
+        await NoAddressAsync().ConfigureAwait(false);
+        await BrokenNoticeAsync().ConfigureAwait(false);
+        await BrokenResolveAsync().ConfigureAwait(false);
     }
 
     /// <summary>没配钩子：仍然只有那句文本，且前端不会凭空多出一帧。</summary>
@@ -63,8 +66,8 @@ public static class SelfTestRedirect
                 resolve: node => node == "node-a"
                     ? new RedirectTarget(node, PeerHost, PeerPort)
                     : new RedirectTarget(node),
-                notice: target => new Frame(FrameFlags.Notify, MsgIds.S2C_RedirectTo, 0,
-                    new S2C_RedirectTo
+                notice: target => new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
+                    new G2C_RedirectPush
                     {
                         Node = target.Node,
                         Host = target.Host ?? string.Empty,
@@ -80,8 +83,8 @@ public static class SelfTestRedirect
 
         var redirect = await client.ReadAsync().ConfigureAwait(false);
         Check("[114] 拒绝之前先推一帧可解析的重定向",
-            redirect.MsgId == MsgIds.S2C_RedirectTo && !redirect.IsError, $"(msgId={redirect.MsgId})");
-        var target = S2C_RedirectTo.Parser.ParseFrom(redirect.Payload.ToArray());
+            redirect.MsgId == MsgIds.G2C_RedirectPush && !redirect.IsError, $"(msgId={redirect.MsgId})");
+        var target = G2C_RedirectPush.Parser.ParseFrom(redirect.Payload.ToArray());
         Check("[114] 重定向里带目标节点名", target.Node == "node-a", $"(node={target.Node})");
         Check("[114] 重定向里带可直接连接的地址",
             target.Host == PeerHost && target.Port == PeerPort, $"({target.Host}:{target.Port})");
@@ -113,6 +116,99 @@ public static class SelfTestRedirect
         host.Router.Register(MsgIds.AddCoinsReq, new LoginHandler(host, uid), MsgIds.AddCoinsRes);
         await host.StartAsync().ConfigureAwait(false);
         return (host, transport.BoundPort);
+    }
+
+    /// <summary>配了钩子但解析不到地址：帧照推、host 为空，文案退回原样。</summary>
+    private static async Task NoAddressAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var (host, port) = await StartAsync(
+                uid,
+                // 解析不到地址的节点：返回的就是「只知道节点名」的目标。
+                resolve: node => new RedirectTarget(node),
+                notice: target => new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
+                    new G2C_RedirectPush
+                    {
+                        Node = target.Node,
+                        Host = target.Host ?? string.Empty,
+                        Port = (uint)Math.Max(0, target.Port),
+                    }.ToByteArray()))
+            .ConfigureAwait(false);
+        await using var _scope = host;
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 4, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        var redirect = await client.ReadAsync().ConfigureAwait(false);
+        var target = G2C_RedirectPush.Parser.ParseFrom(redirect.Payload.ToArray());
+        Check("[114] 解析不到地址时仍推这一帧，只是 host 为空",
+            redirect.MsgId == MsgIds.G2C_RedirectPush && target.Host.Length == 0 && target.Port == 0,
+            $"(msgId={redirect.MsgId}, host=「{target.Host}」, port={target.Port})");
+
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 没有地址时文案退回改动前那一句",
+            error.Code == ErrorCodes.WrongNode && error.Message == "该玩家归节点 node-a，请重连",
+            $"（实际「{error.Message}」）");
+    }
+
+    /// <summary>推送钩子自己抛：421 仍必须到达（框架不能让宿主的钩子改掉拒绝语义）。</summary>
+    private static async Task BrokenNoticeAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var (host, port) = await StartAsync(
+                uid,
+                resolve: node => new RedirectTarget(node, PeerHost, PeerPort),
+                notice: _ => throw new InvalidOperationException("模拟：客户端编解码器炸了"))
+            .ConfigureAwait(false);
+        await using var _scope = host;
+        var notices = new List<string>();
+        host.Notice += text => notices.Add(text);
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 5, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 推送钩子抛异常时 421 仍然到达",
+            frame.IsError && error.Code == ErrorCodes.WrongNode && error.Message.Contains("10.0.0.1:7101", StringComparison.Ordinal),
+            $"(code={error.Code}, msg=「{error.Message}」)");
+        Check("[114] 推送失败在服务端留下可见的一行",
+            notices.Any(n => n.Contains("重定向通知没发出去", StringComparison.Ordinal)),
+            $"（notice={string.Join(" | ", notices)}）");
+    }
+
+    /// <summary>解析钩子自己抛：421 与它的原样文案都得照旧（这是「拒绝」而不是「内部错误」）。</summary>
+    private static async Task BrokenResolveAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var (host, port) = await StartAsync(
+                uid,
+                resolve: _ => throw new InvalidOperationException("模拟：服务发现挂了"),
+                notice: null)
+            .ConfigureAwait(false);
+        await using var _scope = host;
+        var notices = new List<string>();
+        host.Notice += text => notices.Add(text);
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 6, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 解析钩子抛异常时不把 421 换成 500",
+            frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
+        Check("[114] 解析失败时文案退回只有节点名",
+            error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）");
+        Check("[114] 解析失败在服务端留下可见的一行",
+            notices.Any(n => n.Contains("解析节点", StringComparison.Ordinal)),
+            $"（notice={string.Join(" | ", notices)}）");
     }
 
     /// <summary>找第一个归 node-a 的 uid：环是算出来的，不写死。</summary>

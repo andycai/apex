@@ -250,7 +250,7 @@ message AdminKickDeviceRes {
 
 // 「这个玩家不归我这台机器」时，先推这一帧再回 421。
 // 客户端据此直接连目标节点，而不是回登录页重新走一遍 DNS。
-message S2C_RedirectTo {
+message G2C_RedirectPush {
   string node = 1;   // 目标节点名（拓扑里的名字，也进日志）
   string host = 2;   // 部署事实，可为空：不知道地址时客户端退回「回登录页重来」
   uint32 port = 3;

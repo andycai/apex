@@ -214,9 +214,16 @@ internal static class Program
                     $"--node-address 要写成 节点名=主机:端口（例如 node-2=10.0.0.2:7102）：{text}", nameof(args));
             string node = text[..eq];
             string host = text[(eq + 1)..colon];
+            // IPv6 字面量习惯写成 [::1]：剥掉方括号再存，别把括号推给客户端。
+            if (host.Length > 2 && host[0] == '[' && host[^1] == ']')
+                host = host[1..^1];
+            if (host.Length == 0)
+                throw new ArgumentException($"--node-address 缺主机名：{text}", nameof(args));
             if (!int.TryParse(text[(colon + 1)..], out int port) || port <= 0 || port > 65535)
                 throw new ArgumentException($"--node-address 的端口需要 1..65535：{text}", nameof(args));
-            into[node] = (host, port);
+            // 同一个节点给两次是手误，不是「后者覆盖前者」——覆盖会让第一份静默消失。
+            if (!into.TryAdd(node, (host, port)))
+                throw new ArgumentException($"--node-address 里节点「{node}」给了两次：{text}", nameof(args));
         }
 
         // 非负数的开关（端口、秒数、客户端数）：0 是合法值（端口 0 = 让系统挑），
@@ -709,8 +716,8 @@ internal static class Program
             ResolveRedirect = node => nodeAddresses.TryGetValue(node, out var addr)
                 ? new RedirectTarget(node, addr.Host, addr.Port)
                 : new RedirectTarget(node),
-            RedirectNotice = target => new Frame(FrameFlags.Notify, MsgIds.S2C_RedirectTo, 0,
-                new S2C_RedirectTo
+            RedirectNotice = target => new Frame(FrameFlags.Notify, MsgIds.G2C_RedirectPush, 0,
+                new G2C_RedirectPush
                 {
                     Node = target.Node,
                     Host = target.Host ?? string.Empty,

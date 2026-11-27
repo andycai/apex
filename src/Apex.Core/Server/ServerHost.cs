@@ -996,9 +996,27 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         return Task.CompletedTask;
     }
 
-    /// <summary>顶号的执行者：推送（可选）→ 摘出会话 → 关连接。推送失败不影响断开。</summary>
-    /// <summary>节点名 → 重定向目标。没配解析钩子时只带节点名，文本与改动前一致。</summary>
-    private RedirectTarget Target(string node) => _options.ResolveRedirect?.Invoke(node) ?? new RedirectTarget(node);
+    /// <summary>
+    /// 节点名 → 重定向目标。没配解析钩子时只带节点名，文本与改动前一致。
+    /// <para>
+    /// 解析本身也包在 try 里：钩子是宿主的业务（查配置、查服务发现），它抛异常不能把
+    /// 「拒绝」换成别的码——否则一条配置错误会让本该收到 421 的客户端收到 500，
+    /// 而 421 是它唯一能据此重连的信号。
+    /// </para>
+    /// </summary>
+    private RedirectTarget Target(string? node)
+    {
+        var name = node ?? string.Empty;
+        try
+        {
+            return _options.ResolveRedirect?.Invoke(name) ?? new RedirectTarget(name);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Notice?.Invoke($"解析节点「{name}」的地址失败：{ex.Message}（退回只报节点名）");
+            return new RedirectTarget(name);
+        }
+    }
 
     /// <summary>
     /// 推一帧「去这个节点」。发不出去只记一句，不拦 421——
@@ -1271,18 +1289,25 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     return;
                 }
 
-                // 先把「去哪儿」推给客户端，再回 421。顺序不能反：421 之后客户端
-                // 多半立刻断开，这一帧就发不出去了。
-                var target = Target(owner);
-                await SendRedirectAsync(session, target).ConfigureAwait(false);
-
                 if ((flags & FrameFlags.RpcRequest) != 0)
+                {
+                    // 先把「去哪儿」推给客户端，再回 421。顺序不能反：421 之后客户端
+                    // 多半立刻断开，这一帧就发不出去了。
+                    var target = Target(owner);
+                    await SendRedirectAsync(session, target).ConfigureAwait(false);
                     await session.ReplyErrorAsync(
-                        inbound.RequestId, ErrorCodes.WrongNode,
-                        $"该玩家归节点 {target}，请重连").ConfigureAwait(false);
+                            inbound.RequestId, ErrorCodes.WrongNode,
+                            $"该玩家归节点 {target}，请重连")
+                        .ConfigureAwait(false);
+                }
                 else
+                {
+                    // 单向帧不推：它本来就没有应答通道，客户端不会因此换节点；而一条
+                    // 停在错误节点上的连接每发一条单向帧就多收一帧推送，出站缓冲区会
+                    // 被自己的错误放大。要拿到目标，它得发一条 RPC。
                     Notice?.Invoke(
-                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：该玩家归节点 {target}");
+                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：该玩家归节点 {owner}");
+                }
                 return;
             }
 
