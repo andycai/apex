@@ -4,12 +4,14 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Apex.Actors;
 using Apex.CrossServer;
 using Apex.Demo.Generated;
 using Apex.Demo.Proto;
 using Apex.Distribution;
 using Apex.Persistence;
 using Apex.Protocol;
+using Apex.Time;
 using Apex.Server;
 using Apex.Transport.Tcp;
 using Google.Protobuf;
@@ -38,6 +40,7 @@ public static partial class SelfTestSuite
     {
         await ForwarderTalksToRealNodeAsync().ConfigureAwait(false);
         await HostForwardsInsteadOfWrongNodeAsync().ConfigureAwait(false);
+        await BusinessPathAcrossNodesAsync().ConfigureAwait(false);
     }
 
     /// <summary>转发器 × 真节点：字节过去、字节回来，幂等键与 uid 不丢。</summary>
@@ -153,6 +156,97 @@ public static partial class SelfTestSuite
         {
             client?.Dispose();
             await server.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 完整业务链路：客户端 → 非归属节点（转发）→ owner 节点 → 真 Actor → 回程。
+    ///
+    /// <para>
+    /// 前面两条只证明「能转发」「能回包」。这一条证明的是「转发过去的那条消息真的被业务处理了」——
+    /// 转发链路最常见的坏法恰恰是这里：字节到了、处理器没注册、客户端拿到 503，
+    /// 或者处理器注册了但 uid 没带过去，于是算在了 uid=0 的 Actor 上。
+    /// </para>
+    /// </summary>
+    private static async Task BusinessPathAcrossNodesAsync()
+    {
+        var clock = new ManualClock(DateTimeOffset.UnixEpoch);
+        var actors = new ActorSystem((id, c) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), c), clock: clock);
+        await using var far = new CrossServerNode(new CrossServerOptions
+        {
+            NodeId = "far",
+            Secret = ForwardSecret,
+            Port = 0,
+        });
+        // owner 节点上的业务处理器：与 AddCoinsHandler 同一段业务，只是来源是跨服调用而不是会话。
+        far.Map(MsgIds.AddCoinsReq, async (call, ct) =>
+        {
+            var req = AddCoinsReq.Parser.ParseFrom(call.Payload.ToArray());
+            if (!PlayerActor.IsValidIdemKey(req.IdemKey))
+                return new AddCoinsRes { Code = 400 }.ToByteArray();
+            var dto = await actors
+                .AskAsync<CoinsDto>(ActorId.Player(call.Uid), new AddCoins(req.Delta, req.IdemKey), ct: ct)
+                .ConfigureAwait(false);
+            return new AddCoinsRes { Code = 0, Coins = dto.Coins }.ToByteArray();
+        });
+        await far.StartAsync().ConfigureAwait(false);
+
+        var resolver = new FixedResolver(("far", new EndpointAddress("127.0.0.1", far.Port)));
+        await using var client = new CrossServerClient(
+            new CrossServerOptions { NodeId = "near", Secret = ForwardSecret }, resolver);
+
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        var server = new ServerHost(transport, new ServerOptions
+        {
+            RpcTimeout = TimeSpan.FromSeconds(2),
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
+            NodeId = "near",
+            ClusterNodes = new[] { "near", "far" },
+            Forwarder = new CrossServerForwarder(client, "near"),
+            ActorFactory = (id, c) => new PlayerActor(id, new InMemoryStateRepository<PlayerState>(), c),
+        });
+        server.Serializers.RegisterAll();
+        server.RegisterGenerated();
+        await server.StartAsync().ConfigureAwait(false);
+
+        FrameClient? peer = null;
+        try
+        {
+            var router = server.Ownership!;
+            var account = Enumerable.Range(0, 500)
+                .Select(i => $"biz-away-{i}")
+                .First(a => router.OwnerOf(DemoUids.Of(a)) == "far");
+            var uid = DemoUids.Of(account);
+
+            peer = new FrameClient(transport.BoundPort);
+            await peer.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred(account))).ConfigureAwait(false);
+            var login = await peer.WaitForAsync(
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "biz login").ConfigureAwait(false);
+            Check("[113] 登录落在非归属节点（登录是匿名的）",
+                G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId == uid);
+
+            // 第一次：转发到 far，由 far 的 Actor 加币。
+            await peer.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2,
+                new AddCoinsReq { Delta = 5, IdemKey = "biz-1" })).ConfigureAwait(false);
+            var first = AddCoinsRes.Parser.ParseFrom(
+                (await peer.WaitForAsync(f => f.RequestId == 2, "biz forward 1").ConfigureAwait(false)).Payload.ToArray());
+            Check("[113] 跨服转发的请求被 owner 节点的 Actor 真的执行了（Code=0 且币变了）",
+                first.Code == 0 && first.Coins == 5, $"(code={first.Code} coins={first.Coins})");
+
+            // 第二次：同一幂等键重发，对端的账本必须挡住——否则客户端重试就是双倍发奖。
+            await peer.SendAsync(MakeProtoWithToken(MsgIds.AddCoinsReq, 3,
+                new AddCoinsReq { Delta = 5, IdemKey = "biz-1" }, idemToken: 0x71)).ConfigureAwait(false);
+            var again = AddCoinsRes.Parser.ParseFrom(
+                (await peer.WaitForAsync(f => f.RequestId == 3, "biz forward 2").ConfigureAwait(false)).Payload.ToArray());
+            Check("[113] 转发路径上的重发不会加第二次（幂等键穿过节点边界仍然有效）",
+                again.Code == 0 && again.Coins == 5, $"(code={again.Code} coins={again.Coins})");
+            CheckEq("[113] 转发计数与请求数对得上", server.Snapshot().Forwarded, 2);
+        }
+        finally
+        {
+            peer?.Dispose();
+            await server.DisposeAsync().ConfigureAwait(false);
+            await actors.DisposeAsync().ConfigureAwait(false);
         }
     }
 
