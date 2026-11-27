@@ -21,6 +21,7 @@ public static class SelfTestLoginClaims
     {
         await RegistryAsync().ConfigureAwait(false);
         await EndToEndAsync().ConfigureAwait(false);
+        await InterleavingAsync().ConfigureAwait(false);
     }
 
     private static async Task RegistryAsync()
@@ -68,15 +69,14 @@ public static class SelfTestLoginClaims
         Check("[110] 占位写失败不抛异常，返回 0 表示「不知道自己是第几代」", termD == 0, $"(term={termD})");
         Check("[110] 写失败有计数可查", nodeD.ClaimFailures >= 1, $"(claimFailures={nodeD.ClaimFailures})");
 
-        // ── 7) 释放：到期时间被推到过去，下一个登录仍拿更大号 ──
-        // 用 nodeB 的持有者身份释放，nodeA 那一代早就被顶掉了，释放必须认人。
-        await nodeB.ReleaseAsync(new LoginClaimEntry(Uid, "node-b:1", termB)).ConfigureAwait(false);
-        var afterRelease = await store.LoadAsync(LoginClaimRegistry.KeyOf(Uid), default).ConfigureAwait(false);
-        Check("[110] 释放把到期时间推到过去",
-            afterRelease is not null && afterRelease.Value.State.ExpiresAtUtc < clock.UtcNow,
-            $"(expires={afterRelease?.State.ExpiresAtUtc:O})");
+        // ── 7) 没有到期概念：断开不写库，下一个登录照样拿更大号 ──
+        // 早先版本会在这里把 ExpiresAtUtc 推到过去；现在占位只由「号」决定有效性，
+        // 断连不再付一次读写（那条路径连测试一起删了，见 agent note）。
         var termE = await nodeA.ClaimAsync(Uid, "node-a:2").ConfigureAwait(false);
-        Check("[110] 释放之后重新登录仍拿递增的代", termE == termB + 1, $"(term={termE})");
+        Check("[110] 上一个持有者断开后重新登录仍拿递增的代", termE == termB + 1, $"(term={termE})");
+        var afterReclaim = await store.LoadAsync(LoginClaimRegistry.KeyOf(Uid), default).ConfigureAwait(false);
+        Check("[110] 占位里不再有到期时间这个概念（只有号能决定谁算数）",
+            afterReclaim is not null && afterReclaim.Value.State.Holder == "node-a:2");
 
         // ── 8) 构造校验：节点名不能为空 ──
         bool threw = false;
@@ -133,7 +133,6 @@ public static class SelfTestLoginClaims
             Node = "node-b",
             Holder = "node-b:1",
             Term = mine.State.Term + 1,
-            ExpiresAtUtc = clock.UtcNow.AddMinutes(5),
         };
         await store.SaveAsync(LoginClaimRegistry.KeyOf(Uid), theirs, mine.Version, default).ConfigureAwait(false);
 
@@ -150,7 +149,7 @@ public static class SelfTestLoginClaims
             after is not null && after.Value.State.Node == "node-b" && after.Value.State.Term == theirs.Term,
             $"(node={after?.State.Node} term={after?.State.Term})");
 
-        // ── 正常断开要释放：库里的到期时间被推到过去，别人不用等 TTL ──
+        // ── 正常断开不改写占位：下一次登录直接拿更大号，不需要谁「让位」 ──
         using (var again = new FrameClient(transport.BoundPort))
         {
             await again.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 1, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
@@ -160,19 +159,78 @@ public static class SelfTestLoginClaims
                 reclaimed is not null && reclaimed.Value.State.Node == "node-a", $"(node={reclaimed?.State.Node})");
         }
 
-        // 断开是传输侧事件，给它一点时间；这一步本身就是「断开即让位」的判据。
-        var released = await WaitUntilAsync(async () =>
-        {
-            var now = await store.LoadAsync(LoginClaimRegistry.KeyOf(Uid), default).ConfigureAwait(false);
-            return now is not null && now.Value.State.ExpiresAtUtc < clock.UtcNow;
-        }, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-        Check("[110] 会话正常断开后占位被释放（到期时间在过去）", released);
+        await Task.Delay(200).ConfigureAwait(false); // 让传输侧的断开事件跑完
+        var afterDisconnect = await store.LoadAsync(LoginClaimRegistry.KeyOf(Uid), default).ConfigureAwait(false);
+        Check("[110] 断开之后占位留在库里（不再有「释放」这一步）",
+            afterDisconnect is not null && afterDisconnect.Value.State.Node == "node-a",
+            $"(node={afterDisconnect?.State.Node})");
 
         // ── 没配共享库时整套逻辑不参与：多一台节点也不会有额外往返 ──
         var plain = new TcpServerTransport(IPAddress.Loopback, 0);
         await using var bare = new ServerHost(plain, new ServerOptions { RequireAuthentication = false });
         await bare.StartAsync().ConfigureAwait(false);
         CheckEq("[110] 没配共享库时校验恒为 0", await bare.SweepClaimsAsync().ConfigureAwait(false), 0);
+    }
+
+    /// <summary>
+    /// 登记是 fire-and-forget 的：第一次占位落库被卡住的这段时间里，连接断了、玩家又在本机登了一次。
+    /// 旧会话那一笔落库晚到，绝不能再用「旧 holder + 旧号」覆盖新会话的登记——
+    /// 覆盖了之后这个账号就永远通不过校验，跨节点顶号静默失效。
+    /// </summary>
+    private static async Task InterleavingAsync()
+    {
+        var clock = new ManualClock(DateTimeOffset.UnixEpoch);
+        var gated = new GatedStore(new InMemoryStateRepository<LoginClaim>());
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        await using var host = new ServerHost(transport, new ServerOptions
+        {
+            RequireAuthentication = false,
+            NodeId = "node-a",
+            Clock = clock,
+            LoginClaims = gated,
+            LoginClaimInterval = TimeSpan.FromMinutes(10),
+        });
+        host.Error += ex => Console.WriteLine($"   (server error) {ex.Message}");
+        host.Serializers.RegisterAll();
+        host.Router.Register(MsgIds.AddCoinsReq, new LoginHandler(host), MsgIds.AddCoinsRes);
+        await host.StartAsync().ConfigureAwait(false);
+
+        // 第一条连接登录：它的 ClaimAsync 卡在写库上。
+        var first = new FrameClient(transport.BoundPort);
+        await first.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 1, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
+        await ReplyAsync(first, 1).ConfigureAwait(false);
+        Check("[110] 第一次登录的占位写入被卡住（模拟慢存储）",
+            await WaitUntilAsync(() => Task.FromResult(gated.Blocked > 0), TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+            $"(blocked={gated.Blocked})");
+
+        // 这条连接断掉：此时它还没有登记，Detach 什么也摘不到。
+        first.Dispose();
+        await Task.Delay(200).ConfigureAwait(false);
+
+        // 玩家在本机重登：这一笔走得快，正常登记。
+        using var second = new FrameClient(transport.BoundPort);
+        await second.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 1, new AddCoinsReq { Delta = 1 })).ConfigureAwait(false);
+        await ReplyAsync(second, 1).ConfigureAwait(false);
+
+        // 放行那一笔晚到的写入。
+        gated.Release();
+        await Task.Delay(300).ConfigureAwait(false);
+
+        CheckEq("[110] 晚到的旧占位不产生假踢", await host.SweepClaimsAsync().ConfigureAwait(false), 0);
+        Check("[110] 重登的会话还在", host.Players.TryGet(Uid, out _));
+
+        // 再让「别的节点」顶掉它：能被踢，说明本地登记的仍是新会话那一代（没被旧笔覆盖）。
+        var now = await gated.LoadAsync(LoginClaimRegistry.KeyOf(Uid), default).ConfigureAwait(false);
+        var theirs = new LoginClaim
+        {
+            Uid = Uid,
+            Node = "node-b",
+            Holder = "node-b:1",
+            Term = (now?.State.Term ?? 0) + 1,
+        };
+        await gated.SaveAsync(LoginClaimRegistry.KeyOf(Uid), theirs, now?.Version ?? 0, default).ConfigureAwait(false);
+        CheckEq("[110] 新会话那一代仍在被校验（被别的节点顶掉时能踢）",
+            await host.SweepClaimsAsync().ConfigureAwait(false), 1);
     }
 
     private sealed class LoginHandler : MessageHandlerBase<AddCoinsReq>
@@ -186,6 +244,37 @@ public static class SelfTestLoginClaims
             _host.CompleteLogin(session, Uid);
             return new ValueTask<object?>(new AddCoinsRes { Coins = 1 });
         }
+    }
+
+    /// <summary>第一次写库会卡住的仓储：用来看清「登记是异步的」这件事的后果。</summary>
+    private sealed class GatedStore : IStateRepository<LoginClaim>
+    {
+        private readonly IStateRepository<LoginClaim> _inner;
+        private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _blocked;
+        private int _saves;
+
+        public GatedStore(IStateRepository<LoginClaim> inner) => _inner = inner;
+
+        public int Blocked => Volatile.Read(ref _blocked);
+
+        public void Release() => _gate.TrySetResult();
+
+        public Task<StateEnvelope<LoginClaim>?> LoadAsync(StateKey key, CancellationToken ct)
+            => _inner.LoadAsync(key, ct);
+
+        public async Task<long> SaveAsync(StateKey key, LoginClaim state, long expectedVersion, CancellationToken ct)
+        {
+            // 只卡第一笔：第二笔（重登那一笔）必须能正常往下走，否则测不出「晚到的旧笔」。
+            if (Interlocked.Increment(ref _saves) == 1)
+            {
+                Interlocked.Increment(ref _blocked);
+                await _gate.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            return await _inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);
+        }
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);
     }
 
     /// <summary>按次数失败的仓储：用来证明「抖动不踢人」与「写失败只计数」。</summary>

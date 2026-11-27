@@ -191,9 +191,6 @@ public sealed class ServerOptions
     /// </summary>
     public IStateRepository<Sessions.LoginClaim>? LoginClaims { get; init; }
 
-    /// <summary>登录占位的有效期：节点崩溃后靠它自动让位，不需要清理任务。</summary>
-    public TimeSpan LoginClaimTtl { get; init; } = TimeSpan.FromSeconds(30);
-
     /// <summary>
     /// 多久校验一次「我的占位还是我的」。发现窗口就是它——顶号不是实时的，
     /// 但读者应该知道这个数字：窗口内两条连接可能都在。
@@ -354,6 +351,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private Task? _claimSweep;
     private readonly LoginClaimRegistry? _claims;
     private readonly ConcurrentDictionary<long, LoginClaimEntry> _myClaims = new();
+    // 同一账号的占位写入必须按登录顺序排队：否则「先登录那条连接的慢写入」可能后落库，
+    // 用更大的号把刚登录的新连接顶掉——两条都以为自己是最新一代，下一轮校验必然误踢一条。
+    private readonly ConcurrentDictionary<long, Task> _claimChain = new();
     private Task? _disposeTask;
     private MiddlewarePipeline _pipeline = null!;
     private readonly HashSet<int> _anonymousMsgIds;
@@ -454,8 +454,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _claims = _options.LoginClaims is null
             ? null
             : new LoginClaimRegistry(_options.LoginClaims, _options.NodeId ?? "unknown",
-                _options.Clock, _options.LoginClaimTtl,
-                message => Notice?.Invoke(message));
+                _options.Clock, message => Notice?.Invoke(message));
         Push = new PushGroups();
         BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
         Audit = new AuditLog(_options.AuditSink, _options.Clock);
@@ -770,12 +769,37 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// 登录占位的写入。不 await：登录应答不该为了「顶号信息落库」多等一次往返。
     /// 失败已在 registry 里计过数——登录照常成功，代价只是顶号慢一个周期。
     /// </summary>
-    private async Task RecordClaimAsync(long uid, Session session)
+    private Task RecordClaimAsync(long uid, Session session)
     {
+        // 排在上一笔之后：链上取到的任务完成前不写库。
+        var previous = _claimChain.TryGetValue(uid, out var pending) ? pending : Task.CompletedTask;
+        var mine = RecordClaimCoreAsync(uid, session, previous);
+        _claimChain[uid] = mine;
+        // 完成且仍是链尾就摘掉，否则这张表会按「登录过的账号数」无界增长。
+        _ = mine.ContinueWith(
+            _ => _claimChain.TryRemove(new KeyValuePair<long, Task>(uid, mine)),
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return mine;
+    }
+
+    private async Task RecordClaimCoreAsync(long uid, Session session, Task previous)
+    {
+        try { await previous.ConfigureAwait(false); }
+        catch (Exception) { /* 上一笔失败与本笔无关：它自己已经计过数 */ }
+
         var holder = $"{_claims!.Node}:{session.Id}";
         var term = await _claims.ClaimAsync(uid, holder).ConfigureAwait(false);
         // term = 0 表示写失败：不登记本地这一代，于是校验时不会拿一份没落库的号去比。
-        if (term > 0) _myClaims[uid] = new LoginClaimEntry(uid, holder, term);
+        if (term <= 0) return;
+
+        // 落库是异步的，这期间连接可能已经断了、或者玩家已经在本机又登了一次。
+        // 两种情况都不能登记：登记了就是「一个没有会话的占位」或「用旧号覆盖新号」，
+        // 后者更糟——下一轮校验会拿旧号去比，把刚进来的那条连接判成被抢。
+        if (!_sessions.TryGetValue(session.Id, out var current) || !ReferenceEquals(current, session)) return;
+        if (session.UserId != uid) return;
+        // 号只增不减：即使上面的引用比对都过了，也不让更小的号覆盖更大的号。
+        if (_myClaims.TryGetValue(uid, out var existing) && existing.Term > term) return;
+        _myClaims[uid] = new LoginClaimEntry(uid, holder, term);
     }
 
     private async Task ClaimSweepLoopAsync(CancellationToken ct)
@@ -805,14 +829,16 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         var kicked = 0;
         foreach (var uid in stolen)
         {
-            _myClaims.TryRemove(uid, out var mine);
+            // 先取再按值删：取不到说明这一代已经被别人（Detach / 并发的另一轮 sweep）摘掉了，
+            // 这时候 mine 是 default，holder 守卫会形同虚设 —— 直接跳过，不能踢。
+            if (!_myClaims.TryGetValue(uid, out var mine)) continue;
+            if (!_myClaims.TryRemove(new KeyValuePair<long, LoginClaimEntry>(uid, mine))) continue;
             if (!Players.TryGet(uid, out var session) || session is null) continue;
             // 只踢「我记着的那一代」：这期间玩家可能已经在本机重新登录过一次，
             // 那个新连接持有的是更大的号，踢它就是把刚进来的玩家又踢出去。
-            if (mine.Holder is { Length: > 0 } holder
-                && !string.Equals(holder, $"{_claims.Node}:{session.Id}", StringComparison.Ordinal))
-                continue;
-            await KickSessionAsync(session, uid, "同一账号已在其它节点登录（跨节点顶号）").ConfigureAwait(false);
+            if (!string.Equals(mine.Holder, $"{_claims.Node}:{session.Id}", StringComparison.Ordinal)) continue;
+            // 与进程内顶号走同一条路径：先推一条通知再断，客户端才分得清「被顶」和「掉线」。
+            await KickDuplicateLoginAsync(session, uid, "同一账号已在其它节点登录（跨节点顶号）").ConfigureAwait(false);
             kicked++;
         }
         return kicked;
@@ -898,7 +924,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     }
 
     /// <summary>顶号的执行者：推送（可选）→ 摘出会话 → 关连接。推送失败不影响断开。</summary>
-    private async Task KickDuplicateLoginAsync(Session existing, long uid)
+    private async Task KickDuplicateLoginAsync(Session existing, long uid, string? reason = null)
     {
         try
         {
@@ -910,7 +936,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 推不出去也算踢掉：旧连接无论如何都要走，否则顶号就变成「两条都在」。
             Error?.Invoke(ex);
         }
-        await KickSessionAsync(existing, uid, "在另一条连接上重新登录（顶号）").ConfigureAwait(false);
+        await KickSessionAsync(existing, uid, reason ?? "在另一条连接上重新登录（顶号）").ConfigureAwait(false);
     }
 
     /// <summary>
@@ -922,8 +948,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private void Detach(Session session)
     {
         if (!_sessions.TryRemove(session.Id, out _)) return;
-        if (_claims is not null && session.UserId != 0 && _myClaims.TryRemove(session.UserId, out var mine))
-            _ = _claims.ReleaseAsync(mine);
+        // 只删「这条连接自己那一代」：断开事件可能晚到（顶号时新连接已经登录并登记过了），
+        // 无条件按 uid 删会把新会话的登记摘掉，于是这个账号从此不再被校验——顶号静默失效。
+        if (_claims is not null && session.UserId != 0
+            && _myClaims.TryGetValue(session.UserId, out var mine)
+            && string.Equals(mine.Holder, $"{_claims.Node}:{session.Id}", StringComparison.Ordinal))
+            _myClaims.TryRemove(new KeyValuePair<long, LoginClaimEntry>(session.UserId, mine));
         _metrics.ConnectionClosed();
         if (session.UserId != 0)
             Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接

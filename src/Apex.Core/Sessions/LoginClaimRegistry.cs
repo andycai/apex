@@ -19,9 +19,6 @@ public sealed class LoginClaim
 
     /// <summary>第几次登录。只增不减，越大越新——「顶号 = 拿一个更大的号」。</summary>
     public long Term { get; set; }
-
-    /// <summary>到期时间。节点崩溃后靠它自动让位，不需要任何清理任务。</summary>
-    public DateTimeOffset ExpiresAtUtc { get; set; }
 }
 
 /// <summary>某一代登录占位在本地这一侧的记录。</summary>
@@ -47,6 +44,13 @@ public readonly record struct LoginClaimEntry(long Uid, string Holder, long Term
 /// 而登录占位的存储抖动<b>不</b>踢人——抖动期间踢掉一个正常玩家，比多存在几秒的两条连接更糟。
 /// 所以这里写失败只计数、校验失败只算本轮失败，两者的代价都是「顶号慢一个周期」。
 /// </para>
+/// <para>
+/// 这里<b>没有</b> TTL 与「停机让位」：账号级的占位不需要别人等它过期——登录永远会拿走更大的号，
+/// 所以「上一代还能不能算数」只由号决定，不由时间决定。早先版本带 <c>ExpiresAtUtc</c> 与
+/// <c>ReleaseAsync</c>，但全仓没有任何代码读到期时间，等于每次断连白付一次读写，还留下一句
+/// 「占位会等到 TTL 自然过期」的空话。真的需要「谁在线」这个视图时再单独做一个带 TTL 索引的表，
+/// 不要让「顶号」和「在线视图」共用一个字段。
+/// </para>
 /// </summary>
 public sealed class LoginClaimRegistry
 {
@@ -55,19 +59,16 @@ public sealed class LoginClaimRegistry
     private readonly IStateRepository<LoginClaim> _store;
     private readonly string _node;
     private readonly IClock _clock;
-    private readonly TimeSpan _ttl;
     private readonly Action<string>? _log;
 
     private long _claimFailures;
     private long _steals;
     private long _verifyFailures;
-    private long _stolenKicks;
 
     public LoginClaimRegistry(
         IStateRepository<LoginClaim> store,
         string node,
         IClock? clock = null,
-        TimeSpan? ttl = null,
         Action<string>? log = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
@@ -75,9 +76,6 @@ public sealed class LoginClaimRegistry
             throw new ArgumentException("节点名不能为空：登录占位要靠它区分是谁", nameof(node));
         _node = node;
         _clock = clock ?? SystemClock.Instance;
-        _ttl = ttl ?? TimeSpan.FromSeconds(30);
-        if (_ttl < TimeSpan.FromSeconds(1))
-            throw new ArgumentOutOfRangeException(nameof(ttl), "登录占位 TTL 至少 1 秒，否则一次 GC 就够让占位过期");
         _log = log;
     }
 
@@ -92,9 +90,6 @@ public sealed class LoginClaimRegistry
 
     /// <summary>真的从别的节点手里抢过来的次数——含「上一代已经从别处登过」的情况。</summary>
     public long Steals => Interlocked.Read(ref _steals);
-
-    /// <summary>因为占位被抢而踢掉的本地会话数。</summary>
-    public long StolenKicks => Interlocked.Read(ref _stolenKicks);
 
     /// <summary>占位键：`login:{uid}`，与 actor 状态、租约的键空间分开。</summary>
     public static StateKey KeyOf(long uid) => StateKey.Of(new Actors.ActorId("login", uid.ToString(System.Globalization.CultureInfo.InvariantCulture)));
@@ -126,7 +121,6 @@ public sealed class LoginClaimRegistry
                     Node = _node,
                     Holder = holder,
                     Term = term,
-                    ExpiresAtUtc = _clock.UtcNow + _ttl,
                 };
                 await _store.SaveAsync(key, claim, current?.Version ?? 0, ct).ConfigureAwait(false);
                 if (current is not null && !string.Equals(current.Value.State.Holder, holder, StringComparison.Ordinal))
@@ -195,30 +189,8 @@ public sealed class LoginClaimRegistry
             if (stored.Value.State.Term != mine.Term) (stolen ??= new List<long>()).Add(mine.Uid);
         }
 
-        if (stolen is not null) Interlocked.Add(ref _stolenKicks, stolen.Count);
+        // 计数交给调用方：只有真踢掉的才算数，「检测到」与「踢掉」是两件事。
         return stolen ?? (IReadOnlyList<long>)Array.Empty<long>();
-    }
-
-    /// <summary>
-    /// 会话断开时让位：把到期时间推到过去，别人下一次登录立刻能接手，不用等 TTL。
-    /// 写失败只记日志——断开路径上不该有会让连接关不掉的异常。
-    /// </summary>
-    public async Task ReleaseAsync(LoginClaimEntry entry, CancellationToken ct = default)
-    {
-        try
-        {
-            var key = KeyOf(entry.Uid);
-            var current = await _store.LoadAsync(key, ct).ConfigureAwait(false);
-            if (current is null) return;
-            if (!string.Equals(current.Value.State.Holder, entry.Holder, StringComparison.Ordinal)) return;
-            var claim = current.Value.State;
-            claim.ExpiresAtUtc = _clock.UtcNow - TimeSpan.FromSeconds(1);
-            await _store.SaveAsync(key, claim, current.Value.Version, ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            SafeLog($"[login-claim] 释放失败（uid={entry.Uid}）：{ex.Message}——占位会等到 TTL 自然过期");
-        }
     }
 
     /// <summary>日志 sink 抛异常时不能把调用方（登录/断开路径）带下水。</summary>
