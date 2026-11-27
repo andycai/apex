@@ -181,7 +181,9 @@ public static class HealthProbe
                 var bytes = Encoding.UTF8.GetBytes(body);
                 try
                 {
-                    ctx.Response.StatusCode = found ? StatusFor(unready) : 404;
+                    // 只让 /healthz 表达「不健康」：/metrics 与 /debug/* 是排障入口，
+            // 失去租约或排空时正是最需要它们保持可抓取的时候。做 503 会让监控与排障同时失明。
+            ctx.Response.StatusCode = found ? (healthPath ? StatusFor(unready) : StatusFor(draining)) : 404;
                     ctx.Response.ContentType = prometheus ? PrometheusText.ContentType : "application/json";
                     ctx.Response.ContentLength64 = bytes.Length;
                     await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);

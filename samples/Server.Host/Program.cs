@@ -935,7 +935,7 @@ internal static class Program
                     new("lease", lease is null
                         ? (Topology.Nodes.Length > 1 ? "off" : "not-required")
                         : $"held={lease.IsHeld} term={lease.Term} holder={lease.Holder} "
-                          + $"renewFailures={lease.RenewFailures}"),
+                          + $"renewFailures={lease.RenewFailures} releaseFailures={lease.ReleaseFailures}"),
                     // 别在这里放密钥：ConfigProbe.Redact 会打掉名字里带 conn/secret/password 的键，
                     // 但「靠别人的过滤器保护自己」不该是默认姿势。
                     // 连接串键名里带 conn，会被 ConfigProbe.Redact 打成 ***：

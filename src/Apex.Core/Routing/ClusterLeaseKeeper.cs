@@ -77,6 +77,15 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
 
     /// <summary>同一台机器上「上一个进程还占着」时等几个续租周期再放弃。</summary>
     private const int StartRetries = 3;
+
+    /// <summary>「记录看起来过期了」之后最多再观察几轮，超过就判成时钟或活锁。</summary>
+    private const int TakeoverProbes = 2;
+
+    /// <summary>
+    /// Start/Stop 的互斥。重复 Start 会叠出两个续租循环（各自拿同一个版本号 CAS，互相把对方打成冲突）；
+    /// Stop 与 DisposeAsync 并发时也会重复释放。
+    /// </summary>
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private CancellationTokenSource? _loopCts;
     private Task? _loop;
 
@@ -157,14 +166,36 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
 
     public long RenewFailures => Interlocked.Read(ref _renewFailures);
 
+    /// <summary>
+    /// 释放租约时写库失败的次数。非零意味着「每次停机都没能把租约提前作废」，
+    /// 别人只能等 TTL——这不算故障，但必须看得见，否则「释放总是失败」只会留下几行转瞬即逝的日志。
+    /// </summary>
+    public long ReleaseFailures => Interlocked.Read(ref _releaseFailures);
+
     private long _renewAttempts;
     private long _renewFailures;
+    private long _releaseFailures;
 
     /// <summary>
     /// 拿到租约并开始续租。拿不到就抛——两个进程顶同一个节点名时必须当场停一个，
     /// 让它带着人话退出，而不是两边都觉得自己是主人然后互相覆盖状态。
     /// </summary>
     public async Task StartAsync(CancellationToken ct = default)
+    {
+        await _lifecycle.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            // 重复 Start 会叠出两个续租循环：两个循环拿同一个版本号 CAS，会把对方打成「被接手」。
+            if (_loop is not null) await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
+            await StartCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    private async Task StartCoreAsync(CancellationToken ct)
     {
         await AcquireAsync(ct).ConfigureAwait(false);
         Volatile.Write(ref _held, true);
@@ -176,6 +207,19 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
 
     /// <summary>释放租约（把到期时间推到过去），让别的进程立刻能接手，不必等 TTL。</summary>
     public async Task StopAsync(CancellationToken ct = default)
+    {
+        await _lifecycle.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    private async Task StopCoreAsync(CancellationToken ct)
     {
         // 先关闸再等循环：停机期间不该有一瞬间仍然对外声称「我还握着租约」。
         // 已经失去归属时不要把原因覆盖成「已释放」——那会让日志里「被抢」这件事消失。
@@ -221,10 +265,12 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            Interlocked.Increment(ref _releaseFailures);
             // 释放失败只能靠 TTL 兜底，记一笔就够，不该让停机流程因此失败。
             // 连 OperationCanceledException 也接：它在这里的代表是「存储层这一次调用超时」，
             // 而停机路径上抛异常的含义是「数据库连不上时进程关不掉」——正是最需要它退出的那一刻。
-            _log?.Invoke($"[lease] 释放失败（将等租约自然到期）：{ex.Message}");
+            _log?.Invoke(
+                $"[lease] 释放失败（第 {ReleaseFailures} 次，将等租约自然到期）：{ex.Message}");
         }
     }
 
@@ -232,10 +278,12 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     {
         await StopAsync().ConfigureAwait(false);
         _loopCts?.Dispose();
+        _lifecycle.Dispose();
     }
 
     private async Task AcquireAsync(CancellationToken ct)
     {
+        var probes = 0;
         for (var attempt = 1; ; attempt++)
         {
             var key = KeyOf(_nodeId);
@@ -253,9 +301,10 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                     Adopt(fresh.Term, v, fresh.ExpiresAtUtc);
                     return;
                 }
-                catch (StateConflictException) when (attempt < 3)
+                catch (StateConflictException ex)
                 {
-                    continue; // 同时有人建，回到循环顶部按已有记录判断
+                    if (attempt < StartRetries) continue; // 同时有人建，回到循环顶部按已有记录判断
+                    throw Exhausted(ex);
                 }
             }
 
@@ -275,9 +324,10 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                     Adopt(renewed.Term, v, renewed.ExpiresAtUtc);
                     return;
                 }
-                catch (StateConflictException) when (attempt < 3)
+                catch (StateConflictException ex)
                 {
-                    continue;
+                    if (attempt < StartRetries) continue;
+                    throw Exhausted(ex);
                 }
             }
 
@@ -295,11 +345,11 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 var remaining = current.ExpiresAtUtc - now;
                 // 同一台机器上的上一个进程（崩溃重启的常见形状）：它大概已经死了，但「大概」不能当判据。
                 // 正确的做法是等它过期，而不是立刻抢——立刻抢就会在它其实还活着时制造双写。
-                if (IsSameMachine(current) && attempt <= StartRetries)
+                if (IsSameMachine(current) && attempt <= SameMachineRetries)
                 {
                     _log?.Invoke(
                         $"[lease] 节点「{_nodeId}」的租约还在 {current.Holder} 手里（{remaining.TotalSeconds:F0}s 后到期），"
-                        + $"是本机上一个进程；等它过期再接手（第 {attempt}/{StartRetries} 次）");
+                        + $"是本机上一个进程；等它过期再接手（第 {attempt}/{SameMachineRetries} 次）");
                     await Task.Delay(_renewEvery, ct).ConfigureAwait(false);
                     continue;
                 }
@@ -308,12 +358,38 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                     $"节点「{_nodeId}」的租约还在 {current.Holder} 手里（term={current.Term}，{remaining.TotalSeconds:F0}s 后到期）。"
                     + "同一个节点名同时起两个进程，它们会分别往同一批玩家状态写——这是租约存在的唯一理由，所以这里直接拒绝启动。"
                     + (IsSameMachine(current)
-                        ? "它在本机上：先确认那个进程是不是真的还在（ps），再决定等它退出，还是换个节点名。"
+                        ? "它在本机上：刚崩过的话重跑同一条命令即可（它会在到期后自动接手）；"
+                          + "确实还有一个进程在跑就用 ps 确认，再决定等它退出，还是换个节点名。"
                         : "它在别的机器上：要么等它过期，要么把 proto/topology.json 里这个节点名的归属改掉并重新编译"
                           + "（--node 是跨服 mesh 名，改它对租约没有影响）。"));
             }
 
-            // 前任已经过期：接手，任期 +1。这一步的 CAS 保证同一时刻只有一个进程能接上。
+            // 「看起来过期了」不等于「真的过期了」：本机的钟比它快一个 TTL，活人的租约也会看起来过期，
+            // 这时接手就是双写。活着的持有者一定会在这一个续租间隔里把记录改掉，所以先等一个间隔
+            // 再读一次版本：变了就说明它还活着（或者我们的钟快了），不接手。
+            // 这个等待只在真正要走接手这条路时付费；探测有上界，否则钟快的那台会在这里永远等下去。
+            if (probes < TakeoverProbes)
+            {
+                probes++;
+                await Task.Delay(_renewEvery, ct).ConfigureAwait(false);
+                var confirm = await _store.LoadAsync(key, ct).ConfigureAwait(false);
+                if (confirm is null || confirm.Value.Version != entry.Version)
+                {
+                    _log?.Invoke(
+                        $"[lease] 节点「{_nodeId}」的租约记录在等这一个续租间隔里被改过（term={current.Term}）："
+                        + "持有者还活着，或本机时钟偏快——不接手");
+                    continue;
+                }
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"节点「{_nodeId}」的租约看起来已过期（{current.ExpiresAtUtc:O}），"
+                    + $"但连着 {TakeoverProbes} 次都在一个续租间隔里被改过：持有者还活着，或本机的钟比它快。"
+                    + "先校准时钟（NTP）；确认那个进程真的死了再启动。");
+            }
+
+            // 前任确实过期：接手，任期 +1。这一步的 CAS 保证同一时刻只有一个进程能接上。
             var taken = new LeaseState
             {
                 NodeId = _nodeId, Holder = _holder, Machine = _machine, Term = current.Term + 1, ExpiresAtUtc = now + _ttl,
@@ -326,12 +402,17 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                     $"[lease] 接手节点「{_nodeId}」：前任 {current.Holder} 的租约在 {current.ExpiresAtUtc:HH:mm:ss} 到期，任期 {current.Term} → {taken.Term}");
                 return;
             }
-            catch (StateConflictException) when (attempt < 3)
+            catch (StateConflictException ex)
             {
-                continue; // 有别人先接了，重来一轮看新情况
+                if (attempt < StartRetries) continue; // 有别人先接了，重来一轮看新情况
+                throw Exhausted(ex);
             }
         }
     }
+
+    /// <summary>同一台机器上等前任到期最多等几轮：一个完整 TTL 的轮数再加两次余量。</summary>
+    private int SameMachineRetries
+        => (int)Math.Ceiling(_ttl.TotalMilliseconds / Math.Max(1, _renewEvery.TotalMilliseconds)) + 2;
 
     /// <summary>连续版本冲突耗尽后的出口：说明库里有人在同时抢同一个节点名。</summary>
     private InvalidOperationException Exhausted(StateConflictException inner)
@@ -391,6 +472,11 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 {
                     // 只有这一种取消是「我们自己要停了」。其余取消（存储层的单次调用超时）
                     // 必须走下面的失败路径——把它当成停机，续租循环会静默退出而 IsHeld 还是 true。
+                    // 但「我们真的要停了」的前提是 StopAsync 已经先关闸。若调用方把宿主的令牌
+                    // （SIGTERM 哨兵之类）直接传给了 StartAsync，就没人关过闸——那样静默 return
+                    // 等于「续租停了而 IsHeld 还是 true」，正是这个类存在的理由所要防的双写。
+                    if (IsHeld)
+                        Lose($"节点「{_nodeId}」的续租循环被取消（StartAsync 传入的令牌触发），本进程不再有权服务它的玩家");
                     return;
                 }
                 catch (Exception ex)

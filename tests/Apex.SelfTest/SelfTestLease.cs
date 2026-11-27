@@ -61,6 +61,27 @@ public static class SelfTestLease
         public Task DeleteAsync(StateKey key, CancellationToken ct) => inner.DeleteAsync(key, ct);
     }
 
+    /// <summary>
+    /// 一个会挂住的仓储：写库不返回也不抛，直到令牌被取消——模拟「存储层卡在网络上」。
+    /// 这类失败抛的仍是 <see cref="OperationCanceledException"/>，但取消的原因是这个类自己给的到期上界，
+    /// 不是「进程要停机」；两者混在一起处理，续租循环就会静默退出而闸门还开着。
+    /// </summary>
+    private sealed class HangingStore(IStateRepository<LeaseState> inner) : IStateRepository<LeaseState>
+    {
+        public bool Hang { get; set; }
+
+        public Task<StateEnvelope<LeaseState>?> LoadAsync(StateKey key, CancellationToken ct)
+            => inner.LoadAsync(key, ct);
+
+        public async Task<long> SaveAsync(StateKey key, LeaseState state, long expectedVersion, CancellationToken ct)
+        {
+            if (Hang) await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            return await inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);
+        }
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => inner.DeleteAsync(key, ct);
+    }
+
     private static async Task<Frame?> TryWaitAsync(FrameClient client, Func<Frame, bool> predicate, string label)
     {
         try
@@ -193,24 +214,50 @@ public static class SelfTestLease
             $"（尝试 {renewing.RenewAttempts} 次）");
         SelfTestSuite.Check("[109] 续租成功时不掉闸门", renewing.IsHeld && renewing.RenewFailures == 0);
 
-        // ── 7) 存储层单次调用超时 ≠ 停机：到期必须关闸，不能静默续租循环退出 ──
-        var brokenInner = new InMemoryStateRepository<LeaseState>();
-        var breaking = new BreakingStore(brokenInner);
+        // ── 7a) 存储层挂住 ≠ 停机：写库被「到期上界」掐断时也必须关闸，而且原因要说「一直失败」 ──
+        // 顺序是关键：先推到一个「还剩不少但不多」的时刻，让续租卡在写库上；
+        // 再跨过到期点，此时那次写库才被到期上界取消——它抛的 OCE 与「进程要停机」长得一样，
+        // 正是曾被静默吞掉的那条路。先推过到期点再测，命中的是「到头来没赶上」那条分支，是假绿。
+        var hangInner = new InMemoryStateRepository<LeaseState>();
+        var hanging = new HangingStore(hangInner);
         var breakClock = new ManualClock(DateTimeOffset.UnixEpoch);
         await using var victim = new ClusterLeaseKeeper(
-            breaking, "node-3", "host-e:5", TimeSpan.FromSeconds(1), breakClock,
+            hanging, "node-3", "host-e:5", TimeSpan.FromSeconds(1), breakClock,
             renewEvery: TimeSpan.FromMilliseconds(80));
         await victim.StartAsync().ConfigureAwait(false);
-        SelfTestSuite.Check("[109] 续租中断前仍在服务", victim.IsHeld);
-        breaking.Break = true;
-        // 时钟推过到期点：此时续租怎么失败都改变不了「已经过期」这个事实。
-        breakClock.Advance(TimeSpan.FromSeconds(3));
-        SelfTestSuite.Check("[109] 存储层超时把租约拖过期后，闸门必须关上（不能静默退出续租循环）",
-            await WaitUntilAsync(() => !victim.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false),
+        SelfTestSuite.Check("[109] 续租卡住前仍在服务", victim.IsHeld);
+        hanging.Hang = true;
+        breakClock.Advance(TimeSpan.FromMilliseconds(300)); // 剩余 700ms：够卡住，但还没到期
+        SelfTestSuite.Check("[109] 续租真的发出去了（挂在写库上，不是没跑）",
+            await WaitUntilAsync(() => victim.RenewAttempts > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false),
+            $"（尝试 {victim.RenewAttempts} 次）");
+        SelfTestSuite.Check("[109] 还没到期时写库卡住不掉闸门（一次存储超时不等于失去归属）", victim.IsHeld);
+        breakClock.Advance(TimeSpan.FromMilliseconds(1200)); // 跨过到期点，那次写库还挂着
+        SelfTestSuite.Check("[109] 写库卡到过了到期点，闸门必须关上（不能静默退出续租循环）",
+            await WaitUntilAsync(() => !victim.IsHeld, TimeSpan.FromSeconds(10)).ConfigureAwait(false),
             $"（尝试 {victim.RenewAttempts} 次，失败 {victim.RenewFailures} 次，原因 {victim.LostReason}）");
+        SelfTestSuite.Check("[109] 关闸原因说的是「一直失败」，而不是「被接手」",
+            victim.LostReason is not null && victim.LostReason.Contains("一直失败", StringComparison.Ordinal),
+            victim.LostReason ?? "（null）");
         SelfTestSuite.Check("[109] 关闸时记下了续租失败次数（不是无声无息）", victim.RenewFailures > 0);
-        // 故障结束：停机释放要能写进去，否则后面测的是「释放失败」而不是「释放生效」。
-        breaking.Break = false;
+        hanging.Hang = false; // 故障结束：停机释放要能写进去
+
+        // ── 7c) 「到期才发现没赶上」是另一条分支，文案必须不同（运维看日志就知道是哪种） ──
+        var lateInner = new InMemoryStateRepository<LeaseState>();
+        var lateC = new BreakingStore(lateInner);
+        var lateClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        await using var late = new ClusterLeaseKeeper(
+            lateC, "node-3b", "host-f:6", TimeSpan.FromSeconds(1), lateClock,
+            renewEvery: TimeSpan.FromMilliseconds(80));
+        await late.StartAsync().ConfigureAwait(false);
+        lateC.Break = true;
+        lateClock.Advance(TimeSpan.FromSeconds(3)); // 一步跨过到期点：续租再也没机会成功
+        SelfTestSuite.Check("[109] 一步跨过到期点时关闸，原因说的是「还没赶上」",
+            await WaitUntilAsync(() => !late.IsHeld, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
+            && late.LostReason is not null
+            && late.LostReason.Contains("还没赶上", StringComparison.Ordinal),
+            late.LostReason ?? "（null）");
+        lateC.Break = false;
 
         // ── 7b) 探针口径：状态码与 body 必须是同一件事 ──
         SelfTestSuite.Check("[109] 摘流与失租对负载均衡是同一件事",

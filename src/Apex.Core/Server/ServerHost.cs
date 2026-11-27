@@ -922,16 +922,6 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 return;
             }
 
-            if ((flags & FrameFlags.Heartbeat) != 0)
-            {
-                if (_options.AutoPong)
-                    await session.SendFrameAsync(
-                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
-                // 只带心跳就到此为止；但 Heartbeat|RpcRequest 的组合帧不能在这里 return，
-                // 否则 pong 回了、请求被静默丢掉，客户端只能等到超时。
-                if ((flags & FrameFlags.RpcRequest) == 0) return;
-            }
-
             // 认证闸门放在最前面：未认证的连接连消息体都不该被路由/执行。
             if (_options.RequireAuthentication && !session.IsAuthenticated && !_anonymousMsgIds.Contains(inbound.MsgId))
             {
@@ -962,6 +952,18 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     Notice?.Invoke(
                         $"连接 {session.Id} 的消息被拒：本节点已失去归属租约（{leaseGuard.LostReason ?? "原因未知"}）");
                 return;
+            }
+
+            // 心跳回在闸门之后：pong 是客户端判断「这台机器还能用」的依据。放在闸门之前，
+            // 一个已经不该服务任何人的进程会照常回 pong，客户端就一直挂在这台机器上重试。
+            if ((flags & FrameFlags.Heartbeat) != 0)
+            {
+                if (_options.AutoPong)
+                    await session.SendFrameAsync(
+                        new Frame(FrameFlags.Heartbeat, 0, 0, ReadOnlyMemory<byte>.Empty)).ConfigureAwait(false);
+                // 只带心跳就到此为止；但 Heartbeat|RpcRequest 的组合帧不能在这里 return，
+                // 否则 pong 回了、请求被静默丢掉，客户端只能等到超时。
+                if ((flags & FrameFlags.RpcRequest) == 0) return;
             }
 
             // 归属闸门：这个 uid 归别的节点时，在本节点执行就会出现「同一个玩家两份可写状态」。
