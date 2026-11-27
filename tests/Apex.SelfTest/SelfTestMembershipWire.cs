@@ -82,5 +82,39 @@ public static partial class SelfTestSuite
         publisher.TryApply(2, Map(("logic-b", "127.0.0.1:7002")));
         await Task.Delay(50);
         Check("[96] 表变更自动推一次新版本", published.Exists(p => p.Version == 2) && pusher.PublishedVersion == 2);
+
+        // 编排系统里「谁先起来」是随机的：master 常在对端还没监听时就开始推，
+        // 不重试就等于表永远推不过去，而症状出现在对端（解析失败），很容易查错方向。
+        var attempts = new List<int>();
+        var flaky = new NodeTable();
+        flaky.TryApply(1, Map(("logic-a", "127.0.0.1:7001"), ("logic-b", "127.0.0.1:7002")));
+        int attempt = 0;
+        using var retrying = new MembershipPublisher(
+            flaky,
+            (_, msgId, _, _) =>
+            {
+                attempts.Add(++attempt);
+                if (msgId != CrossServerWire.MembershipMsgId) return Task.FromResult(true);
+                // 前两次失败（对端还没监听），第三次成功。
+                return Task.FromResult(attempt >= 3);
+            },
+            shouldSend: n => n != "logic-a",
+            retries: 3,
+            retryDelayMs: 5);
+        await retrying.PublishAsync();
+        Check("[111] 失败节点会重试直到送达", retrying.PublishedVersion == 1 && retrying.Failures == 2);
+
+        // 重试用尽仍失败：版本不能被记成「已推送」，否则运维看到的是「推过了」。
+        int never = 0;
+        var dead = new NodeTable();
+        dead.TryApply(1, Map(("logic-a", "127.0.0.1:7001"), ("logic-c", "127.0.0.1:7003")));
+        using var giveUp = new MembershipPublisher(
+            dead,
+            (_, _, _, _) => Task.FromResult(++never < 0),
+            shouldSend: n => n != "logic-a",
+            retries: 2,
+            retryDelayMs: 5);
+        await giveUp.PublishAsync();
+        Check("[111] 重试用尽不记成已推送", giveUp.PublishedVersion == -1 && giveUp.Failures == 3);
     }
 }

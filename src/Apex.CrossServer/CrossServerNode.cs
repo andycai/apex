@@ -528,6 +528,15 @@ public sealed class CrossServerNode : IAsyncDisposable
             return;
         }
 
+        if (request.MsgId == CrossServerWire.PingMsgId)
+        {
+            // 只读：回表的版本号，用来证明「这条连接活着且对面是同一个网格里的节点」。
+            var version = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(version, Membership.Version);
+            await SendReplyAsync(state, frame.RequestId, version).ConfigureAwait(false);
+            return;
+        }
+
         if (request.MsgId == 0 || CrossServerWire.IsControlMsgId(request.MsgId))
         {
             await ReplyErrorAsync(state, frame.RequestId, $"目标消息号 0x{request.MsgId:X8} 非法").ConfigureAwait(false);

@@ -41,6 +41,13 @@ public static class CrossServerWire
     /// </summary>
     public const int MembershipMsgId = 0x2000_0005;
 
+    /// <summary>
+    /// 探活帧：不改任何状态，回包是本端成员表的版本号（4 字节）。
+    /// 以前拿「重放成员表」当探活，于是对端表版本比探针高时探活会被判成
+    /// 「版本不新」——把「对方还活着」和一个无关的不变量绑在了一起。
+    /// </summary>
+    public const int PingMsgId = 0x2000_0006;
+
     /// <summary>内部号段起点，闸门按这个判断「这不是客户端该发的东西」。</summary>
     public const int InternalMsgIdBase = 0x2000_0000;
 

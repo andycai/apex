@@ -110,6 +110,12 @@ internal static class Program
         string? loadTokens = null;
         // 跨服网格：不给 --node 就完全不装配（单服部署不付任何代价，也不用配 secret）。
         string? meshNodeName = null;
+        // 跨服节点监听地址与游戏端口分开：--addr 同时被用来播自己的端点地址
+        // （0.0.0.0 进了表就成了「对端连不上 0.0.0.0」），所以这里单独一个开关。
+        IPAddress meshListenAddress = IPAddress.Loopback;
+        // 跨服链路是逐帧 HMAC（完整性/认证/防重放，不加密）。绑到非环回必须显式承认，
+        // 否则框架的 PlaintextBinding 会拒启动——那个拒绝是对的，不是要绕过的障碍。
+        bool meshAllowPlaintext = false;
         string? meshPeers = null;
         string? meshMaster = null;
         string? meshSecret = null;
@@ -149,6 +155,13 @@ internal static class Program
             }
             if (args[i] == "--port") bindPort = Number(name: "--port", text: args[i + 1]);
             if (args[i] == "--node") meshNodeName = args[i + 1];
+            if (args[i] == "--node-allow-plaintext") meshAllowPlaintext = true;
+            if (args[i] == "--node-listen")
+            {
+                if (!IPAddress.TryParse(args[i + 1], out IPAddress? meshListen))
+                    throw new ArgumentException($"--node-listen 需要 IP 地址：{args[i + 1]}", nameof(args));
+                meshListenAddress = meshListen;
+            }
             if (args[i] == "--peers") meshPeers = args[i + 1];
             if (args[i] == "--master") meshMaster = args[i + 1];
             if (args[i] == "--secret") meshSecret = args[i + 1];
@@ -203,20 +216,24 @@ internal static class Program
 
             await using var probe = new CrossServerClient(
                 new CrossServerOptions { NodeId = meshNodeName ?? "mesh-ping", Secret = meshSecret }, table);
-            var payload = CrossServerWire.EncodeMembership(1, peers);
+            // 探活用专用帧：不带表、不改状态，所以永不会因为「版本不新」被判失败。
+            byte[] payload = [];
             bool allOk = true;
             for (int n = 1; n <= meshPingCount; n++)
             {
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 var reply = await probe.CallAsync(new CrossServerRequest(
-                    meshPing, CrossServerWire.MembershipMsgId, 0L, payload), CancellationToken.None).ConfigureAwait(false);
+                    meshPing, CrossServerWire.PingMsgId, 0L, payload), CancellationToken.None).ConfigureAwait(false);
                 clock.Stop();
                 allOk &= reply.IsSuccess;
 
                 // --mesh-ping-count > 1 时才打序号：退避是进程内状态，
                 // 连打两次是唯一能观察到它的方式（两个进程各打一次永远都看不到）。
                 string prefix = meshPingCount > 1 ? $"[mesh] ping#{n} {meshPing}" : $"[mesh] ping {meshPing}";
-                Console.WriteLine($"{prefix}: {(reply.IsSuccess ? "通" : "失败 " + reply.Error)} 用时 {clock.ElapsedMilliseconds}ms");
+                string detail = reply.IsSuccess && reply.Payload.Length >= 4
+                    ? $"通（对端表 v{System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(reply.Payload.Span)}）"
+                    : reply.IsSuccess ? "通" : "失败 " + reply.Error;
+                Console.WriteLine($"{prefix}: {detail} 用时 {clock.ElapsedMilliseconds}ms");
             }
             return allOk ? 0 : 1;
         }
@@ -789,7 +806,8 @@ internal static class Program
                     NodeId = self,
                     Secret = meshSecret,
                     Port = meshPort,
-                    ListenAddress = bindAddress,
+                    ListenAddress = meshListenAddress,
+                    AllowPlaintextPublicBind = meshAllowPlaintext,
                 };
                 meshNode = new CrossServerNode(meshOptions) { Log = Console.WriteLine };
                 // 表的初值来自命令行，之后由 master 推来的版本覆盖：
@@ -820,7 +838,11 @@ internal static class Program
                                 Console.WriteLine($"[mesh] 推给 {target} 失败：{reply.Error}");
                             return reply.IsSuccess;
                         },
-                        node => !string.Equals(node, self, StringComparison.Ordinal));
+                        node => !string.Equals(node, self, StringComparison.Ordinal),
+                        // 容器/多机里对端常常比 master 晚就绪：不重试就等于表永远推不过去，
+                        // 而症状出现在对端（解析失败），很容易查错方向。
+                        retries: 5,
+                        retryDelayMs: 500);
                     await meshPublisher.PublishAsync().ConfigureAwait(false);
                     // 这一行是运维判据：推了没推、推给几个、有几个没送到，全在同一行。
                     Console.WriteLine($"[mesh] 推送 v{meshPublisher.PublishedVersion}：" +
