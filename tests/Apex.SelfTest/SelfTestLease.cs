@@ -1,4 +1,6 @@
 using Apex.Demo.Generated;
+using Apex.Hosting;
+using Apex.Server;
 using Apex.Demo.Proto;
 using Apex.Persistence;
 using Apex.Protocol;
@@ -71,6 +73,19 @@ public static class SelfTestLease
         }
     }
 
+    private static async Task<string> TryStartAsync(ClusterLeaseKeeper keeper)
+    {
+        try
+        {
+            await keeper.StartAsync().ConfigureAwait(false);
+            return string.Empty;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+    }
+
     private static async Task<bool> WaitUntilAsync(Func<bool> done, TimeSpan within)
     {
         var deadline = DateTime.UtcNow + within;
@@ -115,6 +130,33 @@ public static class SelfTestLease
             && conflict.Contains("--node", StringComparison.Ordinal),
             $"（实际：{conflict}）");
         SelfTestSuite.Check("[109] 被拒的那个没有拿到服务权", !intruder.IsHeld);
+
+        // ── 2b) 同一台机器上的上一代（崩溃重启的常见形状）──
+        // 判据不是「立刻抢」（那会在它其实还活着时双写），而是「等它过期再接手」；
+        // 而且不能把「本机的上一代」报成「别的机器」，那会把运维引去查另一台机器。
+        var sameStore = new InMemoryStateRepository<LeaseState>();
+        var sameClock = new ManualClock(DateTimeOffset.UnixEpoch);
+        var sameLogs = new List<string>();
+        await using var oldProc = new ClusterLeaseKeeper(
+            sameStore, "node-9", "host-x:11", TimeSpan.FromSeconds(1), sameClock,
+            sameLogs.Add, renewEvery: TimeSpan.FromMilliseconds(40), machineName: "host-x");
+        await oldProc.StartAsync().ConfigureAwait(false);
+        await using var newProc = new ClusterLeaseKeeper(
+            sameStore, "node-9", "host-x:12", TimeSpan.FromSeconds(1), sameClock,
+            sameLogs.Add, renewEvery: TimeSpan.FromMilliseconds(40), machineName: "host-x");
+        var sameMachine = await TryStartAsync(newProc).ConfigureAwait(false);
+        SelfTestSuite.Check("[109] 同机上一代还占着时会先等它过期，而不是立刻抢",
+            sameLogs.Exists(l => l.Contains("等它过期再接手", StringComparison.Ordinal)),
+            $"（实际日志：{string.Join(" | ", sameLogs)}）");
+        SelfTestSuite.Check("[109] 等不到过期而放弃时，原因说清是「本机上」",
+            sameMachine.Contains("本机上", StringComparison.Ordinal), $"（实际：{sameMachine}）");
+        SelfTestSuite.Check("[109] 被判失败的那个进程没有拿到服务权", !newProc.IsHeld);
+        await oldProc.StopAsync().ConfigureAwait(false);
+        await using var afterRestart = new ClusterLeaseKeeper(
+            sameStore, "node-9", "host-x:13", TimeSpan.FromSeconds(1), sameClock,
+            machineName: "host-x", renewEvery: TimeSpan.FromMilliseconds(40));
+        SelfTestSuite.Check("[109] 上一代释放后本机新进程能接手（不必等 TTL 也不用换机器）",
+            string.IsNullOrEmpty(await TryStartAsync(afterRestart).ConfigureAwait(false)) && afterRestart.IsHeld);
 
         // ── 3) 进程死掉：到期后另一个进程接手，任期 +1 ──
         clock.Advance(TimeSpan.FromSeconds(30));
@@ -169,6 +211,21 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 关闸时记下了续租失败次数（不是无声无息）", victim.RenewFailures > 0);
         // 故障结束：停机释放要能写进去，否则后面测的是「释放失败」而不是「释放生效」。
         breaking.Break = false;
+
+        // ── 7b) 探针口径：状态码与 body 必须是同一件事 ──
+        SelfTestSuite.Check("[109] 摘流与失租对负载均衡是同一件事",
+            HealthProbe.IsUnready(true, null)
+            && HealthProbe.IsUnready(false, () => true)
+            && !HealthProbe.IsUnready(false, () => false)
+            && !HealthProbe.IsUnready(false, null));
+        var unreadyBody = HealthProbe.Json(ServerCounters.Empty, 7000, false, null, unready: true);
+        var readyBody = HealthProbe.Json(ServerCounters.Empty, 7000, false, null, unready: false);
+        SelfTestSuite.Check("[109] 不健康时 body 不能还写着 ok:true（只看 body 的探针会当它是好的）",
+            unreadyBody.Contains("\"ok\":false", StringComparison.Ordinal)
+            && unreadyBody.Contains("\"ready\":false", StringComparison.Ordinal)
+            && readyBody.Contains("\"ok\":true", StringComparison.Ordinal)
+            && readyBody.Contains("\"ready\":true", StringComparison.Ordinal),
+            $"（实际：{unreadyBody}）");
 
         // ── 8) 闸门本身：失去归属时 ServerHost 必须回 503，而不是照常执行 ──
         var guard = SelfTestSuite.OwnershipGuard;

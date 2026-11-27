@@ -553,14 +553,29 @@ internal static class Program
                 await transport.DisposeAsync().ConfigureAwait(false);
                 return 2;
             }
-            var leaseStore = MongoStateRepository<LeaseState>.Create(
-                new MongoOptions { ConnectionString = mongo, CollectionPrefix = "cluster_lease" });
+            var leaseMongo = new MongoOptions { ConnectionString = mongo, CollectionPrefix = "cluster_lease" };
+            var leaseStore = MongoStateRepository<LeaseState>.Create(leaseMongo);
+            var leaseTtl = TimeSpan.FromSeconds(leaseTtlSeconds);
+            // 续租写库自带超时（Mongo 客户端默认 5s）。租约比它还短的话，一次续租会在租约已经到期之后
+            // 才返回——「到期必关闸」就成了纸面上的上界。启动时拦住，比在生产里靠日志发现便宜得多。
+            if (leaseTtl <= leaseMongo.OperationTimeout)
+            {
+                Console.Error.WriteLine(
+                    $"[lease] 拒绝启动：租约时长 {leaseTtl.TotalSeconds:F0}s 不长于存储单次调用超时 "
+                    + $"{leaseMongo.OperationTimeout.TotalSeconds:F0}s——一次续租会在租约到期之后才返回。");
+                Console.Error.WriteLine(
+                    $"[lease] 用 --lease-ttl {(int)(leaseMongo.OperationTimeout.TotalSeconds * 3)} 或更大。");
+                await transport.DisposeAsync().ConfigureAwait(false);
+                return 2;
+            }
+
             lease = new ClusterLeaseKeeper(
                 leaseStore, Topology.LocalNode,
                 $"{Environment.MachineName}:{Environment.ProcessId}",
-                TimeSpan.FromSeconds(leaseTtlSeconds),
+                leaseTtl,
                 SystemClock.Instance,
-                Console.WriteLine);
+                Console.WriteLine,
+                machineName: Environment.MachineName);
         }
         else if (serve && Topology.Nodes.Length > 1)
         {
@@ -621,8 +636,11 @@ internal static class Program
             {
                 await lease.StartAsync().ConfigureAwait(false);
             }
-            catch (InvalidOperationException ex)
+            catch (Exception ex)
             {
+                // 抓全部而不是只抓 InvalidOperationException：抢不到租约的原因可能是版本冲突耗尽、
+                // 存储连不上、时钟差太大。三种都该带一句人话退出 2，而不是让运维去读一段栈——
+                // 那是配置/环境问题，不是程序缺陷。
                 // 同名的两个进程必须当场停一个：两边都觉得自己是主人，就是租约要防的事。
                 Console.Error.WriteLine($"[lease] 拒绝启动：{ex.Message}");
                 await lease.DisposeAsync().ConfigureAwait(false);

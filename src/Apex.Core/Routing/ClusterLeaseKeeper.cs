@@ -21,6 +21,16 @@ public sealed class LeaseState
     public string Holder { get; set; } = string.Empty;
 
     /// <summary>
+    /// 持有者所在机器。用来回答「占着这个名字的是本机上上一代的我，还是另一台机器」。
+    /// <para>
+    /// 单独存一栏而不是从 <see cref="Holder"/> 里切字符串：切字符串等于把 holder 的格式当成契约，
+    /// 而 holder 的格式是给人看的（<c>host:pid#随机尾巴</c>），随时会变；
+    /// 更要紧的是同机重启后 PID 变了，比 <c>host:pid</c> 永远匹配不上「同一台机器」。
+    /// </para>
+    /// </summary>
+    public string Machine { get; set; } = string.Empty;
+
+    /// <summary>
     /// 任期号，每次易手 +1。<b>它只增不减，且只在别的 holder 接手时增长</b>——
     /// 有了它，「这次请求是在第几任手里处理的」才有答案，写入侧将来加 fencing 时用它。
     /// </summary>
@@ -50,7 +60,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     private readonly IStateRepository<LeaseState> _store;
     private readonly string _nodeId;
     private readonly string _holder;
-    private readonly string _machinePrefix;
+    private readonly string _machine;
     private readonly TimeSpan _ttl;
     private readonly TimeSpan _renewEvery;
     private readonly IClock _clock;
@@ -72,6 +82,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
 
     /// <param name="holder">持有者标识，建议 <c>进程名@主机名:pid</c>。同一节点名被顶替时靠它分辨。</param>
     /// <param name="ttl">租约时长。续租间隔取它的三分之一，所以容忍连续两次续租失败。</param>
+    /// <param name="machineName">机器标识，只用来区分「本机上一代」与「另一台机器」。不传就从 <paramref name="holder"/> 的冒号前缀推断。</param>
     public ClusterLeaseKeeper(
         IStateRepository<LeaseState> store,
         string nodeId,
@@ -79,7 +90,8 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
         TimeSpan ttl,
         IClock clock,
         Action<string>? log = null,
-        TimeSpan? renewEvery = null)
+        TimeSpan? renewEvery = null,
+        string? machineName = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentException.ThrowIfNullOrWhiteSpace(nodeId);
@@ -97,7 +109,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
         // 相同的 holder 字符串会让两边都把对方的记录认成「这是我自己的」，于是双双认为租约归自己。
         // 机器与 PID 保留在前面是为了人能看懂，随机尾巴保证唯一。
         _holder = $"{holder}#{NewInstanceSuffix()}";
-        _machinePrefix = holder;
+        _machine = string.IsNullOrWhiteSpace(machineName) ? MachineOf(holder) : machineName;
         _ttl = ttl;
         _renewEvery = every;
         _clock = clock;
@@ -111,9 +123,16 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     private static string NewInstanceSuffix()
         => Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
 
+    /// <summary>从 <c>host:pid</c> 形状的 holder 里取机器名（取不到就用整串）。</summary>
+    private static string MachineOf(string holder)
+    {
+        var colon = holder.LastIndexOf(':');
+        return colon > 0 ? holder[..colon] : holder;
+    }
+
     /// <summary>这条记录是不是「本机上的某个进程」持有的（用来区分「自己重启过」与「别的机器顶着」）。</summary>
-    public static bool IsSameMachineHolder(string holder, string machinePrefix)
-        => holder.StartsWith(machinePrefix, StringComparison.Ordinal);
+    public bool IsSameMachine(LeaseState state)
+        => !string.IsNullOrEmpty(state.Machine) && string.Equals(state.Machine, _machine, StringComparison.Ordinal);
 
     /// <summary>当前任期号。易手时 +1，是「第几任持有者」的唯一标识。</summary>
     public long Term => Interlocked.Read(ref _term);
@@ -158,10 +177,24 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
     /// <summary>释放租约（把到期时间推到过去），让别的进程立刻能接手，不必等 TTL。</summary>
     public async Task StopAsync(CancellationToken ct = default)
     {
+        // 先关闸再等循环：停机期间不该有一瞬间仍然对外声称「我还握着租约」。
+        // 已经失去归属时不要把原因覆盖成「已释放」——那会让日志里「被抢」这件事消失。
+        if (Volatile.Read(ref _held)) Volatile.Write(ref _held, false);
         if (_loopCts is not null)
         {
             await _loopCts.CancelAsync().ConfigureAwait(false);
-            if (_loop is not null) await _loop.ContinueWith(static t => t, ct, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).ConfigureAwait(false);
+            // 等循环退出时不传调用方的 ct：停机本来就该等它收尾，何况释放靠的是下面的写库。
+            if (_loop is not null)
+            {
+                try
+                {
+                    await _loop.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 正常停机就是这样结束的
+                }
+            }
         }
         if (Volatile.Read(ref _lostReason) == ReleasedReason) return;
         // 从没抢到过（被拒启动的进程走到这里）：手里没有版本号，写下去只会是一条覆盖别人的瞎写，
@@ -174,6 +207,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             {
                 NodeId = _nodeId,
                 Holder = _holder,
+                Machine = _machine,
                 Term = Term,
                 ExpiresAtUtc = _clock.UtcNow - TimeSpan.FromSeconds(1),
             }, _version, ct).ConfigureAwait(false);
@@ -211,7 +245,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             {
                 var fresh = new LeaseState
                 {
-                    NodeId = _nodeId, Holder = _holder, Term = 1, ExpiresAtUtc = now + _ttl,
+                    NodeId = _nodeId, Holder = _holder, Machine = _machine, Term = 1, ExpiresAtUtc = now + _ttl,
                 };
                 try
                 {
@@ -233,7 +267,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 // 同一个进程重启：延续任期，不制造一次假的「易手」
                 var renewed = new LeaseState
                 {
-                    NodeId = _nodeId, Holder = _holder, Term = current.Term, ExpiresAtUtc = now + _ttl,
+                    NodeId = _nodeId, Holder = _holder, Machine = _machine, Term = current.Term, ExpiresAtUtc = now + _ttl,
                 };
                 try
                 {
@@ -250,10 +284,10 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             // 时钟 sanity：租约存的是绝对时刻，两台机器的钟差超过一个 TTL 就互相都听不懂对方——
             // 一边永远抢不到、一边永远接不了手，而两边日志都只说「别人占着」。这种时候要报时钟，
             // 不是报「有别的进程」（那是另一回事，会把运维引到错的方向）。
-            if (current.ExpiresAtUtc - now > _ttl + _ttl)
+            if (current.ExpiresAtUtc - now > _ttl + _renewEvery)
                 throw new InvalidOperationException(
                     $"节点「{_nodeId}」的租约到期时间 {current.ExpiresAtUtc:O} 比本机现在 {now:O} 晚了 "
-                    + $"{(current.ExpiresAtUtc - now).TotalSeconds:F0} 秒，超过两个租约时长。"
+                    + $"{(current.ExpiresAtUtc - now).TotalSeconds:F0} 秒，超过「一个租约时长 + 一个续租间隔」。"
                     + "两台机器的时钟差太大，续租与接手都会互相听不懂——先校准时钟（NTP），再启动。");
 
             if (current.ExpiresAtUtc > now)
@@ -261,7 +295,7 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 var remaining = current.ExpiresAtUtc - now;
                 // 同一台机器上的上一个进程（崩溃重启的常见形状）：它大概已经死了，但「大概」不能当判据。
                 // 正确的做法是等它过期，而不是立刻抢——立刻抢就会在它其实还活着时制造双写。
-                if (IsSameMachineHolder(current.Holder, _machinePrefix) && attempt <= StartRetries)
+                if (IsSameMachine(current) && attempt <= StartRetries)
                 {
                     _log?.Invoke(
                         $"[lease] 节点「{_nodeId}」的租约还在 {current.Holder} 手里（{remaining.TotalSeconds:F0}s 后到期），"
@@ -273,15 +307,16 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 throw new InvalidOperationException(
                     $"节点「{_nodeId}」的租约还在 {current.Holder} 手里（term={current.Term}，{remaining.TotalSeconds:F0}s 后到期）。"
                     + "同一个节点名同时起两个进程，它们会分别往同一批玩家状态写——这是租约存在的唯一理由，所以这里直接拒绝启动。"
-                    + (IsSameMachineHolder(current.Holder, _machinePrefix)
-                        ? "它在本机上：先确认那个进程是不是真的还在（ps），再决定关掉它还是改 --node。"
-                        : "它在别的机器上：要么等它过期，要么改 --node 的名字。"));
+                    + (IsSameMachine(current)
+                        ? "它在本机上：先确认那个进程是不是真的还在（ps），再决定等它退出，还是换个节点名。"
+                        : "它在别的机器上：要么等它过期，要么把 proto/topology.json 里这个节点名的归属改掉并重新编译"
+                          + "（--node 是跨服 mesh 名，改它对租约没有影响）。"));
             }
 
             // 前任已经过期：接手，任期 +1。这一步的 CAS 保证同一时刻只有一个进程能接上。
             var taken = new LeaseState
             {
-                NodeId = _nodeId, Holder = _holder, Term = current.Term + 1, ExpiresAtUtc = now + _ttl,
+                NodeId = _nodeId, Holder = _holder, Machine = _machine, Term = current.Term + 1, ExpiresAtUtc = now + _ttl,
             };
             try
             {
@@ -297,6 +332,12 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
             }
         }
     }
+
+    /// <summary>连续版本冲突耗尽后的出口：说明库里有人在同时抢同一个节点名。</summary>
+    private InvalidOperationException Exhausted(StateConflictException inner)
+        => new(
+            $"抢节点「{_nodeId}」的租约连续 {StartRetries} 次版本冲突：库里有人在同时抢，或存储一直在超时重试。"
+            + "先确认同一节点名只有一个进程在启动，再重试。", inner);
 
     private void Adopt(long term, long version, DateTimeOffset expiresAtUtc)
     {
@@ -318,11 +359,24 @@ public sealed class ClusterLeaseKeeper : IOwnershipGuard, IAsyncDisposable
                 try
                 {
                     var now = _clock.UtcNow;
+                    // 「到期必关闸」得是个真上界：存储单次调用自己带超时（Mongo 默认 5s），
+                    // 若它比剩余时间还长，续租会在租约已经过期之后才返回，这一轮就算「成功」也毫无意义。
+                    // 所以这次写库用一个以到期时刻为上限的令牌，超了就当失败处理。
+                    var remaining = ExpiresAtUtc - now;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        Interlocked.Increment(ref _renewFailures);
+                        Lose($"节点「{_nodeId}」的租约在 {ExpiresAtUtc:O} 到期，续租还没赶上，本进程不再有权服务它的玩家");
+                        return;
+                    }
+
+                    using var expiry = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    expiry.CancelAfter(remaining);
                     var next = new LeaseState
                     {
-                        NodeId = _nodeId, Holder = _holder, Term = Term, ExpiresAtUtc = now + _ttl,
+                        NodeId = _nodeId, Holder = _holder, Machine = _machine, Term = Term, ExpiresAtUtc = now + _ttl,
                     };
-                    var v = await _store.SaveAsync(KeyOf(_nodeId), next, Interlocked.Read(ref _version), ct)
+                    var v = await _store.SaveAsync(KeyOf(_nodeId), next, Interlocked.Read(ref _version), expiry.Token)
                         .ConfigureAwait(false);
                     Adopt(next.Term, v, next.ExpiresAtUtc);
                 }

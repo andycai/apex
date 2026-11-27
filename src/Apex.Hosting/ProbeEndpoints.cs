@@ -162,7 +162,7 @@ public static class HealthProbe
                 // 只给 200 + 一个字段等于没通知——大多数探针不解析 body。
                 bool draining = host.IsDraining;
                 // 摘流与「不健康」对 LB 是同一件事：都不是 200。人的区分留在 body 里。
-                bool unready = draining || opts.Unready?.Invoke() == true;
+                bool unready = IsUnready(draining, opts.Unready);
                 // 同一个 /metrics 出两种形态：抓取端要文本，人和脚本要 JSON。
                 // 用内容协商而不是两个路径——两个路径就是两份真相，加一个字段要改两处。
                 bool prometheus = metricsPath && WantsPrometheus(
@@ -172,7 +172,7 @@ public static class HealthProbe
                     : actorsPath
                     ? ActorsJson(opts.Actors!(Limit(ctx.Request.Url?.Query)))
                     : healthPath
-                    ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke())
+                    ? Json(host.Snapshot(), gamePort, draining, opts.Mesh?.Invoke(), unready)
                     : metricsPath
                         ? prometheus
                             ? PrometheusText.Write(opts.Metrics!.Snapshot(), host.Snapshot())
@@ -288,17 +288,32 @@ public static class HealthProbe
     /// <summary>摘流 → 503，否则 200。单独暴露是为了能直接断言这个映射。</summary>
     public static int StatusFor(bool draining) => draining ? 503 : 200;
 
+    /// <summary>
+    /// 这台机器现在该不该接新流量。<paramref name="draining"/> 是自己要摘，
+    /// <paramref name="unreadyHook"/> 是「外部授权没了」（例如归属租约被别人接手）。
+    /// <para>
+    /// 两者对负载均衡是同一件事，所以合成一个判据；分开保留是因为 body 里还要说明是哪一种。
+    /// </para>
+    /// </summary>
+    public static bool IsUnready(bool draining, Func<bool>? unreadyHook)
+        => draining || unreadyHook?.Invoke() == true;
+
     /// <summary>探针响应体。字段顺序固定，方便测试做字符串比较。</summary>
     /// <param name="c">服务端计数。</param>
     /// <param name="gamePort">游戏端口，原样报出去。</param>
     /// <param name="draining">是否在摘流。</param>
     /// <param name="mesh">跨节点快照；null 表示单服，<c>mesh</c> 段整个不出现。</param>
+    /// <param name="unready">
+    /// 是否因外部授权失效而不该接流量（例如失去归属租约）。状态码与 body 必须一致——
+    /// 只把状态码改成 503、body 还写着 ok:true，看 body 的探针和告警会以为一切正常。
+    /// </param>
     public static string Json(
-        ServerCounters c, int gamePort, bool draining, IReadOnlyList<MeshPeer>? mesh = null)
+        ServerCounters c, int gamePort, bool draining, IReadOnlyList<MeshPeer>? mesh = null, bool unready = false)
     {
         var sb = new StringBuilder(320);
-        sb.Append("{\"ok\":").Append(draining ? "false" : "true");
+        sb.Append("{\"ok\":").Append(draining || unready ? "false" : "true");
         sb.Append(",\"draining\":").Append(draining ? "true" : "false");
+        sb.Append(",\"ready\":").Append(draining || unready ? "false" : "true");
         sb.Append(",\"gamePort\":").Append(gamePort);
         sb.Append(",\"connections\":").Append(c.Connections).Append(",\"accepted\":").Append(c.Accepted);
         sb.Append(",\"rejectedOverflow\":").Append(c.RejectedOverflow)
