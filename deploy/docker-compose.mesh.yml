@@ -1,0 +1,72 @@
+# 两节点容器网格：替代「真集群」的最小验证装置。
+#
+# 为什么需要它：k8s 清单只能证明 YAML 合法，证不了
+# 「一个节点死了，另一个还活着」。这里用 compose 起两个独立进程
+# （各自独立网络命名空间与 cgroup），杀其中一个，观察另一个的
+# 存活判定与网格视图——比 YAML 解析强，比真集群便宜。
+#
+# 用法见 scripts/cluster-mesh.sh，它负责起停、观察与判据。
+services:
+  logic-a:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: apex-server:local
+    # 参数必须写成「值单独一项」：宿主的解析器只认 `--name value`，
+    # `--name=value` 会被整条忽略（症状是 gamePort 变成随机端口、网格整块没装配）。
+    command:
+      - "--serve"
+      - "--port"
+      - "7101"
+      - "--node"
+      - "logic-a"
+      - "--master"
+      - "logic-a"
+      - "--node-port"
+      - "17401"
+      - "--node-listen"
+      - "0.0.0.0"
+      # 跨服链路是逐帧 HMAC 不加密：这里显式承认它跑在 compose 的私有网桥里。
+      # 生产要么放进 WireGuard/mTLS 隧道，要么把 --node-listen 留在环回 + 走 sidecar。
+      - "--node-allow-plaintext"
+      - "--peers"
+      - "logic-a=logic-a:17401,logic-b=logic-b:17401"
+    environment:
+      HEALTHZ_PORT: "8080"
+      # 探针从节点侧连容器，绑定回环就没法被外部检查。
+      HEALTHZ_ADDR: any
+      APEX_MESH_SECRET: "${APEX_MESH_SECRET:?必须设置，占位值会被拒}"
+      DRAIN_GRACE_MS: "3000"
+    ports:
+      - "17101:7101"
+      - "17111:8080"
+    stop_grace_period: 20s
+
+  logic-b:
+    image: apex-server:local
+    depends_on:
+      - logic-a
+    command:
+      - "--serve"
+      - "--port"
+      - "7101"
+      - "--node"
+      - "logic-b"
+      - "--node-port"
+      - "17401"
+      - "--node-listen"
+      - "0.0.0.0"
+      # 跨服链路是逐帧 HMAC 不加密：这里显式承认它跑在 compose 的私有网桥里。
+      # 生产要么放进 WireGuard/mTLS 隧道，要么把 --node-listen 留在环回 + 走 sidecar。
+      - "--node-allow-plaintext"
+      - "--peers"
+      - "logic-a=logic-a:17401,logic-b=logic-b:17401"
+    environment:
+      HEALTHZ_PORT: "8080"
+      HEALTHZ_ADDR: any
+      APEX_MESH_SECRET: "${APEX_MESH_SECRET:?必须设置，占位值会被拒}"
+      DRAIN_GRACE_MS: "3000"
+    ports:
+      - "17102:7101"
+      - "17112:8080"
+    stop_grace_period: 20s
