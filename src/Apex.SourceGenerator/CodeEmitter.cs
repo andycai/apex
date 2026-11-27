@@ -131,7 +131,33 @@ internal static class CodeEmitter
                 .Append(m.QuotaPerSecond.ToString("0.###", CultureInfo.InvariantCulture))
                 .Append(", ").Append(m.QuotaBurst.ToString(CultureInfo.InvariantCulture)).AppendLine(") },");
         }
-        b.AppendLine("        };");
+        b.AppendLine("        };\n");
+
+        // 协议版本闸：只有 since>1 的消息进表。空表 = 所有消息对所有版本可用，
+        // 宿主据此可以整条跳过判断（灰度窗口之外，这条检查必须是零成本的）。
+        b.AppendLine("    /// <summary>由 msg_id.json 的 since 推导：比它旧的客户端不该收到/不该发这条消息。</summary>");
+        b.AppendLine("    public static readonly System.Collections.Generic.IReadOnlyDictionary<int, int> MinProtocols =");
+        b.AppendLine("        new System.Collections.Generic.Dictionary<int, int>");
+        b.AppendLine("        {");
+        foreach (var m in spec.Messages)
+        {
+            if (m.Since <= 1) continue;
+            b.Append("            { MsgIds.").Append(m.Name).Append(", ")
+                .Append(m.Since.ToString(CultureInfo.InvariantCulture)).AppendLine(" },");
+        }
+        b.AppendLine("        };\n");
+
+        b.AppendLine("    /// <summary>0 = 所有协议版本都有这条消息。</summary>");
+        b.AppendLine("    public static int MinProtocolOf(int msgId) => msgId switch");
+        b.AppendLine("    {");
+        foreach (var m in spec.Messages)
+        {
+            if (m.Since <= 1) continue;
+            b.Append("        MsgIds.").Append(m.Name).Append(" => ")
+                .Append(m.Since.ToString(CultureInfo.InvariantCulture)).AppendLine(",");
+        }
+        b.AppendLine("        _ => 0,");
+        b.AppendLine("    };");
         b.AppendLine("}\n");
         return b.ToString();
     }

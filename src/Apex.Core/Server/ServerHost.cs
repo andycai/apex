@@ -227,6 +227,20 @@ public sealed class ServerOptions
         = new Dictionary<int, MessageQuota>();
 
     /// <summary>
+    /// 本端同时支持的协议版本区间；<c>null</c> = 不做协议版本闸。
+    ///
+    /// 默认 null 而不是精确匹配：框架不知道业务的契约版本，凭空造一个默认值
+    /// 只会让「忘了配」表现成「所有客户端版本不符」。
+    /// </summary>
+    public ProtocolRange? Protocol { get; init; }
+
+    /// <summary>
+    /// 消息号 → 最小协议版本（由号表的 since 推导）。空表 = 所有消息对所有版本可用。
+    /// </summary>
+    public IReadOnlyDictionary<int, int> MessageMinProtocol { get; init; } =
+        new Dictionary<int, int>();
+
+    /// <summary>
     /// 消息 → 必需权限。空 = 不做权限判断（旧行为）。
     ///
     /// 存在的理由：认证只回答「你是谁」，不回答「你能干什么」。没有这一层，
@@ -302,6 +316,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private readonly HashSet<int> _anonymousMsgIds;
     private readonly HashSet<int>? _concurrentLaneMsgIds;
     private readonly Dictionary<int, MessageQuota> _quotas;
+    private readonly IReadOnlyDictionary<int, int> _messageMinProtocol;
     private readonly RequestDeduplicator? _dedupe;
     private readonly PlayerRouter? _ownership;
 
@@ -412,6 +427,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             ? null
             : new HashSet<int>(_options.ConcurrentLaneMsgIds);
         _quotas = new Dictionary<int, MessageQuota>(_options.MessageQuotas);
+        _messageMinProtocol = _options.MessageMinProtocol;
         _dedupe = _options.RequestDeduplicationWindow > TimeSpan.Zero
             ? new RequestDeduplicator(
                 _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
@@ -894,6 +910,23 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.RateLimited, "该操作过于频繁，请稍后再试")
+                        .ConfigureAwait(false);
+                return;
+            }
+
+            // 协议版本闸：只在客户端声明过版本、且这条消息比它更新时才拒。
+            // 未声明（0）不拦——老客户端根本不会发这个声明，挡它等于把灰度的另一半关在门外。
+            if (_messageMinProtocol.Count > 0
+                && session.ProtocolVersion > 0
+                && _messageMinProtocol.TryGetValue(inbound.MsgId, out int minProtocol)
+                && session.ProtocolVersion < minProtocol)
+            {
+                _metrics.ProtocolRejected();
+                ApexTelemetry.ProtocolRejected.Add(1);
+                if ((flags & FrameFlags.RpcRequest) != 0)
+                    await session.ReplyErrorAsync(
+                        inbound.RequestId, ErrorCodes.UpgradeRequired,
+                        $"这条消息需要客户端协议 v{minProtocol} 及以上，当前 v{session.ProtocolVersion}")
                         .ConfigureAwait(false);
                 return;
             }

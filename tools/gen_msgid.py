@@ -74,7 +74,9 @@ def flatten(spec: dict) -> list[dict]:
         if kind == "rpc_req":
             assert resp, f"{name} 是 rpc_req 但缺 resp"
             assert kinds.get(resp, {}).get("kind") == "rpc_resp", f"{name} 的 resp {resp} 不是 rpc_resp"
-        items.append({"name": name, "id": raw, "kind": kind, "resp": resp})
+        since = meta.get("since", 1)
+        assert isinstance(since, int) and since >= 1, f"{name} 的 since 必须是 >=1 的整数"
+        items.append({"name": name, "id": raw, "kind": kind, "resp": resp, "since": since})
     items.sort(key=lambda i: parse_id(i["id"]))
     return items
 
@@ -216,6 +218,13 @@ def write_csharp(target: Path, namespace: str, spec: dict, items: list[dict]) ->
     meta.append("        {")
     for name in sorted(response_of):
         meta.append(f"            MsgIds.{name} => MsgIds.{response_of[name]},")
+    meta += ["            _ => 0,", "        };", ""]
+    since_of = {i["name"]: i["since"] for i in items if i.get("since", 1) > 1}
+    meta.append("        /// <summary>由 msg_id.json 的 since 推导：比它旧的客户端不该收到/不该发这条消息；0 = 所有版本都有。</summary>")
+    meta.append("        public static int MinProtocolOf(int msgId) => msgId switch")
+    meta.append("        {")
+    for name in sorted(since_of):
+        meta.append(f"            MsgIds.{name} => {since_of[name]},")
     meta += ["            _ => 0,", "        };", "",
              "        public static bool IsRpcRequest(int msgId) => KindOf(msgId) == MessageKind.RpcRequest;",
              "    }", "}", ""]

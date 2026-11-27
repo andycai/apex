@@ -73,10 +73,29 @@ public sealed class LoginHandler : MessageHandlerBase<C2G_LoginRequest, G2C_Logi
     public override async ValueTask<G2C_LoginResponse> HandleAsync(Session session, C2G_LoginRequest req, CancellationToken ct)
     {
         // 帧头不带版本号，握手是唯一能对齐版本的地方：对不上就别让后面每条请求各自超时一次。
-        if (req.ProtocolVersion != MsgIds.ContractVersion)
+        //
+        // 闸门是「区间」而不是「等于当前版本」：灰度期间新旧客户端同时在线，
+        // 精确匹配等于每次发布都强制全量升级（旧包在更新完成前只能看到「版本不符」）。
+        // 未填（0）按基线处理——老客户端的旧包根本不知道有这个字段。
+        // 没填（0）就不声明：老包根本不会填，替它猜一个版本等于把它钉在「能用的最低版本」上，
+        // 它本来可以一个新消息都收不到也照样玩。重复声明同版本是幂等的（重连、重登都走这里），
+        // 声明成另一个版本才拒——那说明这条连接上两份契约混用。
+        try
         {
-            Console.WriteLine(
-                $"[handler] 拒绝登录：protocol_version={req.ProtocolVersion}，本端 {MsgIds.ContractVersion}，account={req.Account}");
+            if (req.ProtocolVersion != 0 && req.ProtocolVersion != session.ProtocolVersion)
+                session.SetProtocolVersion(req.ProtocolVersion);
+        }
+        catch (ProtocolVersionRejectedException ex)
+        {
+            // 业务回包只有一个通用错误位，装不下 426；框架层的 426 由逐消息闸门给出。
+            Console.WriteLine($"[handler] 拒绝登录：{ex.Message}，account={req.Account}");
+            return new G2C_LoginResponse { Error = ErrorCode.InvalidRequest };
+        }
+        catch (InvalidOperationException ex)
+        {
+            // 同一条连接改口：拒绝，但不能抛出去——抛出去这条请求就永远没有回包，
+            // 客户端只能等到超时，而超时是所有登录问题的同一个症状。
+            Console.WriteLine($"[handler] 拒绝改口：{ex.Message}，account={req.Account}");
             return new G2C_LoginResponse { Error = ErrorCode.InvalidRequest };
         }
 

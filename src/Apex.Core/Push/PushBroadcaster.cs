@@ -47,7 +47,12 @@ public sealed class PushBroadcaster
     /// 悄悄少发给一部分玩家比抛错更难查。混合传输（TCP + KCP）时由服务器按传输拆环境。
     /// </para>
     /// </summary>
-    public PushResult Broadcast(PushChannel channel, int msgId, object message)
+    /// <param name="minProtocol">
+    /// 这条推送最早在哪个协议版本存在（0 = 所有版本）。低于它的连接收不到——
+    /// 老客户端收到一条它不认识的推送，症状是「解析失败」或更糟：按旧形状解读。
+    /// 跳过记在 <see cref="PushResult.Dropped"/> 里，和队列满的丢弃分开不了，但都不该静默。
+    /// </param>
+    public PushResult Broadcast(PushChannel channel, int msgId, object message, int minProtocol = 0)
     {
         if (message is null) throw new ArgumentNullException(nameof(message));
 
@@ -61,6 +66,14 @@ public sealed class PushBroadcaster
         int accepted = 0, dropped = 0;
         foreach (var session in members)
         {
+            // 未声明版本（0）的连接照发：那是灰度期还没升级的客户端，
+            // 它们本来就在收这些推送，不能因为「没声明」把它们排除在外。
+            if (minProtocol > 0 && session.ProtocolVersion > 0 && session.ProtocolVersion < minProtocol)
+            {
+                dropped++;
+                continue;
+            }
+
             if (session.TryEnqueuePush(encoded)) accepted++;
             else dropped++;
         }

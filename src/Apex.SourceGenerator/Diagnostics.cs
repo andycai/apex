@@ -106,6 +106,11 @@ internal static class Diag
         "消息 {0} 同时出现在 ids 与 dto 里：有编号就意味着它会被路由，dto 只用来解释无编号的内嵌结构",
         "Apex.Contract", DiagnosticSeverity.Error, true);
 
+    internal static readonly DiagnosticDescriptor BadSince = new(
+        "APX022", "消息的 since 非法",
+        "{0} 的 since 必须落在 1..contract_version 之间：它表示这条消息从哪个协议版本开始存在，写错会静默降级成「老客户端也能调用」",
+        "Apex.Contract", DiagnosticSeverity.Error, true);
+
     internal static readonly DiagnosticDescriptor DtoUnknown = new(
         "APX020", "dto 清单指向不存在的消息",
         "msg_id.json 的 dto 里写了 {0}，但没有任何 .proto 定义这个 message（笔误的话，内嵌结构会被当成忘编号的路由消息）",

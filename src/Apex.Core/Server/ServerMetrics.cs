@@ -30,7 +30,9 @@ public sealed record ServerCounters(
     long Frames = 0,
     long AllocatedBytes = 0,
     /// <summary>被节点级在途上限（<see cref="ServerOptions.MaxConcurrentHandlers"/>）挡回去的请求数。</summary>
-    long Shed = 0)
+    long Shed = 0,
+    /// <summary>被协议版本闸挡回去的请求数（426）。</summary>
+    long ProtocolRejected = 0)
 {
     /// <summary>全零快照，给「还没启动」或测试用。</summary>
     public static ServerCounters Empty { get; } = new(0, 0, 0, 0, 0, 0);
@@ -54,6 +56,7 @@ internal sealed class ServerMetrics
     private long _rejectedUnauthenticated;
     private long _rateLimited;
     private long _shed;
+    private long _protocolRejected;
     private long _slowConsumerDropped;
     private long _frames;
 
@@ -88,6 +91,13 @@ internal sealed class ServerMetrics
     /// </summary>
     public void Shed() => Interlocked.Increment(ref _shed);
 
+    /// <summary>
+    /// 记一次「客户端的协议版本理解不了这条消息」（426）。
+    /// 独立计数而不是并进 429/400：这个数字只在灰度窗口里非零，
+    /// 一旦它长期在涨，说明有一批客户端停在老版本——持续在涨的 400 里根本看不出这件事。
+    /// </summary>
+    public void ProtocolRejected() => Interlocked.Increment(ref _protocolRejected);
+
     public void SlowConsumerDropped() => Interlocked.Increment(ref _slowConsumerDropped);
 
     /// <summary>每处理一帧加一。分配归因的分母，没有它就只能看总量猜。</summary>
@@ -104,5 +114,6 @@ internal sealed class ServerMetrics
         // 累计分配（含已经回收的垃圾）：栈上/池上的复用不改这个数字，所以它能看清「每帧造了多少垃圾」。
         // precise: true 是精确的托管分配计数，代价远小于一次 GC，但也不适合每帧调——只在快照时读。
         GC.GetTotalAllocatedBytes(precise: true),
-        Interlocked.Read(ref _shed));
+        Interlocked.Read(ref _shed),
+        Interlocked.Read(ref _protocolRejected));
 }

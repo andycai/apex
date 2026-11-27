@@ -30,6 +30,13 @@ public static class ErrorCodes
     /// <summary>超过速率限制，客户端应该退避后重试。</summary>
     public const int RateLimited = 429;
 
+    /// <summary>
+    /// 客户端协议版本不受支持，或这条消息在它的版本里还不存在。
+    /// 与 <see cref="BadRequest"/> 分开：400 是「这次请求本身不合法」，
+    /// 426 是「你的客户端太旧/太新，重试永远没用」——客户端按码决定是弹更新还是重试。
+    /// </summary>
+    public const int UpgradeRequired = 426;
+
     /// <summary>服务端内部错误。细节只在服务端日志，响应里不带。</summary>
     public const int Internal = 500;
 

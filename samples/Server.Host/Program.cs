@@ -549,6 +549,10 @@ internal static class Program
             },
             // 按用途配额同样来自契约，不在这里写死数字。
             MessageQuotas = MsgMeta.Quotas,
+            // 灰度区间：最老的那一版到当前契约版本。比它新的客户端（开发版比服务器先发）
+            // 会被挡在登录这一步，而不是在每条新消息上各炸一次。
+            Protocol = new ProtocolRange(ProtocolRange.Baseline, MsgIds.ContractVersion),
+            MessageMinProtocol = MsgMeta.MinProtocols,
             // 广播影响所有在线玩家，属于管理侧操作：只有 admin 能发
             MessagePermissions = new Dictionary<int, string>
             {

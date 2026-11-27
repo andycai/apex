@@ -37,6 +37,9 @@ internal sealed class MsgEntry
     /// <summary>按用途配额（msg_id.json 的可选 quota）；0 = 不受配额限制。</summary>
     public double QuotaPerSecond;
     public int QuotaBurst;
+
+    /// <summary>这条消息从哪个协议版本开始存在（msg_id.json 的可选 since）；1 = 一开始就有。</summary>
+    public int Since = 1;
 }
 
 /// <summary>
@@ -144,6 +147,7 @@ internal sealed class ContractSpec
                 Resp = kindSpec.Resp,
                 QuotaPerSecond = kindSpec.QuotaPerSecond,
                 QuotaBurst = kindSpec.QuotaBurst,
+                Since = kindSpec.Since,
                 IsExtra = !inProto,
             };
             spec.Messages.Add(entry);
@@ -220,6 +224,7 @@ internal sealed class ContractSpec
         public string? Resp;
         public double QuotaPerSecond;
         public int QuotaBurst;
+        public int Since = 1;
     }
 
     /// <summary>
@@ -376,12 +381,33 @@ internal sealed class ContractSpec
                 }
             }
 
+            // since：这条消息从哪个协议版本开始存在。
+            // 写错（非正数 / 大于 contract_version）不能静默当 1——那等于让一条新消息
+            // 被老客户端调用，症状是解析出的字段全空，而服务端一切正常。
+            int since = 1;
+            var sinceMatch = Regex.Match(body, "\"since\"\\s*:\\s*([0-9]+)");
+            if (sinceMatch.Success)
+            {
+                if (!int.TryParse(sinceMatch.Groups[1].Value, out since) || since < 1)
+                {
+                    spec.Diagnostics.Add(new DiagItem(Diag.BadSince, Location.None, name));
+                    since = 1;
+                }
+                else if (since > spec.ContractVersion)
+                {
+                    spec.Diagnostics.Add(new DiagItem(Diag.BadSince, Location.None,
+                        name + "（since=" + since + " 大于 contract_version=" + spec.ContractVersion + "）"));
+                    since = 1;
+                }
+            }
+
             spec.KindsRaw[name] = new KindSpec
             {
                 Kind = kind.Success ? kind.Groups[1].Value : "",
                 Resp = resp.Success ? resp.Groups[1].Value : null,
                 QuotaPerSecond = perSecond,
                 QuotaBurst = burst,
+                Since = since,
             };
         }
 

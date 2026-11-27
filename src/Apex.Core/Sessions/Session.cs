@@ -114,12 +114,46 @@ public sealed class Session
     private readonly int _pushBatchBytes;
     private OutboundQueue? _pushQueue;
     private readonly ConcurrentDictionary<string, object> _state = new();
+    private int _protocolVersion;
     private readonly double _ratePerSecond;
     private readonly double _burst;
     private readonly object _rateGate = new();
     private double _tokens;
     private long _lastRefillTicks;
     private long _throttledCount;
+    /// <summary>
+    /// 这条连接声明的协议版本；0 = 还没声明。
+    ///
+    /// 0 不是「版本 0」，而是「这条连接没告诉过我们它是谁」——框架对 0 不做任何
+    /// 版本判断。灰度期间老客户端就是这种状态：它不会发声明，也不该因此被挡住。
+    /// </summary>
+    public int ProtocolVersion => Volatile.Read(ref _protocolVersion);
+
+    /// <summary>
+    /// 声明这条连接的协议版本，并对照服务端支持区间做闸门。
+    ///
+    /// <para>
+    /// 只允许声明一次：同一条连接前后两条消息按不同契约解释，正是灰度里最难查的错
+    /// （HTTP 里表现为「首包协商成功、后续请求按新格式发」）。要么一开始就声明，
+    /// 要么保持 0。
+    /// </para>
+    /// </summary>
+    /// <exception cref="ProtocolVersionRejectedException">版本不在 <see cref="ServerOptions.Protocol"/> 区间内。</exception>
+    public void SetProtocolVersion(int version)
+    {
+        if (version < 1)
+            throw new ArgumentOutOfRangeException(nameof(version), version,
+                "协议版本从 1 起；0 表示「还没声明」，不能主动声明成 0");
+
+        if (Server.Options.Protocol is { } supported && !supported.Contains(version))
+            throw new ProtocolVersionRejectedException(version, supported);
+
+        int previous = Interlocked.CompareExchange(ref _protocolVersion, version, 0);
+        if (previous != 0 && previous != version)
+            throw new InvalidOperationException(
+                $"这条连接已声明协议 v{previous}，不能再改成 v{version}：同一条连接的两条消息按不同契约解释，是灰度里最难查的错");
+    }
+
     /// <summary>连接建立时刻；未认证截止时间从这里算起。</summary>
     private readonly DateTime _createdUtc;
     /// <summary>半包停留起点：拆包器里还有残渣时，最近一次收到字节的时刻。</summary>
