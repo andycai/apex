@@ -88,6 +88,9 @@ internal static class Program
         int timerRecoveryLimit = 1_000_000;
         int outboxRecoveryLimit = 100_000;
         int leaseTtlSeconds = 15;
+        // 节点名 → 可连接地址。地址是部署事实（哪台机器、哪个端口），拓扑表里没有，
+        // 也不应该有：换台机器不该重新生成拓扑代码。
+        var nodeAddresses = new Dictionary<string, (string Host, int Port)>(StringComparer.Ordinal);
         // 用「参数出现过」而不是「值不等于 15」判断用户有没有显式给：后者在显式传 `--lease-ttl 15`
         // 时静默，且一旦有人改默认值就会把判断反向。
         bool leaseTtlGiven = Array.IndexOf(args, "--lease-ttl") >= 0;
@@ -148,6 +151,7 @@ internal static class Program
             if (args[i] is "--restore-db" or "--db") backupDb = args[i + 1];
             if (args[i] == "--timer-recovery-limit") timerRecoveryLimit = PositiveLimit("--timer-recovery-limit", args[i + 1]);
             if (args[i] == "--outbox-recovery-limit") outboxRecoveryLimit = PositiveLimit("--outbox-recovery-limit", args[i + 1]);
+            if (args[i] == "--node-address") ParseNodeAddress(nodeAddresses, args[i + 1]);
             if (args[i] == "--lease-ttl")
             {
                 leaseTtlSeconds = PositiveLimit("--lease-ttl", args[i + 1]);
@@ -197,6 +201,23 @@ internal static class Program
             => int.TryParse(text, out var value) && value > 0
                 ? value
                 : throw new ArgumentException($"{name} 需要正整数：{text}", nameof(args));
+
+        // --node-address node-2=10.0.0.2:7102
+        // 写成一句参数错误而不是 FormatException：这是运维手敲的东西，
+        // 打错一个字符不该看到栈。
+        static void ParseNodeAddress(Dictionary<string, (string Host, int Port)> into, string text)
+        {
+            int eq = text.IndexOf('=');
+            int colon = text.LastIndexOf(':');
+            if (eq <= 0 || colon <= eq + 1)
+                throw new ArgumentException(
+                    $"--node-address 要写成 节点名=主机:端口（例如 node-2=10.0.0.2:7102）：{text}", nameof(args));
+            string node = text[..eq];
+            string host = text[(eq + 1)..colon];
+            if (!int.TryParse(text[(colon + 1)..], out int port) || port <= 0 || port > 65535)
+                throw new ArgumentException($"--node-address 的端口需要 1..65535：{text}", nameof(args));
+            into[node] = (host, port);
+        }
 
         // 非负数的开关（端口、秒数、客户端数）：0 是合法值（端口 0 = 让系统挑），
         // 但读不出来同样不能悄悄变成 0。裸 int.Parse 会在这里抛 FormatException，
@@ -683,6 +704,18 @@ internal static class Program
             AuditSink = auditSink,
             DuplicateLoginNotice = _ => new Frame(FrameFlags.Notify, MsgIds.G2C_LoginPush, 0,
                 new G2C_LoginPush { Error = ErrorCode.Kicked }.ToByteArray()),
+            // 客户端拿到「去哪儿」就不用回登录页重走一遍 DNS。没配 --node-address 时
+            // 仍然推这一帧，只是不带地址——节点名本身就能说明「不是你连错了机器」。
+            ResolveRedirect = node => nodeAddresses.TryGetValue(node, out var addr)
+                ? new RedirectTarget(node, addr.Host, addr.Port)
+                : new RedirectTarget(node),
+            RedirectNotice = target => new Frame(FrameFlags.Notify, MsgIds.S2C_RedirectTo, 0,
+                new S2C_RedirectTo
+                {
+                    Node = target.Node,
+                    Host = target.Host ?? string.Empty,
+                    Port = (uint)Math.Max(0, target.Port),
+                }.ToByteArray()),
         };
         var server = new ServerHost(transport, options);
 

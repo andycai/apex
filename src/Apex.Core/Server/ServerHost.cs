@@ -178,6 +178,29 @@ public sealed class ServerOptions
     /// </summary>
     public bool KickDuplicateLogins { get; init; }
 
+    /// <summary>
+    /// 节点名 → 可连接的地址。只有「该玩家归别的节点」这条拒绝路径会用到。
+    /// <para>
+    /// 节点名是算出来的（拓扑 + uid 环），地址是部署事实，两者本来就来自不同的地方，
+    /// 所以不塞进拓扑表：换台机器不该重新生成拓扑代码。
+    /// 返回 null 或没配这个钩子，都退化成「只知道节点名」——与改动前完全一致。
+    /// </para>
+    /// </summary>
+    public Func<string, RedirectTarget?>? ResolveRedirect { get; init; }
+
+    /// <summary>
+    /// 把重定向目标变成一帧推给客户端。<see cref="ResolveRedirect"/> 给出什么、
+    /// 客户端认哪种消息形状，都是业务的事，框架不规定。
+    /// <para>
+    /// 单独一帧、而不是塞进 <c>ErrorPayload</c> 的文本里：错误载荷的布局是
+    /// <c>[Code][UTF8 文本]</c>，4 字节之后整段都被当成文本读，往中间插结构化字段
+    /// 等于让旧客户端把二进制当人话显示。新增一条号表里的推送则天然向后兼容——
+    /// 旧客户端不认识这个号，丢掉就是了，421 照样到达。
+    /// </para>
+    /// <para>null = 不发这一帧，只回 421 文本（改动前的行为）。</para>
+    /// </summary>
+    public Func<RedirectTarget, Frame>? RedirectNotice { get; init; }
+
     /// <summary>扫查上述截止时间的周期。与业务无关，只是「多久发现一次」。</summary>
     public TimeSpan ConnectionSweepInterval { get; init; } = TimeSpan.FromSeconds(1);
 
@@ -974,6 +997,27 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     }
 
     /// <summary>顶号的执行者：推送（可选）→ 摘出会话 → 关连接。推送失败不影响断开。</summary>
+    /// <summary>节点名 → 重定向目标。没配解析钩子时只带节点名，文本与改动前一致。</summary>
+    private RedirectTarget Target(string node) => _options.ResolveRedirect?.Invoke(node) ?? new RedirectTarget(node);
+
+    /// <summary>
+    /// 推一帧「去这个节点」。发不出去只记一句，不拦 421——
+    /// 客户端的兜底路径（回登录页重来）还在，为了一条通知把拒绝本身也吞掉才是更坏的结果。
+    /// </summary>
+    private async Task SendRedirectAsync(Session session, RedirectTarget target)
+    {
+        if (_options.RedirectNotice is not { } notice)
+            return;
+        try
+        {
+            await session.SendFrameAsync(notice(target)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Notice?.Invoke($"连接 {session.Id} 的重定向通知没发出去：{ex.Message}（421 照发）");
+        }
+    }
+
     private async Task KickDuplicateLoginAsync(Session existing, long uid, string? reason = null)
     {
         try
@@ -1227,13 +1271,18 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     return;
                 }
 
+                // 先把「去哪儿」推给客户端，再回 421。顺序不能反：421 之后客户端
+                // 多半立刻断开，这一帧就发不出去了。
+                var target = Target(owner);
+                await SendRedirectAsync(session, target).ConfigureAwait(false);
+
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(
                         inbound.RequestId, ErrorCodes.WrongNode,
-                        $"该玩家归节点 {owner}，请重连").ConfigureAwait(false);
+                        $"该玩家归节点 {target}，请重连").ConfigureAwait(false);
                 else
                     Notice?.Invoke(
-                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：该玩家归节点 {owner}");
+                        $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：该玩家归节点 {target}");
                 return;
             }
 

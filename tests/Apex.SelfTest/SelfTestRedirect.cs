@@ -1,0 +1,155 @@
+using System.Net;
+using Apex.Demo.Generated;
+using Apex.Demo.Proto;
+using Apex.Protocol;
+using Apex.Routing;
+using Apex.Server;
+using Apex.Sessions;
+using Apex.Transport.Tcp;
+using Google.Protobuf;
+
+namespace Apex.Demo;
+
+/// <summary>
+/// [114] 「该玩家归别的节点」得说清去哪儿。
+///
+/// <para>
+/// 之前这条拒绝只有一句人话，客户端能做的只有回登录页重新走一遍 DNS——它不知道 node-a
+/// 在哪，甚至不知道它是不是另一个进程。现在多推一帧结构化的目标，但**只回文本时行为必须
+/// 一字不变**：老客户端不认新号，421 照样得原样到达。
+/// </para>
+/// </summary>
+public static class SelfTestRedirect
+{
+    private static readonly string[] Nodes = ["node-a", "node-b"];
+    private const string Self = "node-b";
+    private const int PeerPort = 7101;
+    private const string PeerHost = "10.0.0.1";
+
+    public static async Task RunAsync()
+    {
+        await TextOnlyAsync().ConfigureAwait(false);
+        await StructuredAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>没配钩子：仍然只有那句文本，且前端不会凭空多出一帧。</summary>
+    private static async Task TextOnlyAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var (host, port) = await StartAsync(uid, resolve: null, notice: null).ConfigureAwait(false);
+        await using var _scope = host;
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        // 第一帧就必须是那条拒绝本身：多出来的推送会说明「没配钩子也发了帧」。
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 没配重定向钩子时第一帧就是拒绝本身（不多发帧）",
+            frame.IsError && frame.RequestId == 2, $"(error={frame.IsError}, req={frame.RequestId})");
+        Check("[114] 只回文本时的错码仍是 421", error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
+        Check("[114] 只回文本时的文案与改动前一字不差",
+            error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）");
+    }
+
+    /// <summary>配了钩子：先推目标，再回 421；文案里带上地址。</summary>
+    private static async Task StructuredAsync()
+    {
+        long uid = UidOwnedBy("node-a");
+        var (host, port) = await StartAsync(
+                uid,
+                resolve: node => node == "node-a"
+                    ? new RedirectTarget(node, PeerHost, PeerPort)
+                    : new RedirectTarget(node),
+                notice: target => new Frame(FrameFlags.Notify, MsgIds.S2C_RedirectTo, 0,
+                    new S2C_RedirectTo
+                    {
+                        Node = target.Node,
+                        Host = target.Host ?? string.Empty,
+                        Port = (uint)Math.Max(0, target.Port),
+                    }.ToByteArray()))
+            .ConfigureAwait(false);
+        await using var _scope = host;
+        using var client = new FrameClient(port);
+        await LoginAsync(client).ConfigureAwait(false);
+
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 3, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+
+        var redirect = await client.ReadAsync().ConfigureAwait(false);
+        Check("[114] 拒绝之前先推一帧可解析的重定向",
+            redirect.MsgId == MsgIds.S2C_RedirectTo && !redirect.IsError, $"(msgId={redirect.MsgId})");
+        var target = S2C_RedirectTo.Parser.ParseFrom(redirect.Payload.ToArray());
+        Check("[114] 重定向里带目标节点名", target.Node == "node-a", $"(node={target.Node})");
+        Check("[114] 重定向里带可直接连接的地址",
+            target.Host == PeerHost && target.Port == PeerPort, $"({target.Host}:{target.Port})");
+
+        var frame = await client.ReadAsync().ConfigureAwait(false);
+        var error = ErrorPayload.Decode(frame.Payload.Span);
+        Check("[114] 重定向之后仍然回 421（不是替换掉拒绝）",
+            frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
+        Check("[114] 文案里带上地址，人能照着连",
+            error.Message.Contains("node-a（10.0.0.1:7101）", StringComparison.Ordinal), $"（实际「{error.Message}」）");
+    }
+
+    /// <summary>起一台带两节点拓扑的 host（本机是 node-b），并返回端口。</summary>
+    private static async Task<(ServerHost Host, int Port)> StartAsync(
+        long uid, Func<string, RedirectTarget?>? resolve, Func<RedirectTarget, Frame>? notice)
+    {
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        var host = new ServerHost(transport, new ServerOptions
+        {
+            // 只验重定向：登录由测试处理器直接调 CompleteLogin。
+            RequireAuthentication = false,
+            NodeId = Self,
+            ClusterNodes = Nodes,
+            ResolveRedirect = resolve,
+            RedirectNotice = notice,
+        });
+        host.Error += ex => Console.WriteLine($"   (server error) {ex.Message}");
+        host.Serializers.RegisterAll();
+        host.Router.Register(MsgIds.AddCoinsReq, new LoginHandler(host, uid), MsgIds.AddCoinsRes);
+        await host.StartAsync().ConfigureAwait(false);
+        return (host, transport.BoundPort);
+    }
+
+    /// <summary>找第一个归 node-a 的 uid：环是算出来的，不写死。</summary>
+    private static long UidOwnedBy(string node)
+    {
+        var router = new PlayerRouter(Nodes, Self);
+        for (long uid = 1; uid < 5_000; uid++)
+            if (router.OwnerOf(uid) == node)
+                return uid;
+        throw new InvalidOperationException($"找不到归 {node} 的 uid（环配置有问题）");
+    }
+
+    private static async Task LoginAsync(FrameClient client)
+    {
+        await client.SendAsync(SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, 1, new AddCoinsReq { Delta = 1 }))
+            .ConfigureAwait(false);
+        var reply = await client.ReadAsync().ConfigureAwait(false);
+        Check("[114] 登录成功（后续请求才会撞归属闸）", !reply.IsError, $"(msgId={reply.MsgId})");
+    }
+
+    private sealed class LoginHandler : MessageHandlerBase<AddCoinsReq>
+    {
+        private readonly ServerHost _host;
+        private readonly long _uid;
+
+        public LoginHandler(ServerHost host, long uid)
+        {
+            _host = host;
+            _uid = uid;
+        }
+
+        public override ValueTask<object?> HandleAsync(Session session, AddCoinsReq message, CancellationToken ct)
+        {
+            _host.CompleteLogin(session, _uid);
+            return new ValueTask<object?>(new AddCoinsRes { Coins = 1 });
+        }
+    }
+
+    private static void Check(string label, bool ok, string detail = "") => SelfTestSuite.Check(label, ok, detail);
+}
