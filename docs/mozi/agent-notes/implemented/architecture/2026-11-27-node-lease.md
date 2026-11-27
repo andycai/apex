@@ -16,6 +16,8 @@ Status: implemented
 - **复用 `IStateRepository` 的 CAS**，不新造存储接口：`SaveAsync(key, state, expectedVersion)` 的版本不符抛 `StateConflictException`，正好是抢锁需要的原语，而且 Mongo/MySQL/内存三种实现都已经有。
 - **同名节点第二个进程当场抛**（`InvalidOperationException`，消息带当前持有者 `machine:pid` 与改 `--node` 的提示）。两个进程顶同一个节点名时，正确结局是停一个，而不是都跑起来。
 - **续租 CAS 失败 = 立刻关闸**（失败关闭）。租约过期的含义就是「别人可以接手了」，此刻还在重试的旧持有者正是要防的双写来源。
+- **单节点也必须有一行可读的观测**：`[placement] node=…，拓扑里只有 1 个节点…不需要归属租约`；给了 `--lease-ttl` 而租约不生效时另起一行说它被忽略。静默忽略一个开关，与静默降级是同一类错误。
+- **参数错误的形态要一致**：`SecretSource` 抛的是库异常（`InvalidOperationException`），宿主经 `AsArgError` 翻译成 `ArgumentException(…, "args")`，于是 `--secret` 过短也是「一句话 + exit 2」，而不是 CLR 默认的 exit 134 加一段栈。
 - **正常停机把 `ExpiresAtUtc` 推到过去**：接手不必等 TTL。这一步仍带 `_version`（CAS），但**失败不重试也不报错**：别人已经接手时写失败正合意，目的只是「别让它继续有效」。释放失败一律只记日志——停机路径上抛异常等于「数据库连不上时进程关不掉」。
 - **判「本机上一代」用 `Machine` 字段，不切 holder 字符串**：同机崩溃重启后 PID 变了，
   拿 `machine:pid` 比永远不匹配，于是「等它过期再接手」的分支是死代码，每次重启都报「它在别的机器上」。
