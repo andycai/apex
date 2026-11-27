@@ -569,6 +569,10 @@ internal static class Program
         // 它回答的是路由答不了的那个问题——「我还算这个节点吗」。没有它，一次分区就能让两台机器
         // 都算出「这批玩家归我」并同时写；有了它，失去租约的一方直接关闸，而不是继续服务到有人发现。
         ClusterLeaseKeeper? lease = null;
+        // 跨节点登录占位：与租约同一份共享库。租约回答「本节点还算不算主人」，
+        // 占位回答「这个账号此刻在哪个节点上登录着」——两条闸门管的问题不同，所以都要有。
+        // 只配到 --mongo 时生效；没有共享库就退化成进程内顶号（旧行为），不假装支持跨节点。
+        IStateRepository<LoginClaim>? loginClaims = null;
         // 自测里也要有一条「失去归属时闸门真的关上了」的断言，否则那道闸门就是没人验证过的代码。
         // 自测模式（无 --serve）下挂一个可切换的假闸门；服务模式一律 null（真租约或什么都不挂）。
         IOwnershipGuard? testGuard = serve ? null : SelfTestSuite.OwnershipGuard;
@@ -590,6 +594,8 @@ internal static class Program
                 return 2;
             }
             var leaseMongo = new MongoOptions { ConnectionString = mongo, CollectionPrefix = "cluster_lease" };
+            loginClaims = MongoStateRepository<LoginClaim>.Create(
+                new MongoOptions { ConnectionString = mongo, CollectionPrefix = "login_claim" });
             var leaseStore = MongoStateRepository<LeaseState>.Create(leaseMongo);
             var leaseTtl = TimeSpan.FromSeconds(leaseTtlSeconds);
             // 续租写库自带超时（Mongo 客户端默认 5s）。租约比它还短的话，一次续租会在租约已经到期之后
@@ -649,6 +655,7 @@ internal static class Program
             NodeId = Topology.Nodes.Length > 1 ? Topology.LocalNode : null,
             ClusterNodes = Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>(),
             OwnershipGuard = lease ?? testGuard,
+            LoginClaims = loginClaims,
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
             // 串行时一个慢查询会把后面全堵住，而它们之间没有顺序依赖。
             ConcurrentLaneMsgIds = new[]
