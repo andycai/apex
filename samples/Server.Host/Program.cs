@@ -231,6 +231,11 @@ internal static class Program
             if (args[i] == "--mesh-ping-count") meshPingCount = PositiveLimit("--mesh-ping-count", args[i + 1]);
         }
 
+        // 没有仓储就没有库可清：静默 no-op 会让人以为清过了（B 与 C 都点到这一条）。
+        // 放在参数循环之后：mongo/mysql 是在循环里赋值的。
+        if (resetStore && mongo is null && mysql is null)
+            throw new ArgumentException("--reset-store 需要配合 --mysql 或 --mongo（没有仓储就没有库可清）", nameof(args));
+
         // 上限是「积压多少条时拒绝启动」的判据，读不出来的数字绝不能悄悄变成 0 或默认值：
         // 前者会让下一次启动因为一个空库而被判超限，后者会让人以为自己设了。
         static int PositiveLimit(string name, string text)

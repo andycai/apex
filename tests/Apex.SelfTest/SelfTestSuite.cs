@@ -127,10 +127,10 @@ public static partial class SelfTestSuite
         const string account = "tom";
         long uid = 0;
         BoundPort = boundPort;
-        // 计数器是静态的：同一进程跑两遍自测（`--reset-store` 之后重跑之类）会累加，
-        // 结论行的「跳过 N 条」「N 项失败」就成了两遍之和。每轮开头清零。
-        Interlocked.Exchange(ref _failures, 0);
-        Interlocked.Exchange(ref _skipped, 0);
+        // 计数器**不能**在这里清零：`[0]` 契约自检（Program.cs 的 ContractSelfCheck）在
+        // 本方法之前就跑完了，它的 FAIL 已经记进 `_failures`；清零等于把「proto 元数据对不上」
+        // 这种真失败从退出码里抹掉（B 注入一条 `[0]` 失败实测：清零后在 c614933 上是
+        // `FAIL [0] …` + `== 自测通过 ==` + EXIT=0）。进程只走一条路径，计数器本来也不会累加。
         using (var c1 = FrameClient.For(boundPort, clientTransport))
         {
             // ── 粘包：C2G_LoginRequest + Heartbeat 一次写入 ──

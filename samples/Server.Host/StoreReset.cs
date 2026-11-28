@@ -55,17 +55,23 @@ internal static class StoreReset
             mongoTarget = $"{url.Server}/{url.DatabaseName}";
         }
 
+        // 两行「它以为自己在清谁」都在**任何删除之前**打出来：双库同时给时，
+        // 若等 MySQL 删完再打 Mongo 的目标行，MySQL 那一侧把进程打死（驱动 abort / 机器重启）
+        // 日志里就永远只有一半——而这正是出事时要看的那一行。
+        if (mysqlTarget is not null) PrintMySqlTarget(mysqlTarget);
+        if (mongoTarget is not null) Console.WriteLine($"[reset] 目标：--mongo {mongoTarget}（这会删掉整个库）");
+
         if (mysql is not null) await ResetMySqlAsync(mysql, mysqlTarget!, mysqlDatabase!, ct).ConfigureAwait(false);
-        if (mongo is not null) await ResetMongoAsync(mongo, mongoTarget!, ct).ConfigureAwait(false);
+        if (mongo is not null) await ResetMongoAsync(mongo, ct).ConfigureAwait(false);
     }
 
-    private static async Task ResetMySqlAsync(MySqlOptions options, string target, string database, CancellationToken ct)
-    {
-        // 闸已经在校验阶段过了；这里只把「它以为自己在清谁」打出来。
+    private static void PrintMySqlTarget(string target) =>
         Console.WriteLine(
             $"[reset] 目标：--mysql {target}"
             + "（这会删掉该库的全部基表，含版本账本表；本次运行不再做『库比代码新』检查）");
 
+    private static async Task ResetMySqlAsync(MySqlOptions options, string target, string database, CancellationToken ct)
+    {
         await using var conn = new MySqlConnection(options.ConnectionString);
         await conn.OpenAsync(ct).ConfigureAwait(false);
 
@@ -95,7 +101,8 @@ internal static class StoreReset
             }
             catch (Exception ex)
             {
-                // 不只是 MySqlException：连接被取消（ct）也会留下半清空的库，
+                // 不押注异常类型：DROP 阶段驱动能抛出的不止 MySqlException
+                // （InvalidOperationException / ObjectDisposedException 都会），
                 // 而「半清空」这句话正是运维需要的第一个信息，不能只在一种异常上打。
                 throw new InvalidOperationException(
                     $"--reset-store 在库 {database}（{target}）删到第 {dropped + 1}/{tables.Count} 张表（{table}）时失败，"
@@ -108,11 +115,9 @@ internal static class StoreReset
         Console.WriteLine($"[reset] MySQL 库 {database} 已清空（可见 {dropped} 张基表）");
     }
 
-    private static async Task ResetMongoAsync(string connectionString, string target, CancellationToken ct)
+    private static async Task ResetMongoAsync(string connectionString, CancellationToken ct)
     {
         var database = MongoUrl.Create(connectionString).DatabaseName;
-        Console.WriteLine($"[reset] 目标：--mongo {target}（这会删掉整个库）");
-
         var client = new MongoClient(connectionString);
         await client.DropDatabaseAsync(database, ct).ConfigureAwait(false);
         Console.WriteLine($"[reset] MongoDB 库 {database} 已删除（下一笔写入会重建集合与索引）");

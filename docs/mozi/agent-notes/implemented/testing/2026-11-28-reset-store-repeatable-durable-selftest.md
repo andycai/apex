@@ -11,7 +11,7 @@ Status: implemented
 我在 MySQL 上又踩到一次（连跑两遍，第二遍 3 条 FAIL）。
 
 更糟的是**跳过不显形**：`usingDurableStore` 为真时 `[9]` 的三条快照断言被跳过，
-自测条数从 1207 掉到 1204，而输出里原先没有任何一行说明为什么少三条。
+而输出里原先没有任何一行说明为什么少三条——`PASS` 少了几条，读的人只会当成噪音。
 
 ## 决策
 
@@ -45,20 +45,36 @@ Status: implemented
 
 ## 后果
 
-- 真库自测可重复：MySQL 连跑两遍都 `PASS 1204 / FAIL 0`（`[reset] MySQL 库 apex_probe 已清空（6 张表）`）。
-- `env -u NEXT_PROTO_ROOT APEX_MYSQL_URL=… ./scripts/verify.sh` 一条命令覆盖：
-  契约 → 边界 → 构建 → 三传输自测 → Mongo 仓储 + 备份演练 → MySQL 仓储 → **MySQL 上的整套自测** →
-  战斗确定性 → 黄金向量，`== 全部通过 ==`。
+- 真库自测可重复：库被清空后整套自测能连跑，第二条命令不会再读到上一遍的余额。
+- `verify.sh` 一条命令覆盖：契约 → 边界 → 构建 → 三传输自测 → Mongo 仓储 + 备份演练 →
+  MySQL 仓储 → **MySQL 上的整套自测** → 战斗确定性 → 黄金向量。
 - 新增的 `--reset-store` 是这个仓第一条「会删数据」的开关，所以守卫写在库名上而不是写在文档里。
+- `verify.sh` 第 6 步仍只探 `127.0.0.1:3306`：本机容器映射在 `13306`，所以那一步会 skip、
+  6b 才是真跑。「MySQL 验过了」这句话现在只可能来自 6b，且 CI 里没配 `APEX_MYSQL_URL` 会红。
+- 代价：清库会删掉版本账本表，这一次运行里「库比代码新」的检查必然失效（已写在 `[reset]` 输出里）。
+
+## 验证
+
+截至 2026-11-28，本机（MySQL 8 容器映射 `127.0.0.1:13306`）：
+
+- 连跑两遍 `--mysql <apex_probe> --reset-store apex_probe` 都是 `PASS 1204 / FAIL 0`，
+  且都有 `[reset] MySQL 库 apex_probe 已清空（可见 6 张基表）`。
+- 三传输自测各 `PASS 1207`；6b 打 `[mysql] PASS 1204（另有 3 条 [skip]）`。
+- 两条闸都在删除前过完的实证：先让库变脏，再用「合法 MySQL + 不合法 Mongo」的组合跑一次，
+  得到一行 `[args]` 与 **0 条 `[reset]` 行**；紧接着不带 `--reset-store` 单跑，
+  那三条「预期 10，实际 20」的脏库 FAIL 原样出现——库没被删。
 
 ## 回归入口
 
 ```bash
-# 可重复性：连跑两遍，两遍都必须 PASS 1204 / FAIL 0，且第二遍也有 [reset]
+# 可重复性：连跑两遍，两遍都必须 PASS 1204 / FAIL 0，且第二遍也有 [reset]。
+# 注意别用 `| grep … | tail -1` 取结论：管道会把退出码换成 tail 的 0。
 for i in 1 2; do
+  out=$(mktemp)
   dotnet run --project samples/Server.Host --no-build -- \
-    --mysql "Server=127.0.0.1;Port=3306;User ID=root;Database=apex_probe" \
-    --reset-store apex_probe | grep -E '^\[reset\]|^  (PASS|FAIL)' | tail -1
+    --mysql "Server=127.0.0.1;Port=13306;User ID=root;Database=apex_probe" \
+    --reset-store apex_probe >"$out" 2>&1 || { tail -40 "$out"; exit 1; }
+  echo "第 $i 遍：PASS=$(grep -c '^  PASS' "$out") FAIL=$(grep -c '^  FAIL' "$out") reset=$(grep -c '^\[reset\]' "$out")"
 done
 
 # 守卫：三种错法都必须 EXIT=2 + 一行 [args]
@@ -67,10 +83,9 @@ dotnet run --project samples/Server.Host --no-build -- --mysql "…Database=apex
 dotnet run --project samples/Server.Host --no-build -- --mysql "…Database=nextmvp"    --reset-store nextmvp         # 名字不带 probe
 
 # 整条链（含 6b）：必须 == 全部通过 ==，且 6b 打出 [mysql] PASS 1204（另有 3 条 [skip]）
-env -u NEXT_PROTO_ROOT APEX_MYSQL_URL="…Database=apex_probe" ./scripts/verify.sh
+env -u NEXT_PROTO_ROOT APEX_MYSQL_URL="Server=127.0.0.1;Port=13306;User ID=root;Database=apex_probe" ./scripts/verify.sh
+
+# 闸门在删除之前：先让库变脏，再给「合法 MySQL + 不合法 Mongo」——必须一行 [args]、零条 [reset]
+dotnet run --project samples/Server.Host --no-build -- \
+  --mysql "…Database=apex_probe" --mongo "mongodb://127.0.0.1:27017/nextmvp" --reset-store apex_probe
 ```
-
-## 后果（补记）
-
-- `verify.sh` 第 6 步仍只探 `127.0.0.1:3306`：本机容器映射在 `13306`，所以那一步会 skip、
-  6b 才是真跑。「MySQL 验过了」这句话现在只可能来自 6b，且 CI 里没配 `APEX_MYSQL_URL` 会红。

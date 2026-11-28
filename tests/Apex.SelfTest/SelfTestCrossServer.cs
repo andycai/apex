@@ -255,6 +255,10 @@ public static partial class SelfTestSuite
                 NodeId = "logic-a",
                 Secret = CrossSecret,
                 CallTimeout = TimeSpan.FromMilliseconds(CallTimeoutMs),
+                // 连接超时显式钉住：判据要求「失败来自连接层」，而连接超时与调用超时默认都是 2s，
+                // 谁先到期决定了错误文案。不写死的话，有人把 ConnectTimeout 调到 500ms
+                // 就会让「等满连接超时」也满足这条断言。
+                ConnectTimeout = TimeSpan.FromMilliseconds(2000),
             }, resolver);
 
         try
@@ -280,13 +284,13 @@ public static partial class SelfTestSuite
             // 原判据是 <2000ms 的硬上界，而 CallTimeout 本身就是 2s：机器一忙（load 100+）
             // 就把整轮打成失败，B 六次整跑撞到一次。要证明的是「立即失败而不是等满超时」，
             // 所以判据改成「远小于超时」——一半的余量足够区分这两件事，也不会被调度抖动打成红。
-            // 语义是「没有走满调用超时」，所以上界与调用超时**完全相等**：
-            // 失败路径是「对端已 dispose → 链路缓存里那个 socket 立刻报错」（亚毫秒），
-            // 走 connect-timeout 才会打满 2000ms。更松抓不到「等满超时才算失败」；
-            // 更紧（如原来的一半）只会把 load 高时 ~1.5s 的调度抖动变成假红——
-            // 上界收紧本身不可能是抗抖动手段，那是有一次假红后我被误导的方向。
-            Check("[80] 失败立刻返回（不是等满 2s 超时）", sw.ElapsedMilliseconds < CallTimeoutMs,
-                $"实际 {sw.ElapsedMilliseconds}ms（超时 {CallTimeoutMs}ms）");
+            // 判据钉的是**失败形态**而不是墙钟：真正的失败路径是「对端已 dispose →
+            // 链路缓存里那个 socket 报错」，错误来自连接层；而「等满超时」的文案是
+            // 「超过 {CallTimeout} 没有应答」（CrossServerClient）。墙钟阈值只作 detail——
+            // 拿它当判据既挡不住假绿（1999ms 也能过），又会被调度抖动打成假红。
+            Check("[80] 失败来自连接层，不是等满调用超时",
+                dead.Error is null || !dead.Error.Contains("没有应答", StringComparison.Ordinal),
+                $"错误：{dead.Error}（{sw.ElapsedMilliseconds}ms）");
             CheckEq("[80] 断链后链路缓存被清掉", client.LinkCount, 0);
 
             // 判据 4 的正题：本地业务不受影响
