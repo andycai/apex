@@ -25,7 +25,7 @@ LOG_B=$(mktemp -t mesh-b.XXXXXX.log)
 FAIL=0
 
 cleanup() {
-  for pid in "${PID_A:-}" "${PID_B:-}"; do
+  for pid in "${PID_A:-}" "${PID_B:-}" "${PID_C:-}" "${PID_D:-}"; do
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null
   done
   wait 2>/dev/null || true
@@ -113,6 +113,32 @@ unset PID_A PID_B
 check "master 退出码 0" "[ ${CODE_A} -eq 0 ]"
 # 对端是被 kill 掉的，退出码不参与判定（它有自己那条「主动摘流」的用例）
 check "master 走完了排空" "grep -q '== 排空完成 ==' '$LOG_A'"
+
+# --node-port 0（默认值）= 端口让系统分配。本机那条地址的端口要等起监听之后才存在，
+# 早先版本先把表建好再起监听，表里本机端口是 0，对端解码要求 Port > 0 → 整帧被拒，
+# 症状是 master 反复打「推给 X 失败：成员表帧被拒」、对端永远拿不到表（实测 100%）。
+echo "== 再验一次：master 的节点端口由系统分配 =="
+LOG_C=$(mktemp -t mesh-c.XXXXXX.log)
+LOG_D=$(mktemp -t mesh-d.XXXXXX.log)
+HEALTHZ_PORT=17314 dotnet "$DLL" --serve --port 17304 \
+  --node logic-d --secret "$SECRET" --node-port 17404 \
+  --peers "logic-c=127.0.0.1:17403" >"$LOG_D" 2>&1 &
+PID_D=$!
+for i in $(seq 1 60); do nc -z 127.0.0.1 17404 2>/dev/null && break; sleep 0.2; done
+HEALTHZ_PORT=17313 dotnet "$DLL" --serve --port 17303 \
+  --node logic-c --master logic-c --secret "$SECRET" --node-port 0 \
+  --peers "logic-d=127.0.0.1:17404" >"$LOG_C" 2>&1 &
+PID_C=$!
+for i in $(seq 1 60); do
+  grep -q '推送 v3：成功 1/1' "$LOG_C" 2>/dev/null && break
+  sleep 0.5
+done
+check "系统分配的端口进了成员表" "grep -q '\\[mesh\\] 本机端口进表：logic-c=' '$LOG_C'"
+check "系统分配端口时推表仍然成功" "grep -q '推送 v3：成功 1/1' '$LOG_C'"
+check "对端收到带真实端口的表" "grep -q '\\[membership\\] v3 nodes=2' '$LOG_D'"
+kill -TERM "$PID_C" 2>/dev/null; kill -TERM "$PID_D" 2>/dev/null
+wait "$PID_C" 2>/dev/null; wait "$PID_D" 2>/dev/null
+unset PID_C PID_D
 
 echo
 if [ "$FAIL" -eq 0 ]; then

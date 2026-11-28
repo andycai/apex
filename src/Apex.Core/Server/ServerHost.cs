@@ -569,11 +569,15 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             }
         }
 
-        // 观测通道自己坏了就到此为止：再往上也没有消费者了。
+        // 日志也是一条观测通道：同样逐个订阅者兜底，一个坏订阅者不该让别人的日志消失。
         void Say(string line)
         {
-            try { Notice?.Invoke(line); }
-            catch (Exception) { /* 日志管道坏了不改变断连语义 */ }
+            if (Notice is not { } sinks) return;
+            foreach (var one in sinks.GetInvocationList())
+            {
+                try { ((Action<string>)one)(line); }
+                catch (Exception) { /* 日志管道自身坏了，不改变断连语义，也没有更上游可报 */ }
+            }
         }
     }
 

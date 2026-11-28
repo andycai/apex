@@ -1182,6 +1182,27 @@ internal static class Program
                 server.MeshObservability = meshNode;
                 await meshNode.StartAsync().ConfigureAwait(false);
 
+                // --node-port 0（默认值）意味着「端口让系统分配」。此时上面那次 TryApply 里的本机条目
+                // 端口是 0，而成员表会把地址原样发给对端，对端解码要求 Port > 0 —— 整帧被拒，
+                // 表现是 master 反复打「推给 X 失败：成员表帧被拒」、对端永远拿不到表。
+                // 本机真实端口要等起监听之后才存在，所以在这里补一次（实测：不补就 100% 被拒）。
+                if (meshPort == 0 && seedPeers is not null)
+                {
+                    string ownHost = (meshListenAddress ?? IPAddress.Loopback).ToString();
+                    var withPort = seedPeers
+                        .Select(one => string.Equals(one.Key, self, StringComparison.Ordinal)
+                            ? new KeyValuePair<string, EndpointAddress>(
+                                one.Key, new EndpointAddress(ownHost, meshNode.Port))
+                            : one)
+                        .ToList();
+                    if (meshNode.Membership.TryApply(meshNode.Membership.Version + 1, withPort))
+                        Console.WriteLine($"[mesh] 本机端口进表：{self}={ownHost}:{meshNode.Port}（--node-port 0 由系统分配）");
+                    else
+                        Console.WriteLine(
+                            $"[mesh] 本机端口没能补进成员表（版本冲突），对端看到的是 port=0 的地址："
+                            + "用 --node-port 固定端口可以避开这套动态分配。");
+                }
+
                 // 换环：节点表一变就按新环判归属。没有这一步，扩容/缩容只能靠重启所有节点才生效，
                 // 而重启窗口里「两台机器都认为自己负责同一批玩家」正是归属判定要防的事。
                 // 开机也同步一次——seed/peer 表可能与编译期常量表不同，那张常量表在运维换机器时是错的。
@@ -1387,7 +1408,7 @@ internal static class Program
     /// 少了它，master 推表时对端会把自己当未知节点，而「未知节点」表现为调用超时而不是报错。
     /// </summary>
     private static List<KeyValuePair<string, EndpointAddress>> ParsePeers(
-        string? text, string self, int selfPort, IPAddress? listen, Action<string>? warn = null)
+        string? text, string self, int selfPort, IPAddress? listen, Action<string> warn)
     {
         var peers = new List<KeyValuePair<string, EndpointAddress>>
         {
