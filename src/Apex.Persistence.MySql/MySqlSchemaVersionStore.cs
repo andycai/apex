@@ -22,17 +22,15 @@ public sealed class MySqlSchemaVersionStore : ISchemaVersionStore, IAsyncDisposa
 {
     private readonly string _connectionString;
     private readonly string _table;
-    private readonly string _lockName;
-    private MySqlConnection? _lockConnection;
-    private bool _lockHeld;
+    private readonly MySqlAdvisoryLock _lock;
 
     public MySqlSchemaVersionStore(MySqlOptions options, string? tableName = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         _connectionString = options.ConnectionString;
         _table = MySqlSchema.Identifier(tableName ?? $"{MySqlSchema.Prefix(options)}_schema");
-        // 锁名上限 64 字符（MySQL 5.7+），表名本身已受白名单约束，这里只需截断兜底。
-        _lockName = _table.Length <= 64 ? _table : _table[..64];
+        // 锁名用表名：同一个库上两个账本实现互斥，名字在库内唯一就够（见 MySqlAdvisoryLock）。
+        _lock = new MySqlAdvisoryLock(_connectionString, _table);
     }
 
     /// <summary>版本表名，给运维与探针看。</summary>
@@ -87,57 +85,38 @@ public sealed class MySqlSchemaVersionStore : ISchemaVersionStore, IAsyncDisposa
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    public async Task<bool> TryLockAsync(TimeSpan ttl, CancellationToken ct)
+    /// <summary>
+    /// 把版本改小（回滚专用）。条件是 <c>version &gt; @v</c>：它只能往下走，
+    /// 所以并发节点用同一个入口也抬不高版本——单向保护仍然成立。
+    /// </summary>
+    public async Task RewindAsync(int version, CancellationToken ct)
     {
-        var conn = new MySqlConnection(_connectionString);
-        try
+        ArgumentOutOfRangeException.ThrowIfNegative(version);
+        await using var conn = new MySqlConnection(_connectionString);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = new MySqlCommand($"""
+            UPDATE {MySqlSchema.Quote(_table)}
+               SET `version` = @v, `updated_at` = @now, `updated_by` = @by
+             WHERE `id` = 1 AND `version` > @v
+            """, conn);
+        cmd.Parameters.AddWithValue("@v", version);
+        cmd.Parameters.AddWithValue("@now", DateTime.UtcNow);
+        cmd.Parameters.AddWithValue("@by", Environment.MachineName);
+        int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        if (affected == 0)
         {
-            await conn.OpenAsync(ct).ConfigureAwait(false);
-            // GET_LOCK 的第二个参数是"等多少秒"，ttl 在这里就是最长等待时间。
-            await using var cmd = new MySqlCommand("SELECT GET_LOCK(@name, @wait)", conn);
-            cmd.Parameters.AddWithValue("@name", _lockName);
-            cmd.Parameters.AddWithValue("@wait", Math.Max(1, (int)ttl.TotalSeconds));
-            object? result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            bool got = result is not null && Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
-            if (!got)
-            {
-                await conn.DisposeAsync().ConfigureAwait(false);
-                return false;
-            }
-
-            _lockConnection = conn;
-            _lockHeld = true;
-            return true;
-        }
-        catch
-        {
-            await conn.DisposeAsync().ConfigureAwait(false);
-            throw;
+            // 0 行受影响只有两种可能：账本行不存在（还没迁过），或版本已经不高于目标（别人先退了）。
+            // 两种都不该当成成功——回滚命令的调用方需要知道"这一步什么都没退"。
+            int actual = await ReadAsync(ct).ConfigureAwait(false);
+            if (actual != version)
+                throw new InvalidOperationException(
+                    $"版本账本没有从 v{actual} 改成 v{version}：账本行不存在，或版本已经低于/等于目标。");
         }
     }
 
-    public async Task UnlockAsync(CancellationToken ct)
-    {
-        if (!_lockHeld || _lockConnection is null)
-            return;
-        try
-        {
-            await using var cmd = new MySqlCommand("SELECT RELEASE_LOCK(@name)", _lockConnection);
-            cmd.Parameters.AddWithValue("@name", _lockName);
-            await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // 释放失败不该盖住迁移本身的失败：连接的销毁会一并释放连接级锁。
-        }
-        finally
-        {
-            _lockHeld = false;
-            var conn = _lockConnection;
-            _lockConnection = null;
-            await conn.DisposeAsync().ConfigureAwait(false);
-        }
-    }
+    public Task<bool> TryLockAsync(TimeSpan ttl, CancellationToken ct) => _lock.TryAcquireAsync(ttl, ct);
 
-    public async ValueTask DisposeAsync() => await UnlockAsync(CancellationToken.None).ConfigureAwait(false);
+    public Task UnlockAsync(CancellationToken ct) => _lock.ReleaseAsync(ct);
+
+    public async ValueTask DisposeAsync() => await _lock.DisposeAsync().ConfigureAwait(false);
 }

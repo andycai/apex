@@ -203,13 +203,62 @@ internal static class MySqlSchema
         """;
 
     /// <summary>
+    /// 判某一列在不在。<paramref name="table"/> 与 <paramref name="column"/> 都过白名单：
+    /// 这条语句把名字拼进**字符串字面量**，参数化救不了它，只能靠白名单挡注入。
+    /// </summary>
+    internal static string ColumnCheckSql(string table, string column) => $"""
+        SELECT COUNT(*) FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{Identifier(table)}' AND COLUMN_NAME = '{Identifier(column)}'
+        """;
+
+    /// <summary>
+    /// 幂等地补一列：查 <c>information_schema</c>，缺了才 <c>ALTER</c>。返回是否真的执行了 DDL。
+    /// <para>
+    /// <paramref name="definition"/> 是**代码里的字面量**，不是外部输入（类型 + 约束 + 默认值）。
+    /// 仍然拒绝分号与反引号：一个被拼进来的 <c>;</c> 就是第二条语句，那才是这条路径上最贵的事故。
+    /// </para>
+    /// </summary>
+    internal static async Task<bool> EnsureColumnAsync(
+        string connectionString, string table, string column, string definition, CancellationToken ct)
+    {
+        table = Identifier(table);
+        column = Identifier(column);
+        if (definition.Contains(';') || definition.Contains('`'))
+            throw new ArgumentException($"列定义里不能有分号或反引号：{definition}", nameof(definition));
+
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+
+        await using (var check = conn.CreateCommand())
+        {
+            check.CommandText = ColumnCheckSql(table, column);
+            var present = Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            if (present > 0) return false;
+        }
+
+        await using var alter = conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {Quote(table)} ADD COLUMN `{column}` {definition}";
+        await alter.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
     /// 幂等地把 <c>fence</c> 列补上：查 <c>information_schema</c>，缺了才 <c>ALTER</c>。
     /// 返回是否真的执行了 DDL（运维关心「这次启动到底改没改表」）。
     /// </summary>
-    internal static async Task<bool> EnsureFenceColumnAsync(string connectionString, string table, CancellationToken ct)
+    internal static Task<bool> EnsureFenceColumnAsync(string connectionString, string table, CancellationToken ct)
+        => EnsureColumnAsync(connectionString, table, "fence", "BIGINT NOT NULL DEFAULT 0", ct);
+
+    /// <summary>
+    /// 删掉 <c>fence</c> 列（v2 的回滚动作）。列不存在时返回 false，所以重跑安全。
+    /// <para>
+    /// 删列会丢掉库里每一行的任期。这不是"顺手清掉一个计数器"：任期是围栏写入的判据，
+    /// 退回 v1 之后旧代码本来就不认它，所以丢的是**已经用不上的历史**，而不是活数据。
+    /// 但这件事值得写在这里，因为它是最容易被当成"删一列没事"的那种变更。
+    /// </para>
+    /// </summary>
+    internal static async Task<bool> DropFenceColumnAsync(string connectionString, string table, CancellationToken ct)
     {
-        // 白名单在这里再走一遍：调用点目前都传的是 StateTable(...)/Identifier(...) 的结果，
-        // 但「检查语句把表名拼进字符串字面量」这件事本身不该依赖调用点守规矩。
         table = Identifier(table);
 
         await using var conn = new MySqlConnection(connectionString);
@@ -217,13 +266,13 @@ internal static class MySqlSchema
 
         await using (var check = conn.CreateCommand())
         {
-            check.CommandText = FenceColumnCheckSql(table);
+            check.CommandText = ColumnCheckSql(table, "fence");
             var present = Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false));
-            if (present > 0) return false;
+            if (present == 0) return false;
         }
 
         await using var alter = conn.CreateCommand();
-        alter.CommandText = FenceColumnDdl(table);
+        alter.CommandText = $"ALTER TABLE {Quote(table)} DROP COLUMN `fence`";
         await alter.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         return true;
     }

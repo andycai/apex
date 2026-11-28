@@ -82,8 +82,12 @@ public static partial class SelfTestSuite
             }),
             new SchemaStep(3, "之后的一步", _ => Task.CompletedTask),
         ]);
+        SchemaStepFailedException? stepFailure = null;
         try { await failing.RunAsync(flaky).ConfigureAwait(false); }
-        catch (IOException) { }
+        catch (SchemaStepFailedException ex) { stepFailure = ex; }
+        Check("[108] 步骤失败时带上版本号与名字（运维才知道卡在哪）",
+            stepFailure is { Version: 2, Name: "会炸的那一步" } &&
+            stepFailure.InnerException is IOException, stepFailure?.Message ?? "没有抛出");
         CheckEq("[108] 第 2 步失败后版本停在 1", flaky.Version, 1);
         Check("[108] 失败后锁已释放（否则下次启动永远等锁）", !flaky.LockHeld);
 
@@ -98,6 +102,62 @@ public static partial class SelfTestSuite
                                   new SchemaStep(3, "c", _ => Task.CompletedTask)])));
         Check("[108] 没有名字的步骤被拒绝（出错时运维只能看到版本号）", Throws<ArgumentException>(() =>
             new SchemaMigrations([new SchemaStep(1, " ", _ => Task.CompletedTask)])));
+
+        // ── ⑨ 回滚：倒序执行、逐条改小版本、缺声明就一步不动 ──
+        // 回滚是运维手动触发的破坏性动作，所以断言的重点不是"能退"，而是"退之前就把话说清楚"。
+        var undoLog = new List<int>();
+        void Undo(int v) => undoLog.Add(v);
+        var reversible = new SchemaMigrations(
+        [
+            new SchemaStep(1, "基线", _ => Task.CompletedTask),
+            new SchemaStep(2, "加列", _ => Task.CompletedTask, _ => { Undo(2); return Task.CompletedTask; }),
+            new SchemaStep(3, "加表", _ => Task.CompletedTask, _ => { Undo(3); return Task.CompletedTask; }),
+        ]);
+        var back = new FakeSchemaStore { Version = 3 };
+        var backOutcome = await reversible.RunAsync(back, SchemaAction.Rollback, to: 1).ConfigureAwait(false);
+        CheckEq("[108] 回滚倒序执行（先退 v3 再退 v2）", string.Join(",", undoLog), "3,2");
+        CheckEq("[108] 每退一步就把版本改成退到的那一版", string.Join(",", back.Rewinds), "2,1");
+        CheckEq("[108] 回滚结束停在目标版本", $"{backOutcome.From}->{backOutcome.To} 回滚{backOutcome.RolledBack}",
+            "3->1 回滚2");
+        Check("[108] 回滚也走迁移锁（不与会迁移的节点打架）", back.LockTaken && !back.LockHeld);
+
+        // 缺回滚声明：必须在动手之前拒绝，而且要把卡住的那几步点名。
+        var partial = new SchemaMigrations(
+        [
+            new SchemaStep(1, "基线", _ => Task.CompletedTask),
+            new SchemaStep(2, "只进不退的一步", _ => Task.CompletedTask),
+        ]);
+        var stuck = new FakeSchemaStore { Version = 2 };
+        SchemaRollbackUnavailableException? unavailable = null;
+        try { await partial.RunAsync(stuck, SchemaAction.Rollback, to: 1).ConfigureAwait(false); }
+        catch (SchemaRollbackUnavailableException ex) { unavailable = ex; }
+        Check("[108] 缺回滚声明时拒绝回滚并点名那一步",
+            unavailable is not null && unavailable.Message.Contains("v2 只进不退的一步", StringComparison.Ordinal),
+            unavailable?.Message ?? "没有抛出");
+        Check("[108] 缺回滚声明时连锁都不取（一行都不改）", !stuck.LockTaken && stuck.Rewinds.Count == 0);
+
+        // 目标版本的各种错法
+        var misc = new FakeSchemaStore { Version = 3 };
+        Check("[108] 回滚不给目标版本被拒绝（默认值只能靠猜）",
+            await ThrowsAsync<ArgumentException>(() => reversible.RunAsync(misc, SchemaAction.Rollback)));
+        Check("[108] 回滚目标 0 被拒绝（退到 0 等于删库，那是 --reset-store 的事）",
+            await ThrowsAsync<ArgumentException>(() => reversible.RunAsync(misc, SchemaAction.Rollback, to: 0)));
+        Check("[108] 回滚目标高于当前版本被拒绝（那是升级不是回滚）",
+            await ThrowsAsync<ArgumentException>(() => reversible.RunAsync(misc, SchemaAction.Rollback, to: 5)));
+        Check("[108] 回滚到当前版本是空操作",
+            (await reversible.RunAsync(misc, SchemaAction.Rollback, to: 3).ConfigureAwait(false)).AlreadyCurrent);
+
+        // 库比代码新时回滚也拒绝：代码不知道 v9 是什么，就无法保证退干净。
+        Check("[108] 库比代码新时回滚同样拒绝",
+            await ThrowsAsync<SchemaTooNewException>(() =>
+                reversible.RunAsync(new FakeSchemaStore { Version = 9 }, SchemaAction.Rollback, to: 1)));
+    }
+
+    /// <summary>异步版：回滚断言要等任务，不能用同步的 <see cref="Throws"/>。</summary>
+    private static async Task<bool> ThrowsAsync<T>(Func<Task> action) where T : Exception
+    {
+        try { await action().ConfigureAwait(false); return false; }
+        catch (T) { return true; }
     }
 
     private static bool Throws<T>(Action action) where T : Exception
@@ -117,6 +177,10 @@ public static partial class SelfTestSuite
         public bool LockAvailable { get; init; } = true;
         public bool LockTaken { get; private set; }
         public bool LockHeld { get; private set; }
+        // 锁是连接级的，内存假实现没有需要释放的东西——接口要求它是为了让真实实现
+        // （持有 GET_LOCK 专用连接的那种）能被 `await using` 收掉。
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
         public List<int> Records { get; } = [];
         private int _reads;
 
@@ -132,6 +196,16 @@ public static partial class SelfTestSuite
         {
             Records.Add(version);
             Version = Math.Max(Version, version);
+            return Task.CompletedTask;
+        }
+
+        /// <summary>回滚时被写小的版本（与 <see cref="Records"/> 分开记，才能断言"只许小、不许大"）。</summary>
+        public List<int> Rewinds { get; } = [];
+
+        public Task RewindAsync(int version, CancellationToken ct)
+        {
+            Rewinds.Add(version);
+            Version = Math.Min(Version, version);
             return Task.CompletedTask;
         }
 

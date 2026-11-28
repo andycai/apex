@@ -14,16 +14,40 @@ namespace Apex.Persistence;
 /// </summary>
 /// <param name="Version">版本号从 1 递增，不允许跳号（跳号意味着这一步在别人的分支里被删过）。</param>
 /// <param name="Name">写进日志与错误消息的人话名字，出问题时运维要能直接看懂"卡在哪一步"。</param>
-public readonly record struct SchemaStep(int Version, string Name, Func<CancellationToken, Task> Apply);
+/// <param name="Apply">往新版本前进时执行的动作。必须幂等。</param>
+/// <param name="Rollback">
+/// 退回**上一步**的动作（不是"退到 v0"）。为 null 表示这一步不能退——
+/// 回滚时遇到它就是拒绝，而不是猜一个"看起来等价"的动作。
+/// <para>
+/// 为什么要有它：以前这里只有 <c>Apply</c>，于是"回滚"只能靠恢复快照或者手工敲 SQL，
+/// 而两条路都没有任何东西记得"这一步到底改了什么"。加了它之后，一次回滚是
+/// 「按声明倒着执行」，每一步都是被写下来、被测试过、被审查过的代码。
+/// </para>
+/// <para>
+/// 它同样必须**幂等**：回滚到一半失败时运维会重跑同一条命令。
+/// </para>
+/// </param>
+public readonly record struct SchemaStep(
+    int Version,
+    string Name,
+    Func<CancellationToken, Task> Apply,
+    Func<CancellationToken, Task>? Rollback = null);
 
 /// <summary>库里的表结构版本。</summary>
-public interface ISchemaVersionStore
+public interface ISchemaVersionStore : IAsyncDisposable
 {
     /// <summary>读当前版本；空库返回 0。</summary>
     Task<int> ReadAsync(CancellationToken ct);
 
     /// <summary>把版本写成 <paramref name="version"/>。必须单调：实现要拒绝回退。</summary>
     Task RecordAsync(int version, CancellationToken ct);
+
+    /// <summary>
+    /// 把版本**改小**，只给回滚用。它需要单独一个入口，因为
+    /// <see cref="RecordAsync"/> 的单调性正是「并发节点把版本写回旧值」的保护，
+    /// 而回滚要做的恰恰是把版本写小——两者合并会让保护失效。
+    /// </summary>
+    Task RewindAsync(int version, CancellationToken ct);
 
     /// <summary>
     /// 取一个跨进程互斥锁。多节点同时启动时，只有拿到锁的那个节点跑迁移——
@@ -64,12 +88,39 @@ public enum SchemaAction
 
     /// <summary>落后就拒绝启动。给"我先看一眼会改什么"留的入口。</summary>
     Check,
+
+    /// <summary>
+    /// 往回退到 <c>to</c> 指定的版本，倒序执行每一步的 <see cref="SchemaStep.Rollback"/>。
+    /// 只由运维显式触发（<c>--schema-rollback-to</c>），绝不会在启动路径上自动发生：
+    /// 自动回滚会在一夜之间把「升级失败」变成「数据消失」。
+    /// </summary>
+    Rollback,
+}
+
+/// <summary>这一步没有声明回滚动作，而回滚必须退过它。</summary>
+public sealed class SchemaRollbackUnavailableException(IReadOnlyList<SchemaStep> blocking)
+    : Exception("这几步没有声明回滚动作，退不过去：" +
+                string.Join("、", blocking.Select(s => $"v{s.Version} {s.Name}")) +
+                "。回滚不会去猜一个「看起来等价」的动作——那等于让框架替业务决定丢哪一列。" +
+                "要么补上这一步的 Rollback，要么用备份快照恢复。")
+{
+    public IReadOnlyList<SchemaStep> Blocking { get; } = blocking;
+}
+
+/// <summary>某一步执行失败。带上版本与人话名字，运维才知道卡在哪。</summary>
+public sealed class SchemaStepFailedException(int version, string name, Exception inner)
+    : Exception($"表结构步骤 v{version}（{name}）执行失败：{inner.Message}。" +
+                "库停在这一步之前（版本号还是上一步记下的），修掉原因后重跑同一条命令即可——" +
+                "每一步都要求幂等。", inner)
+{
+    public int Version { get; } = version;
+    public string Name { get; } = name;
 }
 
 /// <summary>一次迁移的结果。</summary>
-public readonly record struct SchemaOutcome(int From, int To, int Applied)
+public readonly record struct SchemaOutcome(int From, int To, int Applied, int RolledBack = 0)
 {
-    public bool AlreadyCurrent => Applied == 0;
+    public bool AlreadyCurrent => Applied == 0 && RolledBack == 0;
 }
 
 /// <summary>
@@ -117,14 +168,23 @@ public sealed class SchemaMigrations
         => _steps.Where(s => s.Version > databaseVersion).ToArray();
 
     /// <summary>
-    /// 跑一次。返回从哪一版到了哪一版、实际执行了几步。
+    /// 跑一次。返回从哪一版到了哪一版、实际执行（或回滚）了几步。
     /// </summary>
+    /// <param name="store">版本账本。</param>
+    /// <param name="action">前进、只检查、还是回滚。</param>
+    /// <param name="to">回滚的目标版本（只有 <see cref="SchemaAction.Rollback"/> 用）。</param>
+    /// <param name="log">人话日志出口。</param>
+    /// <param name="lockTimeout">等迁移锁的上限。</param>
+    /// <param name="ct">取消。</param>
     /// <exception cref="SchemaTooNewException">库比代码新。</exception>
     /// <exception cref="SchemaOutOfDateException">check 模式下库比代码旧。</exception>
+    /// <exception cref="SchemaRollbackUnavailableException">要退过的步骤里有没声明回滚的。</exception>
+    /// <exception cref="SchemaStepFailedException">某一步执行失败。</exception>
     /// <exception cref="TimeoutException">等不到迁移锁（另一个节点正在迁）。</exception>
     public async Task<SchemaOutcome> RunAsync(
         ISchemaVersionStore store,
         SchemaAction action = SchemaAction.Apply,
+        int? to = null,
         Action<string>? log = null,
         TimeSpan? lockTimeout = null,
         CancellationToken ct = default)
@@ -132,8 +192,13 @@ public sealed class SchemaMigrations
         ArgumentNullException.ThrowIfNull(store);
 
         int from = await store.ReadAsync(ct).ConfigureAwait(false);
+        // 两种方向都拒绝「库比代码新」：回滚也一样——代码不知道 v5 是什么，
+        // 就没法保证退到 v3 之后库里没有残留的 v4/v5 结构。
         if (from > Latest)
             throw new SchemaTooNewException(from, Latest);
+
+        if (action == SchemaAction.Rollback)
+            return await RollbackAsync(store, from, to, log, lockTimeout, ct).ConfigureAwait(false);
 
         var pending = PendingFrom(from);
         if (pending.Count == 0)
@@ -161,7 +226,7 @@ public sealed class SchemaMigrations
             foreach (var step in PendingFrom(current))
             {
                 log?.Invoke($"[schema] 执行 v{step.Version} {step.Name}");
-                await step.Apply(ct).ConfigureAwait(false);
+                await RunStepAsync(step, ct).ConfigureAwait(false);
                 // 逐条记账而不是最后写一次：中途失败时，已完成的步骤不该被重跑
                 // （重跑安全是要求，但少跑一次是把"安全"让给真实的幂等性，而不是依赖它）。
                 await store.RecordAsync(step.Version, ct).ConfigureAwait(false);
@@ -176,6 +241,101 @@ public sealed class SchemaMigrations
         finally
         {
             await store.UnlockAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 往回退。倒序执行，每退完一步就把版本号改成「退到的那一版」。
+    /// <para>
+    /// **为什么先检查再动手**：缺回滚动作是配置错误，不是运行期故障。
+    /// 检查放在加锁与执行之前，所以遇到它会一行都不改——运维看到的是"退不了"，
+    /// 而不是"退了一半，剩下那步没声明回滚"。
+    /// </para>
+    /// </summary>
+    private async Task<SchemaOutcome> RollbackAsync(
+        ISchemaVersionStore store, int from, int? to, Action<string>? log,
+        TimeSpan? lockTimeout, CancellationToken ct)
+    {
+        if (to is not { } target)
+            throw new ArgumentException(
+                "回滚必须显式给出目标版本：没有默认值。默认值只能靠猜，而猜错的代价是数据。" +
+                "用 --schema-rollback-to <版本>。", nameof(to));
+        if (target < 1)
+            throw new ArgumentException(
+                $"目标版本 {target} 不成立：退到 0 等于把所有表删掉。那是 --reset-store 的事" +
+                "（它有库名复述与名字校验），不是迁移回滚。", nameof(to));
+        if (target > from)
+            throw new ArgumentException(
+                $"回滚只能往下：库在 v{from}，目标是 v{target}。要往上升用 apply（默认就是）。", nameof(to));
+        if (target == from)
+            return new SchemaOutcome(from, from, 0, 0);
+
+        var blocking = StepsBetween(target, from).Where(s => s.Rollback is null).ToArray();
+        if (blocking.Length > 0)
+            throw new SchemaRollbackUnavailableException(blocking);
+
+        var wait = lockTimeout ?? TimeSpan.FromSeconds(30);
+        if (!await store.TryLockAsync(wait, ct).ConfigureAwait(false))
+            throw new TimeoutException(
+                $"等了 {wait.TotalSeconds:0}s 没拿到表结构迁移锁：另一个节点正在迁移，现在回滚会与它打架。");
+
+        try
+        {
+            int current = await store.ReadAsync(ct).ConfigureAwait(false);
+            if (current > Latest)
+                throw new SchemaTooNewException(current, Latest);
+            if (current <= target)
+                return new SchemaOutcome(current, current, 0, 0);
+
+            var undo = StepsBetween(target, current).Where(s => s.Rollback is not null).ToArray();
+            if (undo.Length != current - target)
+            {
+                // 等锁期间版本被别的节点动了，重新判一次。宁可整条命令失败，也不要退一半。
+                var now = StepsBetween(target, current).Where(s => s.Rollback is null).ToArray();
+                throw new SchemaRollbackUnavailableException(now);
+            }
+
+            int rolledBack = 0;
+            foreach (var step in undo)
+            {
+                log?.Invoke($"[schema] 回滚 v{step.Version} {step.Name}");
+                try
+                {
+                    await step.Rollback!(ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    throw new SchemaStepFailedException(step.Version, step.Name, ex);
+                }
+                await store.RewindAsync(step.Version - 1, ct).ConfigureAwait(false);
+                rolledBack++;
+            }
+
+            log?.Invoke($"[schema] v{current} → v{target}，回滚 {rolledBack} 步");
+            return new SchemaOutcome(current, target, 0, rolledBack);
+        }
+        finally
+        {
+            await store.UnlockAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>要退过的那些步骤，按倒序（先退最大的版本）。</summary>
+    private IReadOnlyList<SchemaStep> StepsBetween(int target, int from)
+        => _steps.Where(s => s.Version > target && s.Version <= from)
+                 .OrderByDescending(s => s.Version)
+                 .ToArray();
+
+    private static async Task RunStepAsync(SchemaStep step, CancellationToken ct)
+    {
+        try
+        {
+            await step.Apply(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 带版本号的失败：不然运维只能从一坨 SQL 错误里猜卡在哪一步。
+            throw new SchemaStepFailedException(step.Version, step.Name, ex);
         }
     }
 }

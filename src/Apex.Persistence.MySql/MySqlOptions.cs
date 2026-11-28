@@ -27,6 +27,21 @@ public sealed class MySqlOptions
     /// 时，真正的解法是跨 Actor 合批，抬池只能缓解。
     /// </summary>
     public int MaxPoolSize { get; init; } = 100;
+
+    /// <summary>
+    /// 表结构版本记在**状态表的一行**（<c>id = "__schema"</c>）上，而不是单独的
+    /// <c>{prefix}_schema</c> 表。默认 <c>false</c>：独立账本表更干净（业务表会被删、会被重建，
+    /// 版本记录不该跟着消失）。
+    /// <para>
+    /// 打开它的唯一理由是部署环境不批新表：只给了既有几张表的 DDL 权限时，独立账本表建不出来，
+    /// 而"永远手工迁移"意味着版本号迟早和代码不一致，且没人能证明一致。
+    /// </para>
+    /// <para>
+    /// 代价：状态表被 DROP 重建时，状态**和**版本记录一起没了，那时
+    /// <c>SchemaTooNewException</c> 的保护也一起失效（库看起来比代码旧）。选它就要接受这一条。
+    /// </para>
+    /// </summary>
+    public bool SchemaVersionOnStateTable { get; init; }
 }
 
 /// <summary>

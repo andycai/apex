@@ -74,6 +74,54 @@ public static class MySqlProbe
                 await schemaStore.TryLockAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false));
         }
 
+        // ── 表结构版本记在状态表上（真库） ──
+        // 独立账本表更干净，但「只批了既有表 DDL 权限」的部署建不出新表，版本就只能落在既有表里。
+        // 这条路径的 SQL（`INSERT … ON DUPLICATE KEY UPDATE IF(…)` 落在**业务表**上）与独立表那条
+        // 有实质差别：body 是 NOT NULL、id 与业务键共处一列，参数顺序写错就是"迁移成功但状态被覆盖"。
+        {
+            var ledgerOptions = new MySqlOptions
+            {
+                ConnectionString = connectionString,
+                TablePrefix = $"{ProbePrefix}_ledger",
+                OperationTimeout = TimeSpan.FromSeconds(1),
+                SchemaVersionOnStateTable = true,
+            };
+            await using var ledger = new MySqlStateVersionStore(ledgerOptions);
+            await DropTableAsync(ledgerOptions, ledger.TableName).ConfigureAwait(false);
+            await DropTableAsync(ledgerOptions, $"{ProbePrefix}_ledger_schema").ConfigureAwait(false);
+            await ledger.EnsureAsync(ct).ConfigureAwait(false);
+
+            var twoSteps = new SchemaMigrations(
+            [
+                new SchemaStep(1, "探针基线", _ => Task.CompletedTask),
+                new SchemaStep(2, "探针第二版", _ => Task.CompletedTask, _ => Task.CompletedTask),
+            ]);
+            var ledgerFirst = await twoSteps.RunAsync(ledger, ct: ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("真库：账本落在状态表上也能迁到 v2",
+                $"{ledgerFirst.From}->{ledgerFirst.To}", "0->2");
+            SelfTestSuite.CheckEq("真库：账本行读回 2",
+                await ledger.ReadAsync(ct).ConfigureAwait(false), 2);
+            SelfTestSuite.CheckEq("真库：状态表里那一行的 id 是 __schema", ledger.TableName,
+                $"{ProbePrefix}_ledger_state_playerstate");
+            SelfTestSuite.Check("真库：账本模式下不建独立账本表",
+                await ScalarAsync(ledgerOptions,
+                    $"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{ProbePrefix}_ledger_schema'")
+                    .ConfigureAwait(false) == 0);
+
+            // 账本行与业务行共表：写一次业务状态，账本不能把它顶掉。
+            var ledgerRepo = new MySqlStateRepository<PlayerState>(ledgerOptions);
+            await ledgerRepo.SaveAsync(StateKey.Of(ActorId.Player(9101)), new PlayerState { Uid = 9101, Coins = 7 },
+                0, ct).ConfigureAwait(false);
+            await ledger.RecordAsync(2, ct).ConfigureAwait(false);
+            var survivor = await ledgerRepo.LoadAsync(StateKey.Of(ActorId.Player(9101)), ct).ConfigureAwait(false);
+            SelfTestSuite.Check("真库：记版本不会碰业务行（账本与状态共表）",
+                survivor is { State: { Coins: 7 } });
+
+            await ledger.RewindAsync(1, ct).ConfigureAwait(false);
+            SelfTestSuite.CheckEq("真库：回滚把账本行改小", await ledger.ReadAsync(ct).ConfigureAwait(false), 1);
+            await DropTableAsync(ledgerOptions, ledger.TableName).ConfigureAwait(false);
+        }
+
         // ── 空库读 ──
         SelfTestSuite.Check("未写入的键读回 null（不是空状态）",
             await repo.LoadAsync(key, ct).ConfigureAwait(false) is null);

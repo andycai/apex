@@ -15,7 +15,8 @@ namespace Apex.Demo;
 /// <para>
 /// 版本号与结构必须一一对应，所以**不允许删步骤**：删了 v2 会让已经迁到 v3 的库
 /// 在下次启动时被判定为"比代码新"，而那个判定是对的——库确实有代码不认识的结构。
-/// 要撤销一个变更，办法是加一步 v4 把它改回去。
+/// 要撤销一个变更，办法是加一步 v4 把它改回去——或者，如果那一步声明了 Rollback，
+/// 用 <c>--schema-rollback-to</c> 显式退回去（见 <see cref="RollbackAsync"/>）。
 /// </para>
 /// </summary>
 internal static class SchemaSetup
@@ -30,17 +31,9 @@ internal static class SchemaSetup
         var action = ActionFromEnvironment();
         if (mysql is not null && mysqlParts.Count > 0)
         {
-            await using var store = new MySqlSchemaVersionStore(mysql);
-            // 版本表自己不能是迁移的一部分（要先有表才能记版本），所以单独建一次。
-            await store.CreateSchemaAsync(ct).ConfigureAwait(false);
-            var migrations = new SchemaMigrations(
-            [
-                new SchemaStep(1, "基线：状态/定时器/outbox/审计/录像表", ct2 => RunParts(mysqlParts, ct2)),
-                // v2：状态表补 fence 列（归属租约的任期）。基线是 IF NOT EXISTS，对已有的表是空转，
-                // 所以老库必须真的 ALTER 一次——这一步重跑安全，建表动作自己会先查 information_schema。
-                new SchemaStep(2, "状态表补 fence 列（围栏任期）", ct2 => RunParts(mysqlParts, ct2)),
-            ]);
-            await migrations.RunAsync(store, action, Console.WriteLine, ct: ct).ConfigureAwait(false);
+            await using var store = await OpenMysqlStoreAsync(mysql, ct).ConfigureAwait(false);
+            var migrations = new SchemaMigrations(MysqlSteps(mysql, mysqlParts));
+            await migrations.RunAsync(store, action, log: Console.WriteLine, ct: ct).ConfigureAwait(false);
         }
 
         if (mongoConnection is not null && mongoParts.Count > 0)
@@ -48,12 +41,101 @@ internal static class SchemaSetup
             var store = new MongoSchemaVersionStore(new MongoOptions { ConnectionString = mongoConnection });
             await using (store)
             {
-                var migrations = new SchemaMigrations(
-                    [new SchemaStep(1, "基线：状态/定时器/outbox/审计/录像索引", ct2 => RunParts(mongoParts, ct2))]);
-                await migrations.RunAsync(store, action, Console.WriteLine, ct: ct).ConfigureAwait(false);
+                var migrations = new SchemaMigrations(MongoSteps(mongoParts));
+                await migrations.RunAsync(store, action, log: Console.WriteLine, ct: ct).ConfigureAwait(false);
             }
         }
     }
+
+    /// <summary>
+    /// 建好账本并返回它。两个实现的差别只有「版本记在哪」，所以调用点不该各写一遍。
+    /// <para>
+    /// 账本自己不能是迁移的一部分（要先有地方记版本），所以两条路都在这里单独建一次。
+    /// </para>
+    /// </summary>
+    private static async Task<ISchemaVersionStore> OpenMysqlStoreAsync(MySqlOptions mysql, CancellationToken ct)
+    {
+        if (mysql.SchemaVersionOnStateTable)
+        {
+            var onState = new MySqlStateVersionStore(mysql);
+            await onState.EnsureAsync(ct).ConfigureAwait(false);
+            return onState;
+        }
+
+        var separate = new MySqlSchemaVersionStore(mysql);
+        await separate.CreateSchemaAsync(ct).ConfigureAwait(false);
+        return separate;
+    }
+
+    /// <summary>
+    /// 显式回滚到 <paramref name="to"/>。只由 <c>--schema-rollback-to</c> 触发。
+    /// <para>
+    /// 它不跑 <c>Apply</c>，但**仍然要求按同一份步骤表构造迁移对象**——回滚动作挂在步骤上，
+    /// 两份表迟早会漂移，而漂移的表现是"回滚跑了别的 SQL"。
+    /// </para>
+    /// </summary>
+    internal static async Task RollbackAsync(
+        MySqlOptions? mysql,
+        string? mongoConnection,
+        List<(string Name, Func<CancellationToken, Task> Apply)> mysqlParts,
+        List<(string Name, Func<CancellationToken, Task> Apply)> mongoParts,
+        int to,
+        CancellationToken ct = default)
+    {
+        var any = false;
+        if (mysql is not null && mysqlParts.Count > 0)
+        {
+            any = true;
+            await using var store = await OpenMysqlStoreAsync(mysql, ct).ConfigureAwait(false);
+            var migrations = new SchemaMigrations(MysqlSteps(mysql, mysqlParts));
+            var outcome = await migrations.RunAsync(store, SchemaAction.Rollback, to, Console.WriteLine, ct: ct)
+                .ConfigureAwait(false);
+            Console.WriteLine($"[schema] MySQL：{outcome.From} → {outcome.To}，回滚 {outcome.RolledBack} 步");
+        }
+
+        if (mongoConnection is not null && mongoParts.Count > 0)
+        {
+            any = true;
+            var store = new MongoSchemaVersionStore(new MongoOptions { ConnectionString = mongoConnection });
+            await using (store)
+            {
+                var migrations = new SchemaMigrations(MongoSteps(mongoParts));
+                var outcome = await migrations.RunAsync(store, SchemaAction.Rollback, to, Console.WriteLine, ct: ct)
+                    .ConfigureAwait(false);
+                Console.WriteLine($"[schema] Mongo：{outcome.From} → {outcome.To}，回滚 {outcome.RolledBack} 步");
+            }
+        }
+
+        if (!any)
+            throw new InvalidOperationException("没有可回滚的仓储：既没配 --mysql 也没配 --mongo。");
+    }
+
+    /// <summary>MySQL 的步骤表。**加步骤只在这里加**，回滚与前进看的是同一份。</summary>
+    private static List<SchemaStep> MysqlSteps(
+        MySqlOptions mysql, List<(string Name, Func<CancellationToken, Task> Apply)> parts) =>
+    [
+        new SchemaStep(1, "基线：状态/定时器/outbox/审计/录像表", ct2 => RunParts(parts, ct2)),
+        // v2：状态表补 fence 列（归属租约的任期）。基线是 IF NOT EXISTS，对已有的表是空转，
+        // 所以老库必须真的 ALTER 一次——这一步重跑安全，建表动作自己会先查 information_schema。
+        new SchemaStep(2, "状态表补 fence 列（围栏任期）",
+            ct2 => RunParts(parts, ct2),
+            // 回滚就是把它删掉。丢的是任期这类历史，不是活数据（见 MySqlSchema.DropFenceColumnAsync 的注释）。
+            ct2 => DropFenceAsync(mysql, ct2)),
+    ];
+
+    /// <summary>
+    /// 删除状态表的 fence 列。走仓储而不是直接 ALTER：表名怎么算只有仓储知道，
+    /// 复制一份到宿主里，两处迟早对不上（然后回滚会去删一张不存在的表）。
+    /// </summary>
+    private static async Task DropFenceAsync(MySqlOptions mysql, CancellationToken ct)
+    {
+        var states = new MySqlStateRepository<PlayerState>(mysql, typeInfo: DemoJson.Default.PlayerState);
+        await states.DropFenceColumnAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Mongo 的步骤表。v1 是基线，没有回滚声明：删集合不是"退一步"。</summary>
+    private static List<SchemaStep> MongoSteps(List<(string Name, Func<CancellationToken, Task> Apply)> parts) =>
+        [new SchemaStep(1, "基线：状态/定时器/outbox/审计/录像索引", ct2 => RunParts(parts, ct2))];
 
     private static async Task RunParts(
         List<(string Name, Func<CancellationToken, Task> Apply)> parts, CancellationToken ct)

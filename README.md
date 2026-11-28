@@ -281,13 +281,43 @@ Fantasy 的 `OpCode.Cache` 用来防编号漂移；这里直接把编号写死�
   熔断与重试退避仍未做；OpenTelemetry 打点已有出口（`Meter` / `ActivitySource` / `/metrics`），接 exporter 需宿主自行装配
 - 备份：装置已有（见[备份与恢复](#备份与恢复)），缺的是**排期与保留策略**——多久跑一次、留几份、
   恢复点目标（RPO）与恢复时间目标（RTO）写在哪。这几个数字由业务定，不该由这个仓猜
-- MySQL 侧的迁移已落地（`SchemaMigrations` + 状态表 v2 补 `fence` 列），但**回滚没有**：
-  版本只允许往前走，库比代码新时拒绝启动、比代码旧时按步补齐；把新库退回旧代码需要人工处理
+- MySQL 侧迁移与**回滚**都已落地（`SchemaMigrations` + `--schema-rollback-to`，
+  见[表结构迁移与回滚](#表结构迁移与回滚)）：版本往前走是默认，往回退要显式点名目标版本；
+  两条都没覆盖的是「回滚之后把数据也退回」——那需要恢复快照，不是表结构的事
 - 契约版本协商、未知字段忽略策略、新旧客户端并存
 - 去重：单实例内是内存表（键 `(Uid, ConnectionId, MsgId, RequestId)`，带幂等键时是 `(Uid, MsgId, IdemToken)`）；
   多实例部署时重发落到另一台机器仍会执行两次（详见[多实例部署（当前不支持）](#多实例部署当前不支持)）
 - 观测面已有：`Meter "Apex"` 十余个仪器、`ActivitySource "Apex"`、`/metrics`、`ILogSink`，
   以及 `Error`（程序缺陷）/ `Notice`（预期拒绝）双通道；缺的是把指标接进监控与告警规则
+
+## 表结构迁移与回滚
+
+库比代码新时**拒绝启动**，比代码旧时按步补齐（`APEX_SCHEMA=check` 只校验不改）。
+每一步都能重跑，版本逐条记账，两个节点同时启动只有一个能拿到迁移锁。
+
+回滚是**一次性动作**，不进启动路径：
+
+```bash
+# 退到 v1。必须复述库名：这条命令会删列/删表，只写版本号挡不住手滑到生产库。
+dotnet run -- --mysql "Server=db;Database=apex;User ID=apex;Password=..." \
+  --schema-rollback-to 1 --schema-rollback-confirm apex
+```
+
+它做三件事：倒序执行每一步的 `Rollback`、每退一步把账本版本改小、最后打印停在哪一版。
+动手之前会**先扫一遍**，只要有一步没声明回滚动作就整条拒绝并点名（连锁都不取、一行都不改）——
+「退到一半发现退不动」比「一开始就说退不动」贵得多。
+
+三条边界，写在代码与这里各一遍：
+
+- **回滚不是恢复备份。** 被删掉的列/表里原来的数据没有回来（删列就是删数据）。
+  要数据得恢复快照，那是[备份与恢复](#备份与恢复)的事。
+- **退到 0 被拒绝**（`--schema-rollback-to 0`）。把所有表删掉是 `--reset-store` 的事，
+  两件事混成一个开关，迟早有人在生产上按错。
+- **库比代码新时回滚同样被拒**。代码不认识比自己新的版本，没法保证退干净。
+
+版本账本默认单独一张 `{prefix}_schema` 表（业务表会被删、会被重建，账本不该跟着消失）。
+只批了既有表 DDL 权限的部署可以用 `--mysql-state-version`，把账本记在状态表的
+`id = "__schema"` 那一行上；代价是状态表被 DROP 重建时状态与版本一起丢。
 
 ## 备份与恢复
 
@@ -388,8 +418,23 @@ server.MeshObservability = meshNode;                             // 入站观测
 | --- | --- | --- |
 | `meshLinks` | `/healthz` 的 `meshHealth.links`、`[stats]` 行、`apex_mesh_links` | 期望的连接数掉了 |
 | `meshCloses` | 同上 | 与 `meshLinks` 对照才知道是不是一直在闪断 |
-| `meshRejects` | `frameRejects` / `apex_mesh_frame_rejects_total` | **非 0 就是安全信号**：有人能往这条链路写字节，或两端密钥已经不一致 |
-| `meshCloseFaults` | `closeHandlerFaults` | 非 0 说明日志链路自己有 bug |
+| `meshFrameRejects` | `meshHealth.frameRejects`、`[stats]` 行、`apex_mesh_frame_rejects_total` | **非 0 就是安全信号**：有人能往这条链路写字节，或两端密钥已经不一致 |
+| `meshConnectionRejects` | `meshHealth.connectionRejects`、`apex_mesh_connection_rejects_total` | 非 0 说明连接数撞上 `MaxConnections`、本端在**静默拒连**：扩容，或查对端为什么一直重连 |
+| `meshCloseFaults` | `meshHealth.closeHandlerFaults`、`apex_mesh_close_handler_faults_total` | 非 0 说明日志链路自己有 bug |
+
+口径要说全，否则会误判成「观测坏了」：
+
+- 这四个数**只统计入站那一半**（对端发进来的连接与帧）。出站调用失败在
+  `apex_request_forward_failed_total` / `ForwardFailed` 上；没有任何对端连过来时，它们**确实是 0**。
+- `meshFrameRejects`（对端发的东西不对）与 `meshConnectionRejects`（本端坐满了）刻意分开：
+  前者怀疑攻击或密钥不一致，后者该扩容。
+- `/healthz` 的 `meshHealth` 段、`[stats]` 行的 mesh 字段、以及 `apex_mesh_*` 里除 `apex_mesh_installed`
+  以外的家族，**只在装了观测源时出现**——印一排 0 只会让人去查「这些数是不是坏了」。
+  `apex_mesh_installed` 恒在（0/1），它就是「装没装」这件事本身。
+- `/healthz` 的四个数与其它计数来自两个不同时刻（先读 `ServerMetrics`，再问观测源）：
+  不要拿它们的比例做判断。
+- 宿主 `MeshClosesObserved` 与节点的 `MeshStats.Closes` **不是同一个口径**：观测源装配之前/卸下之后
+  发生的关闭，宿主数不到、节点数得到。装配好之后两者应当同步增长，不同步才是信号。
 
 链路关闭还会以 `[mesh] 与节点「{对端}」的链路关闭：{原因}` 进日志，并触发 `ServerHost.MeshLinkClosed`
 让宿主挂业务反应。单服部署（没装观测源）时这几处一个字节都不变。

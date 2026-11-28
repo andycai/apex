@@ -168,6 +168,9 @@ internal static class Program
         // 跨服链路是逐帧 HMAC（完整性/认证/防重放，不加密）。绑到非环回必须显式承认，
         // 否则框架的 PlaintextBinding 会拒启动——那个拒绝是对的，不是要绕过的障碍。
         bool meshAllowPlaintext = false;
+        // 表结构版本记在哪：默认独立账本表（{prefix}_schema），这个开关让它改记在状态表的一行上。
+        // 给「只批了既有表的 DDL 权限」的部署用，代价是表被 DROP 重建时状态与版本一起丢。
+        bool mysqlStateVersion = Array.IndexOf(args, "--mysql-state-version") >= 0;
         bool noMeshForward = false;
         string? meshPeers = null;
         string? meshMaster = null;
@@ -207,6 +210,7 @@ internal static class Program
             }
             if (args[i] == "--mongo-probe-db") probeDb = args[i + 1];
             if (args[i] == "--mysql") mysql = args[i + 1];
+            // --mysql-state-version 是纯开关，不在成对循环里读（末尾给会被静默忽略，见 --no-lease 那次的教训）。
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
             if (args[i] == "--soak") soakSeconds = Number(name: "--soak", text: args[i + 1]);
             if (args[i] == "--soak-clients") soakClients = Number(name: "--soak-clients", text: args[i + 1]);
@@ -237,6 +241,24 @@ internal static class Program
             if (args[i] == "--mesh-ping") meshPing = args[i + 1];
             if (args[i] == "--mesh-ping-count") meshPingCount = PositiveLimit("--mesh-ping-count", args[i + 1]);
         }
+
+        // 表结构回滚：读完版本号并把静态校验一次做完（复述库名、≥1、有仓储）。
+        // 放在这里是因为它要读 mongo/mysql，那两个是在上面的参数循环里赋值的。
+        int? schemaRollbackTo = SchemaRollback.ReadTarget(args, mongo, mysql);
+        // 清库 + 回滚同时给没有任何合理语义（清库会把版本账本删掉，回滚就没有起点）：
+        // 与其排一个顺序让人猜，不如直接拒绝。
+        if (schemaRollbackTo is not null && resetStore)
+            throw new ArgumentException(
+                "--schema-rollback-to 与 --reset-store 不能一起用：清库会把版本账本表一起删掉，回滚就没有起点。",
+                nameof(args));
+        if (schemaRollbackTo is not null && (mongoProbe is not null || mysqlProbe is not null || mongoBackupProbe is not null
+                          || dumpPath is not null || restorePath is not null || inspectPath is not null
+                          || clusterBackupDir is not null || soakSeconds > 0 || loadPort > 0
+                          || meshPing is not null))
+            throw new ArgumentException(
+                "--schema-rollback-to 只在整套自测/服务启动这条路径上生效；和 --*-probe、--dump、--restore、--inspect、"
+                + "--backup-cluster、--soak、--load、--mesh-ping 一起用等于没回滚（那些入口在它之前就返回了）",
+                nameof(args));
 
         // 没有仓储就没有库可清：静默 no-op 会让人以为清过了（B 与 C 都点到这一条）。
         // 放在参数循环之后：mongo/mysql 是在循环里赋值的。
@@ -486,7 +508,9 @@ internal static class Program
         SelfTestSuite.ContractSelfCheck();
 
         // 默认零外部依赖；--mongo mongodb://localhost:27017 或 --mysql "Server=…;Database=…" 切到真库
-        MySqlOptions? mysqlOptions = mysql is null ? null : new MySqlOptions { ConnectionString = mysql };
+        MySqlOptions? mysqlOptions = mysql is null
+            ? null
+            : new MySqlOptions { ConnectionString = mysql, SchemaVersionOnStateTable = mysqlStateVersion };
         // 表结构变更按"步骤"登记，最后由 SchemaMigrations 统一按版本执行并记账。
         // 以前是每个适配器在建的时候顺手 CREATE TABLE IF NOT EXISTS —— 只有一个版本时没问题，
         // 一旦要加列/改类型/回填，就没有任何地方记得"这个库现在是哪一版"。
@@ -658,6 +682,13 @@ internal static class Program
         // （账本被删了，看起来永远比代码旧），探针库若跑过更新的分支会被静默降级重建。
         if (resetStore)
             await StoreReset.RunAsync(mongo, mysqlOptions, resetStoreFor!, CancellationToken.None).ConfigureAwait(false);
+
+        // 回滚排在迁移之前并且**直接返回**：它是一次性动作，跑完这个进程就该退出。
+        // 排在迁移之后等于「先迁到最新再退回」——那会在生产上真的跑一遍危险的 Apply。
+        if (schemaRollbackTo is { } rollbackTo)
+            return await SchemaRollback.RunAsync(
+                    rollbackTo, mysqlOptions, mongo, mysqlSchemaParts, mongoSchemaParts, CancellationToken.None)
+                .ConfigureAwait(false);
 
         await SchemaSetup.RunAsync(mysqlOptions, mongo, mysqlSchemaParts, mongoSchemaParts)
             .ConfigureAwait(false);

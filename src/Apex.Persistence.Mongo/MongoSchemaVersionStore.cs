@@ -57,6 +57,22 @@ public sealed class MongoSchemaVersionStore : ISchemaVersionStore, IAsyncDisposa
             ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 把版本改小（回滚专用）。用 <c>$min</c> 而不是 <c>$set</c>：
+    /// 它天然只能往下走，所以并发节点用同一个入口也抬不高版本。
+    /// </summary>
+    public async Task RewindAsync(int version, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(version);
+        var update = Builders<BsonDocument>.Update
+            .Min("version", version)
+            .Set("updatedAt", DateTime.UtcNow);
+        await _collection.UpdateOneAsync(
+            Builders<BsonDocument>.Filter.Eq("_id", VersionId),
+            update,
+            cancellationToken: ct).ConfigureAwait(false);
+    }
+
     public async Task<bool> TryLockAsync(TimeSpan ttl, CancellationToken ct)
     {
         var deadline = DateTime.UtcNow + ttl;

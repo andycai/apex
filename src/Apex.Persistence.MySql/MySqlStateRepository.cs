@@ -87,6 +87,16 @@ public sealed class MySqlStateRepository<TState> : IStateRepository<TState>
     }
 
     /// <summary>
+    /// 删掉 fence 列。这是 v2 迁移的回滚动作，返回"这次真的删了没有"。
+    /// <para>
+    /// 它和 <see cref="CreateSchemaAsync"/> 放在一起，理由相同：这张表的结构归仓储管，
+    /// 让调用方自己拼表名去 ALTER，等于把「哪个表放玩家状态」这条知识复制一份到宿主里。
+    /// </para>
+    /// </summary>
+    public Task<bool> DropFenceColumnAsync(CancellationToken ct = default)
+        => MySqlSchema.DropFenceColumnAsync(_connectionString, _table, ct);
+
+    /// <summary>
     /// 状态 JSON 的字节数。它不查库，只算「这份状态序列化后多大」——
     /// 库里那行还有表头与索引开销，但诊断要的是「这个 Actor 背着多少」。
     /// </summary>
