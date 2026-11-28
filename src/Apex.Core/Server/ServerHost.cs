@@ -447,6 +447,48 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// </summary>
     public ServerServices Services { get; }
 
+    /// <summary>
+    /// 运行期换环：节点集合变了（扩容、缩容、下线）时调用，之后<strong>立刻</strong>按新环判归属。
+    /// <para>
+    /// 为什么需要它：环是在构造期按 <see cref="ServerOptions.ClusterNodes"/> 算死的，而那些名字来自
+    /// 编译期常量表。扩容一次就得重启所有节点——重启本身不贵，贵的是「重启窗口里两台机器都认为自己
+    /// 负责同一批玩家」，以及「新节点上线后没有人把老节点手上的玩家交出去」。
+    /// </para>
+    /// <para>
+    /// 换环不等于迁移：状态在共享库里，换环只是让新主人开始接、旧主人开始回
+    /// <see cref="ErrorCodes.WrongNode"/>。所以这条命令是安全的，而它省掉的是「全部重启」。
+    /// </para>
+    /// <para>
+    /// 拒绝空集合：空集合在本类里的语义是「没配置集群」（归属恒真）。用它表达「我们什么都不是」
+    /// 会让一台被踢出集群的节点把全部玩家都认成自己的——正是这个功能要防的事。
+    /// </para>
+    /// </summary>
+    /// <returns>节点集合是否真的变了（同一份集合重复下发返回 false）。</returns>
+    public bool UpdateCluster(IReadOnlyList<string> nodes)
+    {
+        ArgumentNullException.ThrowIfNull(nodes);
+        if (Ownership is not { } router)
+        {
+            Notice?.Invoke("[placement] 单节点部署没有环，忽略换环请求");
+            return false;
+        }
+
+        if (nodes.Count == 0)
+            throw new ArgumentException(
+                "空节点集合不能用来表示「本节点什么都不是」：空集合的语义是「没配置集群」，归属会恒为真，" +
+                "被踢出集群的节点会把全部玩家都认成自己的。要从环里摘掉本节点，就把集合设成剩下的节点。",
+                nameof(nodes));
+
+        if (!router.SetNodes(nodes))
+            return false;
+
+        var self = router.Self;
+        var owns = self is null || nodes.Contains(self, StringComparer.Ordinal);
+        Notice?.Invoke(
+            $"[placement] 环已更新：{string.Join(",", router.Nodes)}；本机「{self ?? "?"}」在环里：{(owns ? "是" : "否——本节点不再拥有任何玩家，请求会全部回 421")}");
+        return true;
+    }
+
     /// <summary>玩家归属判定；未配置 <see cref="ServerOptions.NodeId"/> 时为 null。</summary>
     public PlayerRouter? Ownership { get; }
 

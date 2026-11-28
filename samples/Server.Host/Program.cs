@@ -780,8 +780,11 @@ internal static class Program
             // 于是「同一个玩家可能被两台机器写」这条硬约束在实际部署中从来没有被这道闸拦住。
             // 现在名字来自 proto/topology.json 的生成物——配置写错在编译期就红，不是一个运行时开关。
             // 单节点不填：填了会让「未登记的 kind」从「不用管」变成「一律不归本地」。
-            NodeId = Topology.Nodes.Length > 1 ? Topology.LocalNode : null,
-            ClusterNodes = Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>(),
+            // 开了网格（--node）也算多节点：运行期的节点表可能比编译期常量表更长，而「环要不要参与」
+            // 不能由常量表单独决定——否则「先单节点上线、之后扩容」这件事根本没有入口，
+            // 只能改 proto/topology.json 重新编译所有节点。
+            NodeId = Topology.Nodes.Length > 1 || meshNodeName is not null ? Topology.LocalNode : null,
+            ClusterNodes = Topology.Nodes.Length > 1 || meshNodeName is not null ? Topology.Nodes : Array.Empty<string>(),
             OwnershipGuard = lease ?? testGuard,
             LoginClaims = loginClaims,
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
@@ -1096,6 +1099,34 @@ internal static class Program
                 // 于是生产里 /healthz 的跨服段永远是零、日志里一条断连都看不到。
                 server.MeshObservability = meshNode;
                 await meshNode.StartAsync().ConfigureAwait(false);
+
+                // 换环：节点表一变就按新环判归属。没有这一步，扩容/缩容只能靠重启所有节点才生效，
+                // 而重启窗口里「两台机器都认为自己负责同一批玩家」正是归属判定要防的事。
+                // 开机也同步一次——seed/peer 表可能与编译期常量表不同，那张常量表在运维换机器时是错的。
+                void SyncRing(int version)
+                {
+                    var names = meshNode.Membership.Nodes.ToArray();
+                    if (names.Length == 0)
+                    {
+                        Console.WriteLine($"[placement] 节点表 v{version} 是空的，保留原来那张环（空表不能当「本节点什么都不是」）");
+                        return;
+                    }
+
+                    // 表里没有本机时不自动摘自己：那会让这台机器把所有请求都回 421，
+                    // 而下发表漏写本机是常见的手滑，代价与收益完全不对称。要退役就手工摘。
+                    if (!names.Contains(self, StringComparer.Ordinal))
+                    {
+                        Console.WriteLine(
+                            $"[placement] 节点表 v{version} 里没有本机「{self}」（表：{string.Join(",", names)}），不自动换环；" +
+                            "要退役本节点就把它从 --peers/拓扑里去掉后重启，别指望这张表自动摘");
+                        return;
+                    }
+
+                    server.UpdateCluster(names);
+                }
+
+                meshNode.Membership.Changed += SyncRing;
+                SyncRing(meshNode.Membership.Version);
                 Console.WriteLine($"[mesh] 节点 {self} 监听 {meshNode.Port}，表内 {meshNode.Membership.Count} 个节点，master={meshMaster ?? "无"}");
 
                 if (meshMaster is { } master)

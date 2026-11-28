@@ -46,8 +46,20 @@ public sealed class PlayerRouter
         get { lock (_gate) return _hashes.Length; }
     }
 
-    /// <summary>重建环。节点集合变化时调用；同一集合重复调用是幂等的。</summary>
-    public void SetNodes(IEnumerable<string> nodes)
+    /// <summary>
+    /// 环变化时触发一次，参数是「改之前」与「改之后」的节点名（都已排序）。
+    /// <para>
+    /// 只有真的变了才触发：同一份集合重复下发（master 每次重连都会推一遍）不该产生事件，
+    /// 否则日志里会全是「环变了」而实际上什么都没变，真正的扩容就被埋掉了。
+    /// </para>
+    /// </summary>
+    public event Action<RingChange>? Changed;
+
+    /// <summary>
+    /// 重建环。节点集合变化时调用；同一集合重复调用是幂等的（返回 false 且不触发 <see cref="Changed"/>）。
+    /// <return>节点的集合是否真的变了。</return>
+    /// </summary>
+    public bool SetNodes(IEnumerable<string> nodes)
     {
         ArgumentNullException.ThrowIfNull(nodes);
         var list = nodes.Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.Ordinal)
@@ -63,13 +75,51 @@ public sealed class PlayerRouter
                 owners[index] = node;
                 index++;
             }
-        // 同一个哈希被两个虚拟节点撞上时排序不稳定会让归属随调用顺序漂移，按 (哈希, 节点名) 排序即可确定。
-        Array.Sort(hashes, owners, Comparer<uint>.Create((a, b) => a != b ? a.CompareTo(b) : 0));
+        // 同一个哈希被两个虚拟节点撞上时，Array.Sort 是**不稳定**排序：两次构建的顺序可能不同，
+        // 于是同一批节点在不同进程里算出不同的归属。原来注释说"按 (哈希, 节点名) 排序即可确定"，
+        // 而下面的比较器只比哈希——撞上时仍然是未定义顺序。这里真的比到节点名。
+        var order = new int[count];
+        for (var i = 0; i < count; i++) order[i] = i;
+        Array.Sort(order, (a, b) =>
+        {
+            var byHash = hashes[a].CompareTo(hashes[b]);
+            return byHash != 0 ? byHash : string.CompareOrdinal(owners[a], owners[b]);
+        });
+        var sortedHashes = new uint[count];
+        var sortedOwners = new string[count];
+        for (var i = 0; i < count; i++)
+        {
+            sortedHashes[i] = hashes[order[i]];
+            sortedOwners[i] = owners[order[i]];
+        }
+
+        RingChange? change = null;
         lock (_gate)
         {
+            if (!_nodes.SequenceEqual(list, StringComparer.Ordinal))
+                change = new RingChange(_nodes, list);
             _nodes = list;
-            _hashes = hashes;
-            _owners = owners;
+            _hashes = sortedHashes;
+            _owners = sortedOwners;
+        }
+
+        if (change is { } moved) Changed?.Invoke(moved);
+        return change is not null;
+    }
+
+    /// <summary>环的前后节点名（都按序），给日志与断言用。</summary>
+    public readonly record struct RingChange(IReadOnlyList<string> From, IReadOnlyList<string> To)
+    {
+        /// <summary>新增的节点。</summary>
+        public IEnumerable<string> Added
+        {
+            get { var before = From; return To.Where(n => !before.Contains(n, StringComparer.Ordinal)); }
+        }
+
+        /// <summary>被移除的节点。</summary>
+        public IEnumerable<string> Removed
+        {
+            get { var after = To; return From.Where(n => !after.Contains(n, StringComparer.Ordinal)); }
         }
     }
 
