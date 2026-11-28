@@ -794,12 +794,10 @@ internal static class Program
             // 开了网格（--node）也算多节点：运行期的节点表可能比编译期常量表更长，而「环要不要参与」
             // 不能由常量表单独决定——否则「先单节点上线、之后扩容」这件事根本没有入口，
             // 只能改 proto/topology.json 重新编译所有节点。
-            // 名字必须只有一套：环里的名字来自节点表（也就是 `--node`/`--peers` 的名字），
-            // 而那套名字和 proto/topology.json 的 node-1/node-2 是**两个命名空间**。
-            // 早先把 Self 钉在 Topology.LocalNode 上、环却用网格名，结果是一换环、
-            // 本机名字压根不在环里，全部玩家请求立刻回 421。开了网格就以网格名为准。
             // 名字必须只有一套：环里的名字来自节点表（`--node`/`--peers` 的名字），
             // Self 必须取同一个来源，否则「本机不在环里」→ 全部请求 421。
+            // kind 归属用的是另一套名字（proto/topology.json 的 node-1/node-2）：单节点拓扑下
+            // 那一层恒真，只在多节点拓扑下才要求两套名字一致（ActorPlacement 构造时校验）。
             NodeId = meshNodeName ?? (Topology.Nodes.Length > 1 ? Topology.LocalNode : null),
             // 网格开着时环的初值取 --peers 里的名字（不是空表）：监听一开始就可能收到请求，
             // 而「环还是空的」在本类里的语义是「归属恒真」——那正是扩容瞬间双写的来源。
@@ -1045,16 +1043,14 @@ internal static class Program
         // 的唯一症状是「所有玩家请求都收到 421」，而那看起来像客户端的问题。
         if (server.Ownership is { Self: { } ringSelf } ring)
         {
-            Console.WriteLine($"[placement] 环初值：{(ring.Nodes.Count > 0 ? string.Join(",", ring.Nodes) : "（空）")}"
-                              + (ring.Nodes.Count == 0
-                                  ? "；环是空的——这是「不判归属」的语义，全部玩家都由本进程处理"
-                                  : $"；本机「{ringSelf}」在环里：{(ring.Nodes.Contains(ringSelf, StringComparer.Ordinal) ? "是" : "否——本节点不拥有任何玩家，请求会全部回 421")}"));
+            Console.WriteLine($"[placement] 环初值：{string.Join(",", ring.Nodes)}"
+                              + $"；本机「{ringSelf}」在环里：{(ring.Nodes.Contains(ringSelf, StringComparer.Ordinal) ? "是" : "否——本节点不拥有任何玩家，请求会全部回 421")}");
         }
 
-        // --peers 的节点名（只要名字，不要地址）：环的初值用它们，和 later 的节点表同源。
+        // --peers 的节点名（只要名字，不要地址）：环的初值用它们，和之后同步的节点表同源。
         // --peers 允许只写对端（ParsePeers 会把本机补进去），所以这里也必须补：
-        // 少补一次，环初值就不含本机 → 启动窗口内所有玩家请求 421，而 mesh.sh 里
-        // 三个脚本都把本机写进了 --peers，测不出这个形态。
+        // 少补一次，环初值就不含本机 → 启动窗口内所有玩家请求 421。
+        // mesh.sh 的对端只写 master，正好覆盖这个形态；master 与 cluster-mesh.sh 都写了本机。
         static string[] PeerNamesOf(string? peers) => string.IsNullOrWhiteSpace(peers)
             ? []
             : peers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -1182,8 +1178,8 @@ internal static class Program
 
                     // 表里没有本机时不自动摘自己：那会让这台机器把所有请求都回 421，
                     // 而下发表漏写本机是常见的手滑，代价与收益完全不对称。要退役就手工摘。
-                    // 比较前 Trim：表里的名字来自别处（可能是手写的 --peers），而环会用 Trim 后的名字。
-                    // 不 Trim 就会「表里明明有本机、却被判成没有」→ 保留旧环 → 两台机器的环不同（实测过）。
+                    // 比较前 Trim：环在 SetNodes 里做规范化，这里的比较必须与它同源。
+                    // 不同源就会「表里明明有本机、却被判成没有」→ 保留旧环 → 两台机器的环不同（实测过）。
                     if (!names.Any(n => string.Equals(n.Trim(), self, StringComparison.Ordinal)))
                     {
                         Console.WriteLine(
@@ -1381,6 +1377,9 @@ internal static class Program
         };
         if (string.IsNullOrWhiteSpace(text)) return peers;
 
+        // 同名项只允许一种情况：重复本机名（本机条目在循环前已经兜底加过一次，脚本里也常把本机写进 --peers）。
+        // 其它重名会被后一条地址静默覆盖，而两条名字都进环——那正是「两台机器的环不一样」的来源。
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var entry in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             int eq = entry.IndexOf('=');
@@ -1389,7 +1388,16 @@ internal static class Program
                     $"--peers 的项要写成 名字=主机:端口：{entry}", nameof(text));
             // 名字在这里就 Trim：节点名会在环、节点表、日志、kind 归属里被 Ordinal 比较，
             // 上一层的空格漏进来，症状是「两台机器的环不一样」而两边都不报错（实测过）。
-            peers.Add(new KeyValuePair<string, EndpointAddress>(entry[..eq].Trim(), address));
+            string name = entry[..eq].Trim();
+            if (!seen.Add(name) && !string.Equals(name, self, StringComparison.Ordinal))
+                throw new ArgumentException(
+                    $"--peers 里节点名重复：{name}。同名两项会被后一条地址静默覆盖，而两条都进环，"
+                    + "那正是「两台机器的环不一样」的来源。",
+                    nameof(text));
+            // 本机条目的地址以监听器为准（上面那条），--peers 里再写一遍只用来占名字，不覆盖地址：
+            // 否则「我监听 0.0.0.0:7101、对外报 10.0.0.5:7101」会被一个手写地址默默改掉。
+            if (peers.Any(p => string.Equals(p.Key, name, StringComparison.Ordinal))) continue;
+            peers.Add(new KeyValuePair<string, EndpointAddress>(name, address));
         }
         return peers;
     }

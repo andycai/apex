@@ -733,7 +733,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         // 没有共享仓储就没有跨节点这回事：建 registry 只会让每次登录多一次存储往返。
         _claims = _options.LoginClaims is null
             ? null
-            : new LoginClaimRegistry(_options.LoginClaims, _options.NodeId ?? "unknown",
+            // 节点名与环同源规范化：这里 Trim 一次，占位记录里的节点名才不会和环里的名字分叉。
+            : new LoginClaimRegistry(_options.LoginClaims,
+                string.IsNullOrWhiteSpace(_options.NodeId) ? "unknown" : _options.NodeId.Trim(),
                 _options.Clock, message => Notice?.Invoke(message));
         Push = new PushGroups();
         BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
@@ -793,6 +795,14 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 $"NodeId「{self}」配了，但规范化之后没有任何节点名：空环的语义是「不判归属」，"
                 + "用它表达「本节点谁也不拥有」会让这台机器把所有玩家都认成自己的。要单节点就把它自己写进 ClusterNodes，"
                 + "要退役就别给 NodeId。", nameof(options));
+        // 反方向同样不许静默：给了环却说不出自己是谁 → PlayerRouter 的 Self 是 null，
+        // 而 IsOwnedHere 在 Self 为 null 时恒真。这条以前会撞上上面那条「不在 ClusterNodes 里」而报错，
+        // 规范化之后不再撞了（空白 NodeId 会被规范成 null），所以这里单独兜住。
+        if (self is null && cluster.Length > 0)
+            throw new ArgumentException(
+                "ClusterNodes 配了，但本机名（NodeId）是空的或只有空白：节点名不知道自己是哪一个，"
+                + "归属判定会退化成「全部玩家都归我」。要嘛补 NodeId，要嘛去掉 ClusterNodes 走单节点。",
+                nameof(options));
         _ownership = cluster.Length == 0 && self is null ? null : new PlayerRouter(cluster, self);
         Forwarder = _options.Forwarder;
         // 观测源优先用显式声明的那个；没声明时退回「转发表也实现了观测接口」的老路子。

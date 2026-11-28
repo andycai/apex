@@ -77,7 +77,7 @@ check "对端日志没有异常" "! grep -qE '\[error\]|Unhandled exception' '$L
 # 早先 Self 钉在 proto/topology.json 的 node-1，于是换环之后本机「不在环里」——
 # 而这台机器会因此把**全部**玩家请求回 421。这两条就是那个回归的钉子。
 check "master 在环里（名字同源）" "grep -q '本机「logic-a」在环里：是' '$LOG_A'"
-check "对端在环里（名字同源）" "grep -q '本机「logic-b」在环里：是' '$LOG_B'"
+check "对端在环里（名字同源）" "grep -q '\[placement\] 环初值：.*本机「logic-b」在环里：是' '$LOG_B'"
 
 echo "== kill 掉对端 =="
 kill -TERM "$PID_B" 2>/dev/null

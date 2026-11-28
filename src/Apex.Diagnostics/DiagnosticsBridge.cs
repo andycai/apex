@@ -29,6 +29,7 @@ public sealed class DiagnosticsBridge : IDisposable
     private long _budgetWindow;
     private int _budgetUsed;
     private int _suppressed;
+    private volatile bool _disposed;
 
     private DiagnosticsBridge(ServerHost server, ILogSink sink, int noticesPerSecond, IClock? clock)
     {
@@ -71,6 +72,8 @@ public sealed class DiagnosticsBridge : IDisposable
 
     private void WriteNotice(string message)
     {
+        // 关闭窗口里还在飞的那几条：计数已经不再有人读，写成下一行只会让日志看起来像没关干净。
+        if (_disposed) return;
         if (_noticesPerSecond <= 0)
         {
             _sink.Write(new LogEntry(LogLevel.Notice, "server", message));
@@ -117,12 +120,25 @@ public sealed class DiagnosticsBridge : IDisposable
         int pending;
         lock (_budgetGate)
         {
+            _disposed = true;
             pending = _suppressed;
             _suppressed = 0;
         }
+        // 关闭路径上唯一还允许发生的事就是把这行补写出去。sink 可能比 bridge 先关
+        // （宿主手工 Dispose 的顺序不归这里管），那一下的 ObjectDisposedException 会从
+        // using 作用域退出点冒出来，盖掉真正的停机原因——所以只在这一处吞掉它。
         if (pending > 0)
-            _sink.Write(new LogEntry(LogLevel.Notice, "server",
-                $"[notice] 关闭时另有 {pending} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
+        {
+            try
+            {
+                _sink.Write(new LogEntry(LogLevel.Notice, "server",
+                    $"[notice] 关闭时另有 {pending} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
+            }
+            catch (ObjectDisposedException)
+            {
+                // 尽力而为：出口已经关了，这行补不出去也不影响停机。
+            }
+        }
     }
 }
 

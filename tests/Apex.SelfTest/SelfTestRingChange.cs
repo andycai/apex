@@ -184,6 +184,21 @@ internal static class SelfTestRingChange
         try { host.UpdateCluster(["  ", "\t"]); }
         catch (ArgumentException ex) { blankRejected = ex.Message.Contains("空集合", StringComparison.Ordinal); }
         Check("[119] 只有空白项的集合也被拒绝（Count 不为 0，环却是空的）", blankRejected);
+
+        // 反方向：给了环却说不出自己是谁。规范化后 self 为 null，若还建 PlayerRouter，
+        // 它的 Self 就是 null，而 IsOwnedHere 在 Self 为 null 时恒真——整台机器把全部玩家认成自己的。
+        var namelessRejected = false;
+        try
+        {
+            await using var nameless = new ServerHost(new TcpServerTransport(IPAddress.Loopback, 0),
+                new ServerOptions { NodeId = "  ", ClusterNodes = ["node-a", "node-b"] });
+        }
+        catch (ArgumentException ex)
+        {
+            namelessRejected = ex.ParamName == "options"
+                && ex.Message.Contains("本机名", StringComparison.Ordinal);
+        }
+        Check("[119] 给了 ClusterNodes 却没有可用的 NodeId 时拒绝构造（否则归属恒真）", namelessRejected);
     }
 
     /// <summary>单节点部署没有环：换环请求是空操作，但要说出来（静默 no-op 会被当成生效）。</summary>
