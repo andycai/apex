@@ -878,7 +878,24 @@ internal static class Program
         else
         {
             var topology = new TopologyOwnership(Topology.LocalZone, Topology.ZoneOfKind, Topology.NodeOfKind);
-            placement = new ActorPlacement(topology, server.Ownership, localNode: Topology.LocalNode);
+            // 两个命名空间，别混：uid 环的名字来自网格（--node/--peers），kind 归属的名字来自
+            // proto/topology.json。单节点拓扑下 kind 层本来就恒真，所以网格名不必等于拓扑名；
+            // 多节点拓扑下它们必须是同一个名字（否则 kind 归属会指向一个不存在的「本机」）。
+            if (meshNodeName is not null && Topology.Nodes.Length > 1 && !string.Equals(meshNodeName, Topology.LocalNode, StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    $"--node「{meshNodeName}」与 proto/topology.json 的 local.node「{Topology.LocalNode}」不一致："
+                    + "多节点拓扑下两者必须是同一个名字，否则 kind 归属会指向一个不存在的节点。",
+                    nameof(args));
+            }
+
+            string? placementNode = meshNodeName is not null && Topology.Nodes.Length <= 1 ? null : Topology.LocalNode;
+            placement = new ActorPlacement(topology, server.Ownership, localNode: placementNode);
+            if (placementNode is null && meshNodeName is not null)
+            {
+                Console.WriteLine($"[placement] 网格名「{meshNodeName}」与拓扑名「{Topology.LocalNode}」不同："
+                                  + "uid 环用网格名，kind 归属按拓扑（单节点拓朴下两者等价，所以这里不做绑定）");
+            }
             // 把「本机负责哪些 kind」打出来。不打的话，漏登记一个 kind 的唯一症状是
             // 「那类东西的定时器永远不触发」，而那要等到有人问「我的邮件怎么没到」才被发现。
             // 用 placement 而不是 topology 分类：topology 只比 zone，同 zone 的另一个节点
@@ -1014,6 +1031,14 @@ internal static class Program
         // ④ 中间件 + 热更模块：生成器产出的显式模块实例列表，替代 Activator.CreateInstance
         server.Middlewares.Add(new LoggingMiddleware());
         server.HotReload.LoadModules(HotReloadModules.CreateAll(server.Services));
+
+        // 环的初值就是「这台机器眼中谁是主人」。不打出来的话，名字配错（本机不在环里）
+        // 的唯一症状是「所有玩家请求都收到 421」，而那看起来像客户端的问题。
+        if (server.Ownership is { Self: { } ringSelf } ring)
+        {
+            Console.WriteLine($"[placement] 环初值：{(ring.Nodes.Count > 0 ? string.Join(",", ring.Nodes) : "（空）")}"
+                              + $"；本机「{ringSelf}」在环里：{(ring.Nodes.Contains(ringSelf, StringComparer.Ordinal) ? "是" : "否——本节点不拥有任何玩家，请求会全部回 421")}");
+        }
 
         // --peers 的节点名（只要名字，不要地址）：环的初值用它们，和 later 的节点表同源。
         static string[] PeerNamesOf(string? peers) => string.IsNullOrWhiteSpace(peers)
