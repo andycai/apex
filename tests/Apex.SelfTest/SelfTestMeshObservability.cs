@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -38,10 +39,13 @@ internal static class SelfTestMeshObservability
 
         public int Subscribers { get; private set; }
 
+        /// <summary>被退订过几次（与 Subscribers 一起才能分辨「退订了」和「订阅了两个又退了一个」）。</summary>
+        public int Removed;
+
         public event Action<string, string>? LinkClosed
         {
             add { Subscribers++; _closed += value; }
-            remove { Subscribers--; _closed -= value; }
+            remove { Subscribers--; Removed++; _closed -= value; }
         }
 
         /// <summary>
@@ -103,15 +107,16 @@ internal static class SelfTestMeshObservability
 
         string health = HealthProbe.Json(counters, transport.BoundPort, draining: false);
         SelfTestSuite.Check("[117] /healthz 出现 meshHealth 段",
-            health.Contains("\"meshHealth\":{\"links\":3,\"closes\":9,\"frameRejects\":2,\"closeHandlerFaults\":1}",
+            health.Contains("\"meshHealth\":{\"links\":3,\"closes\":9,\"frameRejects\":2,\"closeHandlerFaults\":1,\"connectionRejects\":0}",
                 StringComparison.Ordinal), health);
 
         // 装了、但四个数还全零（刚启动、对端没连上来）——这一段必须出现，
         // 否则运维分不出「没装通道」与「装了但连不上」。
         string fresh = HealthProbe.Json(server.Snapshot() with
-        { MeshLinks = 0, MeshCloses = 0, MeshFrameRejects = 0, MeshCloseFaults = 0 }, transport.BoundPort, draining: false);
+        { MeshLinks = 0, MeshCloses = 0, MeshFrameRejects = 0, MeshCloseFaults = 0, MeshConnectionRejects = 0 },
+            transport.BoundPort, draining: false);
         SelfTestSuite.Check("[117] 装了但还没连上时 meshHealth 照样出现（四个 0）",
-            fresh.Contains("\"meshHealth\":{\"links\":0,\"closes\":0,\"frameRejects\":0,\"closeHandlerFaults\":0}",
+            fresh.Contains("\"meshHealth\":{\"links\":0,\"closes\":0,\"frameRejects\":0,\"closeHandlerFaults\":0,\"connectionRejects\":0}",
                 StringComparison.Ordinal), fresh);
 
         // 单服：一个字节都不许多（脚本按固定字段解析 /healthz）
@@ -134,13 +139,32 @@ internal static class SelfTestMeshObservability
         SelfTestSuite.Check("[117] 没装观测源时 apex_mesh_installed 是 0",
             PrometheusText.Write(report, counters with { MeshAttached = false })
                 .Contains("apex_mesh_installed 0", StringComparison.Ordinal));
-        SelfTestSuite.Check("[117] /metrics 的 JSON 形态不带跨服（它归 /healthz）",
-            !HealthProbe.MetricsJson(report).Contains("meshFrameRejects", StringComparison.Ordinal));
+        // 与 /healthz 同一口径：没装就一个跨服家族都不印，印 0 会让人去查「这些数是不是坏了」。
+        string noMesh = PrometheusText.Write(report, counters with { MeshAttached = false });
+        SelfTestSuite.Check("[117] 没装观测源时 /metrics 不出现跨服家族（只有 installed 这一行声明没装）",
+            !noMesh.Contains("apex_mesh_links", StringComparison.Ordinal)
+            && !noMesh.Contains("apex_mesh_closes_total", StringComparison.Ordinal)
+            && !noMesh.Contains("apex_mesh_connection_rejects_total", StringComparison.Ordinal),
+            noMesh);
+        SelfTestSuite.Check("[117] 装了就出现超限拒绝这个家族（本端坐满与对端发错分开报）",
+            text.Contains("apex_mesh_connection_rejects_total", StringComparison.Ordinal), text);
+        // 「MetricsJson 里没有 mesh」这条断言是**同义反复**：那个入口根本不接受 mesh 字段，
+        // 删掉实现它也不会红。换成有判别力的一条——加观测不许改动别的指标：
+        // 装与不装两种输入下，除了跨服那几个家族，文本逐行相同。
+        var withoutMesh = PrometheusText.Write(report, counters with { MeshAttached = false })
+            // 用 Contains 而不是 StartsWith：`# HELP apex_mesh_...` / `# TYPE apex_mesh_...`
+            // 这两行也属于跨服家族，只过滤值行会让两个数组差出 HELP/TYPE 的条数。
+            .Split('\n').Where(l => !l.Contains("apex_mesh_", StringComparison.Ordinal)).ToArray();
+        var withMesh = text.Split('\n').Where(l => !l.Contains("apex_mesh_", StringComparison.Ordinal)).ToArray();
+        SelfTestSuite.Check("[117] 加观测不改动其它任何指标（除 apex_mesh_* 外逐行相同）",
+            withoutMesh.Length == withMesh.Length && withoutMesh.SequenceEqual(withMesh),
+            $"{withoutMesh.Length} vs {withMesh.Length}");
 
         // ── ④ 换观测源：旧的不再被订阅，新的被订阅，同一个对象设两次不会投递两次 ──
         var second = new FakeMesh();
         server.MeshObservability = second;
         SelfTestSuite.CheckEq("[117] 换掉旧源后旧源不再有订阅者", mesh.Subscribers, 0);
+        SelfTestSuite.CheckEq("[117] 换源真的走了退订（不是靠订阅者自己消失）", mesh.Removed, 1);
         SelfTestSuite.CheckEq("[117] 新源有且只有一个订阅者", second.Subscribers, 1);
 
         long before = server.MeshClosesObserved;
@@ -163,6 +187,37 @@ internal static class SelfTestMeshObservability
         SelfTestSuite.Check("[117] 订阅者抛异常会进日志（不是静默吞掉）",
             notices.Exists(n => n.Contains("宿主订阅者处理「logic-d」断连时抛出异常", StringComparison.Ordinal)),
             string.Join(" | ", notices));
+
+        // ── ⑤b 连接数超上限：静默丢弃过是本次审查点名的 P1 —— 它必须是可数的 ──
+        var tightLines = new List<string>();
+        await using (var tight = new Apex.CrossServer.CrossServerNode(new Apex.CrossServer.CrossServerOptions
+        {
+            NodeId = "tight-node",
+            Secret = "observability-test-secret",
+            ListenAddress = IPAddress.Loopback,
+            MaxConnections = 1,
+            HandshakeTimeout = TimeSpan.FromSeconds(5),
+        }))
+        {
+            tight.Log = tightLines.Add;
+            await tight.StartAsync().ConfigureAwait(false);
+            // 占满那一个名额：连上就握手，握手成功即占位。
+            using var first = new TcpClient();
+            await first.ConnectAsync(IPAddress.Loopback, tight.Port).ConfigureAwait(false);
+            await Task.Delay(200).ConfigureAwait(false);
+            using var overflow = new TcpClient();
+            await overflow.ConnectAsync(IPAddress.Loopback, tight.Port).ConfigureAwait(false);
+            bool rejected = await WaitUntilAsync(() => tight.ConnectionRejects > 0, TimeSpan.FromSeconds(5));
+            SelfTestSuite.Check("[117] 超过 MaxConnections 的入站连接被计数（不是静默丢掉）", rejected,
+                $"connectionRejects={tight.ConnectionRejects} links={tight.LiveConnections}");
+            SelfTestSuite.Check("[117] 超限拒绝会进日志（运维要知道本端坐满了）",
+                tightLines.Exists(l => l.Contains("入站连接数已达上限", StringComparison.Ordinal)),
+                string.Join(" | ", tightLines));
+            var tightStats = ((IMeshObservability)tight).Snapshot();
+            SelfTestSuite.Check("[117] 超限拒绝进了快照的 connectionRejects，且与验签拒绝分开",
+                tightStats.ConnectionRejects > 0 && tightStats.FrameRejects == 0,
+                $"connectionRejects={tightStats.ConnectionRejects} frameRejects={tightStats.FrameRejects}");
+        }
 
         // ── ⑥ 真节点接真宿主：这才是生产里的形状 ──
         // 生产里 Forwarder 是 CrossServerForwarder（只包出站客户端），观测源是 CrossServerNode。

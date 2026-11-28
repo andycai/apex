@@ -18,8 +18,10 @@ Status: implemented
 2. 宿主上开**独立的装配口子** `ServerHost.MeshObservability` / `ServerOptions.MeshObservability`。
    这是第一版做错的地方：最初把订阅挂在 `Forwarder` 的 setter 上，而生产里
    `server.Forwarder = new CrossServerForwarder(meshClient, self)` 那个对象不实现观测接口，
-   入站一半的节点对象根本没被装上——自测绿色、生产零数据。为兼容既有合并实现，不显式给
-   `MeshObservability` 时仍退回「转发表也实现观测接口就用它」。
+   入站一半的节点对象根本没被装上——自测绿色、生产零数据。
+   第二版一度保留「不显式给 `MeshObservability` 时退回『转发表也实现观测接口就用它』」的回退，
+   后来删掉了：回退只让装配**看起来**完整，而那种合并实现只看得到出站那一半，
+   留着它等于给「我以为装上了」发一张许可证。
 3. `_closes` 在 `RaiseConnectionClosed` 里**先加再判订阅者**：没有订阅者时也计数，
    否则「没人订阅」与「没有断连」长得一样。
 4. `ServerCounters` 增加 `MeshAttached`，`/healthz` 的 `meshHealth` 段与 `[stats]` 的 mesh 字段
@@ -37,6 +39,16 @@ Status: implemented
 - **把 `meshHealth` 段做成恒在**：单服部署的 `/healthz` 体是脚本按固定字段解析的，恒在会让所有
   既有解析器多一个字段；用 `MeshAttached` 区分，两种部署各自稳定。
 - **两个计数合并成一个**：装配之前的关闭只有对端数得到，合并会掩盖装配顺序问题。
+
+## 口径边界
+
+- 四个数**只统计入站**：出站失败在 `ForwardFailed` 上，没有对端连过来时它们确实是 0。
+  不写清这一条，运维会把「0」读成「观测没工作」。
+- `MeshStats.ConnectionRejects`（连接数超 `MaxConnections`、本端静默拒连）与
+  `FrameRejects`（对端发的东西不对）分开计。前者漏计过一次：`OnConnected` 里直接 `Close()`
+  什么都不记，表现是「对端一直连不上、本端 links 满着、closes 不动」。
+- `/metrics` 里除 `apex_mesh_installed` 以外的跨服家族与 `/healthz` 的 `meshHealth` 同一口径：
+  只在装了观测源时出现。恒印 0 会制造「这些数是不是坏了」的疑问。
 
 ## 后果
 

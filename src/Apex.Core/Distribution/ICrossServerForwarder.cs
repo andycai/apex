@@ -20,11 +20,21 @@ public readonly record struct ForwardedReply(bool Ok, ReadOnlyMemory<byte> Paylo
 /// <see cref="CloseHandlerFaults"/> 非零说明日志链路本身有 bug（订阅者抛异常）。
 /// </para>
 /// </summary>
-/// <param name="Links">此刻已认证的入站连接数。</param>
+/// <param name="Links">此刻已**认证**的入站连接数（握手完成且发过至少一条验签通过的帧）。</param>
 /// <param name="FrameRejects">累计被拒的入站帧（验签失败 + 拆帧失败）。</param>
 /// <param name="Closes">累计关闭的连接数（无论有没有订阅者）。</param>
+/// <param name="ConnectionRejects">
+/// 因为连接数超过 <c>MaxConnections</c> 而被立刻关掉的入站连接数。
+/// 它与 <see cref="FrameRejects"/> 分开：那个是「对端发的东西不对」，这个是「本端坐满了」——
+/// 两种数的处置完全不同（前者怀疑攻击/密钥不一致，后者该扩容或查对端为什么重连不停）。
+/// </param>
 /// <param name="CloseHandlerFaults">订阅关闭事件的处理器自己抛出的异常数。</param>
-public readonly record struct MeshStats(int Links, long FrameRejects, long Closes, long CloseHandlerFaults)
+public readonly record struct MeshStats(
+    int Links,
+    long FrameRejects,
+    long Closes,
+    long CloseHandlerFaults,
+    long ConnectionRejects = 0)
 {
     /// <summary>全零快照：没有跨服通道时用它。</summary>
     public static MeshStats Empty => default;

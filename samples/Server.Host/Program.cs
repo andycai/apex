@@ -915,6 +915,14 @@ internal static class Program
             uid == DemoUids.Of("tom") ? new[] { DemoAuth.AdminPermission } : Array.Empty<string>();
 
         server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
+        // Notice 是「预期内的拒绝」通道（限速、被顶、跨服断连、重定向推送失败…）。它以前
+        // **一条都没有出口**：Error 接了 Console，Notice 全仓只有自测接。于是
+        // 「跨服链路断了会进日志」在自测里成立、在这条真实装配上不成立——B 用真 --serve
+        // 两节点装配跑出来的结论（links/closes 在 /healthz 上有数，日志零行）。
+        // 接 DiagnosticsBridge 而不是直接 `Notice += Console.WriteLine`：前者把两条通道
+        // 分别映射成 Error/Notice 级别，语义不会在转接时被抹平。
+        var logSink = new ConsoleLogSink(includeFields: false);
+        using var diagnostics = DiagnosticsBridge.Attach(server, logSink);
         if (server.Actors is not null)
         {
             server.Actors.ActorError += (id, ex) => Console.WriteLine($"[actor-error] {id}: {ex.Message}");

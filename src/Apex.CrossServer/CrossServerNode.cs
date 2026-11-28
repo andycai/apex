@@ -201,7 +201,8 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
         LiveConnections,
         FrameRejects,
         Interlocked.Read(ref _closes),
-        CloseHandlerFaults);
+        CloseHandlerFaults,
+        ConnectionRejects);
 
     /// <summary>当前已认证的连接数（用于「杀掉对端后本端连接确实清掉了」这类断言）。</summary>
     public int Port => _transport.BoundPort;
@@ -227,6 +228,12 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
     /// 两端密钥已经不一致，或者对端在发一段连帧头都不成立的字节。
     /// </summary>
     public long FrameRejects => Interlocked.Read(ref _frameRejects);
+
+    /// <summary>
+    /// 因为连接数超过 <c>MaxConnections</c> 而被立刻关掉的入站连接数。
+    /// 它和 <see cref="FrameRejects"/> 是两种病：一个是「对端发的东西不对」，一个是「本端坐满了」。
+    /// </summary>
+    public long ConnectionRejects => Interlocked.Read(ref _connectionRejects);
 
     /// <summary>
     /// 关闭事件出口。<see cref="ConnectionState.Close"/> 在传输回调里调用，
@@ -258,6 +265,7 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
 
     private long _closeHandlerFaults;
     private long _closes;
+    private long _connectionRejects;
 
     /// <summary>订阅 <see cref="ConnectionClosed"/> 的处理器自己抛出的异常数（>0 说明日志链路有 bug）。</summary>
     public long CloseHandlerFaults => Interlocked.Read(ref _closeHandlerFaults);
@@ -363,6 +371,12 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
         {
             if (_node._connections.Count >= _node._options.MaxConnections)
             {
+                // 静默丢弃过的连接等于「本端坐满了却没有任何人知道」：对端只能看到一条
+                // 连结上就断的链路，而运维在 /healthz 上看到 links 还是满的、closes 也不动。
+                Interlocked.Increment(ref _node._connectionRejects);
+                _node.Log?.Invoke(
+                    $"[mesh] 入站连接数已达上限 {_node._options.MaxConnections}，拒绝了一条新连接" +
+                    "（要么扩容，要么查对端为什么一直在重连）");
                 connection.Close();
                 return;
             }

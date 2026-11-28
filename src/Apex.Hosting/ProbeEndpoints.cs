@@ -354,6 +354,7 @@ public static class HealthProbe
               .Append(",\"closes\":").Append(c.MeshCloses)
               .Append(",\"frameRejects\":").Append(c.MeshFrameRejects)
               .Append(",\"closeHandlerFaults\":").Append(c.MeshCloseFaults)
+              .Append(",\"connectionRejects\":").Append(c.MeshConnectionRejects)
               .Append('}');
         }
         sb.Append('}');
@@ -484,7 +485,12 @@ public static class StatsReporter
         // 只挂在 /healthz 上等于没有）。
         if (c.MeshAttached)
         {
-            line += $" meshLinks={c.MeshLinks} meshCloses={c.MeshCloses} meshRejects={c.MeshFrameRejects}"
+            // 字段名与 /healthz 对齐（同一个数在两个地方叫两个名字，排障时最费时间的
+            // 就是确认"这两个是不是同一个东西"）。超限拒绝与验签拒绝分开印：
+            // 前者是"本端坐满了"，后者是"对端发的东西不对"，处置完全不同。
+            line += $" meshLinks={c.MeshLinks} meshCloses={c.MeshCloses}"
+                    + $" meshFrameRejects={c.MeshFrameRejects}"
+                    + (c.MeshConnectionRejects != 0 ? $" meshConnectionRejects={c.MeshConnectionRejects}" : string.Empty)
                     + (c.MeshCloseFaults != 0 ? $" meshCloseFaults={c.MeshCloseFaults}" : string.Empty);
         }
         // 不传指标就不加字段：老调用方看到的行与以前逐字相同。

@@ -56,17 +56,24 @@ public static class PrometheusText
             // 转发的两个数必须成对出现：只有失败数时，分不清「没配转发」和「配了但全失败」。
             Counter(sb, "apex_request_forwarded_total", "成功转给 owner 节点的请求", c.Forwarded);
             Counter(sb, "apex_request_forward_failed_total", "转发失败的请求（客户端收到 503）", c.ForwardFailed);
-            // 跨服通道：frameRejects 非 0 是安全信号（有人能往链路写字节 / 两端密钥不一致），
-            // closes 与 links 对照才知道「对端是不是一直在闪断」。
-            Gauge(sb, "apex_mesh_links", "当前已认证的跨服链路数", c.MeshLinks);
-            Counter(sb, "apex_mesh_closes_total", "累计关闭的跨服链路数", c.MeshCloses);
-            Counter(sb, "apex_mesh_frame_rejects_total",
-                "累计被拒的跨服入站帧（验签或拆帧失败；正常恒为 0）", c.MeshFrameRejects);
-            Counter(sb, "apex_mesh_close_handler_faults_total",
-                "跨服关闭事件的订阅者自己抛出的异常数", c.MeshCloseFaults);
             Counter(sb, "apex_protocol_rejected_total", "协议版本不足被拒的请求（426）", c.ProtocolRejected);
-            // 0/1 的 gauge：四个跨服数全为 0 时，只能靠它区分「没装通道」与「装了但没连上」。
+            // 0/1 的 gauge 恒在：四个跨服数全为 0 时，只能靠它区分「没装通道」与「装了但没连上」。
             Gauge(sb, "apex_mesh_installed", "宿主是否装了跨服观测源（1=装了）", c.MeshAttached ? 1 : 0);
+            // 其余四个只在真装了观测源时才出现——与 /healthz 的 meshHealth 段同一口径。
+            // 恒印成 0 的家族在单服部署里只会制造「这些数是不是坏了」的疑问。
+            // 口径要说全：这四个数**只统计入站那一半**（对端发进来的连接与帧）。出站调用失败
+            // 由 apex_request_forward_failed_total 记录；没有对端连过来时它们确实是 0。
+            if (c.MeshAttached)
+            {
+                Gauge(sb, "apex_mesh_links", "当前已认证的跨服入站链路数", c.MeshLinks);
+                Counter(sb, "apex_mesh_closes_total", "累计关闭的跨服入站链路数", c.MeshCloses);
+                Counter(sb, "apex_mesh_frame_rejects_total",
+                    "累计被拒的跨服入站帧（验签或拆帧失败；正常恒为 0）", c.MeshFrameRejects);
+                Counter(sb, "apex_mesh_connection_rejects_total",
+                    "因超过 MaxConnections 被立刻关掉的跨服入站连接数（本端坐满了）", c.MeshConnectionRejects);
+                Counter(sb, "apex_mesh_close_handler_faults_total",
+                    "跨服关闭事件的订阅者自己抛出的异常数", c.MeshCloseFaults);
+            }
         }
 
         Gauge(sb, "apex_rpc_in_flight", "当前在途的 RPC 数（出站）", report.InFlightRpc);

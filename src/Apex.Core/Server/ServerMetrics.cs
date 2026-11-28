@@ -48,6 +48,7 @@ public sealed record ServerCounters(
     long MeshFrameRejects = 0,
     /// <summary>订阅跨服关闭事件的处理器自己抛出的异常数（非零说明日志链路有 bug）。</summary>
     long MeshCloseFaults = 0,
+    long MeshConnectionRejects = 0,
     /// <summary>
     /// 宿主到底装没装跨服观测源。
     /// <para>

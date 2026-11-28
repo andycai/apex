@@ -502,6 +502,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private void OnMeshLinkClosed(string remoteNode, string reason)
     {
         var peer = string.IsNullOrEmpty(remoteNode) ? "（未报名的对端）" : remoteNode;
+        // 已释放的宿主不再产出日志与事件：那之后没有任何东西会消费它们，
+        // 而订阅者集合可能已经销毁——往里投递只会在别人的收尾流程里炸一下。
+        if (Volatile.Read(ref _disposed)) return;
         Notice?.Invoke($"[mesh] 与节点「{peer}」的链路关闭：{reason}");
         Interlocked.Increment(ref _meshClosesObserved);
         try
@@ -552,6 +555,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             MeshCloses = m.Closes,
             MeshFrameRejects = m.FrameRejects,
             MeshCloseFaults = m.CloseHandlerFaults,
+            MeshConnectionRejects = m.ConnectionRejects,
         };
     }
 
@@ -732,7 +736,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         _ownership = cluster.Count == 0 && _options.NodeId is null ? null : new PlayerRouter(cluster, _options.NodeId);
         Forwarder = _options.Forwarder;
         // 观测源优先用显式声明的那个；没声明时退回「转发表也实现了观测接口」的老路子。
-        MeshObservability = _options.MeshObservability ?? _options.Forwarder as Apex.Distribution.IMeshObservability;
+        // 不回退到「转发表也实现观测接口」：那种合并实现只看得到出站那一半
+        // （入站连接、验签拒绝、连接数都在节点对象上），而它会让装配看起来是完整的。
+        MeshObservability = _options.MeshObservability;
         Ownership = _ownership;
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
