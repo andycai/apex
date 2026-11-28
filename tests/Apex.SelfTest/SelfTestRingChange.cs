@@ -172,6 +172,13 @@ internal static class SelfTestRingChange
         catch (ArgumentException ex) { emptyRejected = ex.Message.Contains("空集合", StringComparison.Ordinal); }
         Check("[119] 空集合被拒绝（否则被踢出集群的节点会把所有玩家认成自己的）", emptyRejected);
 
+        // NodeId 只有空白 + 空集群：判空若用原始值，会得到「Ownership 非空 + 环空 + Self 非空」，
+        // 而空环的语义是归属恒真。这条在构造期就该炸，而不是等第一帧请求进来才发现。
+        await using var blankSelf = new ServerHost(new TcpServerTransport(IPAddress.Loopback, 0),
+            new ServerOptions { NodeId = "  " });
+        Check("[119] 只有空白的 NodeId 被当成「没有名字」，不留下「有 Self 但环是空的」这种 fail-open",
+            blankSelf.Ownership is null);
+
         // 只有空白项的集合 Count 不为 0、但规范化之后是空环——同一个 fail-open，走另一条路进来。
         var blankRejected = false;
         try { host.UpdateCluster(["  ", "\t"]); }

@@ -35,9 +35,14 @@ public sealed class PlayerRouter
     /// <summary>本节点名；null 表示不判归属。</summary>
     public string? Self { get; }
 
+    /// <summary>
+    /// 当前环里的节点名（已排序）。
+    /// 返回副本：调用方一旦强转回 <c>string[]</c> 就能改坏环名视图，
+    /// 而那会让「日志里的环」与「判定用的环」不是同一个东西。
+    /// </summary>
     public IReadOnlyList<string> Nodes
     {
-        get { lock (_gate) return _nodes; }
+        get { lock (_gate) return (string[])_nodes.Clone(); }
     }
 
     /// <summary>当前环的大小（虚拟节点数）。诊断用。</summary>

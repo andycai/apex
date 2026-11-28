@@ -37,7 +37,7 @@ DLL=samples/Server.Host/bin/Debug/net8.0/Server.Host.dll
 echo "== 起对端（logic-b）=="
 HEALTHZ_PORT=17312 dotnet "$DLL" --serve --port "$PORT_B" \
   --node logic-b --secret "$SECRET" --node-port "$NODE_B_PORT" \
-  --peers "$PEERS" >"$LOG_B" 2>&1 &
+  --peers "logic-a=127.0.0.1:$NODE_A_PORT" >"$LOG_B" 2>&1 &
 PID_B=$!
 
 

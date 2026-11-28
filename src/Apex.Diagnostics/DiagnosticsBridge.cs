@@ -50,7 +50,9 @@ public sealed class DiagnosticsBridge : IDisposable
     /// 而 sink 里通常有一把锁——它会把整台机器的日志一起拖慢，症状是"服务变慢了但 CPU 不高"。
     /// </para>
     /// <para>
-    /// 超出预算的部分不静默丢弃：每秒补一行「已省略 N 行」，否则"日志看着正常"本身就是误导。
+    /// 超出预算的部分不静默丢弃：**下一条 notice 到来时**补一行「另有 N 条…被省略」，
+    /// 关闭时把还没报的补出来。承诺要说准：notice 洪峰结束后如果一条都不再来，
+    /// 那个计数要等到下一次 notice 或进程退出才出现——所以两处都要有。
     /// </para>
     /// </param>
     /// <param name="clock">
@@ -111,6 +113,16 @@ public sealed class DiagnosticsBridge : IDisposable
     {
         _server.Error -= _onError;
         _server.Notice -= _onNotice;
+        // 洪峰末尾那几条不能等到「下一条 notice」——它可能永远不来（进程正退出）。
+        int pending;
+        lock (_budgetGate)
+        {
+            pending = _suppressed;
+            _suppressed = 0;
+        }
+        if (pending > 0)
+            _sink.Write(new LogEntry(LogLevel.Notice, "server",
+                $"[notice] 关闭时另有 {pending} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
     }
 }
 

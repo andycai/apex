@@ -775,12 +775,25 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         Router = new MessageRouter();
         Broadcaster = new PushBroadcaster(Push, Serializers, _options.MaxFrameSize);
         // 只给 NodeId 时就当单节点集群：否则「配了本节点名却什么都没配」会被静默当成不判归属。
-        var cluster = _options.ClusterNodes.Count > 0
-            ? _options.ClusterNodes
-            : _options.NodeId is null ? Array.Empty<string>() : new[] { _options.NodeId };
-        if (_options.NodeId is not null && cluster.Count > 0 && !cluster.Contains(_options.NodeId, StringComparer.Ordinal))
-            throw new ArgumentException($"NodeId「{_options.NodeId}」不在 ClusterNodes 里", nameof(options));
-        _ownership = cluster.Count == 0 && _options.NodeId is null ? null : new PlayerRouter(cluster, _options.NodeId);
+        // 规范化**先于**「要不要判归属」这个决定：PlayerRouter 建环时会 Trim 并丢掉空白项，
+        // 若这里用原始值判空，`NodeId = "  "` 会得到「Ownership 非空 + 环空 + Self 非空」，
+        // 而空环的语义是「归属恒真」——一次配置手滑就把闸门变成 fail-open。
+        var cluster = (_options.ClusterNodes.Count > 0
+                ? _options.ClusterNodes
+                : _options.NodeId is null ? Array.Empty<string>() : new[] { _options.NodeId })
+            .Select(n => n?.Trim() ?? string.Empty)
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        string? self = string.IsNullOrWhiteSpace(_options.NodeId) ? null : _options.NodeId.Trim();
+        if (self is not null && cluster.Length > 0 && !cluster.Contains(self, StringComparer.Ordinal))
+            throw new ArgumentException($"NodeId「{self}」不在 ClusterNodes 里", nameof(options));
+        if (self is not null && cluster.Length == 0)
+            throw new ArgumentException(
+                $"NodeId「{self}」配了，但规范化之后没有任何节点名：空环的语义是「不判归属」，"
+                + "用它表达「本节点谁也不拥有」会让这台机器把所有玩家都认成自己的。要单节点就把它自己写进 ClusterNodes，"
+                + "要退役就别给 NodeId。", nameof(options));
+        _ownership = cluster.Length == 0 && self is null ? null : new PlayerRouter(cluster, self);
         Forwarder = _options.Forwarder;
         // 观测源优先用显式声明的那个；没声明时退回「转发表也实现了观测接口」的老路子。
         // 不回退到「转发表也实现观测接口」：那种合并实现只看得到出站那一半

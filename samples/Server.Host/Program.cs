@@ -225,7 +225,14 @@ internal static class Program
                 bindAddress = parsed;
             }
             if (args[i] == "--port") bindPort = Number(name: "--port", text: args[i + 1]);
-            if (args[i] == "--node") meshNodeName = args[i + 1];
+            if (args[i] == "--node")
+            {
+                // 空/全空白的节点名会让环变成「有 Self 但没节点」——那是归属恒真（fail-open）。
+                // 现在这条只是恰好被跨服层的 NodeId 断言挡住，而那是一条无关的断言。
+                meshNodeName = args[i + 1].Trim();
+                if (meshNodeName.Length == 0)
+                    throw new ArgumentException("--node 不能为空或全空白：它是本机的名字，环与 kind 归属都拿它对外比较。", nameof(args));
+            }
             if (args[i] == "--node-allow-plaintext") meshAllowPlaintext = true;
             if (args[i] == "--no-mesh-forward") noMeshForward = true;
             if (args[i] == "--node-listen")
@@ -797,7 +804,9 @@ internal static class Program
             // 网格开着时环的初值取 --peers 里的名字（不是空表）：监听一开始就可能收到请求，
             // 而「环还是空的」在本类里的语义是「归属恒真」——那正是扩容瞬间双写的来源。
             // 之后由 SyncRing 跟着节点表换，这里的初值只负责「第一帧进来时不 fail-open」。
-            ClusterNodes = meshNodeName is not null ? PeerNamesOf(meshPeers) : (Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>()),
+            ClusterNodes = meshNodeName is not null
+                ? PeerNamesOf(meshPeers).Append(meshNodeName).Distinct(StringComparer.Ordinal).ToArray()
+                : (Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>()),
             OwnershipGuard = lease ?? testGuard,
             LoginClaims = loginClaims,
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
@@ -881,7 +890,7 @@ internal static class Program
             // 两个命名空间，别混：uid 环的名字来自网格（--node/--peers），kind 归属的名字来自
             // proto/topology.json。单节点拓扑下 kind 层本来就恒真，所以网格名不必等于拓扑名；
             // 多节点拓扑下它们必须是同一个名字（否则 kind 归属会指向一个不存在的「本机」）。
-            if (meshNodeName is not null && Topology.Nodes.Length > 1 && !string.Equals(meshNodeName, Topology.LocalNode, StringComparison.Ordinal))
+            if (meshNodeName is not null && Topology.Nodes.Length > 1 && !string.Equals(meshNodeName.Trim(), Topology.LocalNode, StringComparison.Ordinal))
             {
                 throw new ArgumentException(
                     $"--node「{meshNodeName}」与 proto/topology.json 的 local.node「{Topology.LocalNode}」不一致："
@@ -891,7 +900,7 @@ internal static class Program
 
             string? placementNode = meshNodeName is not null && Topology.Nodes.Length <= 1 ? null : Topology.LocalNode;
             placement = new ActorPlacement(topology, server.Ownership, localNode: placementNode);
-            if (placementNode is null && meshNodeName is not null)
+            if (placementNode is null && meshNodeName is not null && !string.Equals(meshNodeName.Trim(), Topology.LocalNode, StringComparison.Ordinal))
             {
                 Console.WriteLine($"[placement] 网格名「{meshNodeName}」与拓扑名「{Topology.LocalNode}」不同："
                                   + "uid 环用网格名，kind 归属按拓扑（单节点拓朴下两者等价，所以这里不做绑定）");
@@ -1037,10 +1046,15 @@ internal static class Program
         if (server.Ownership is { Self: { } ringSelf } ring)
         {
             Console.WriteLine($"[placement] 环初值：{(ring.Nodes.Count > 0 ? string.Join(",", ring.Nodes) : "（空）")}"
-                              + $"；本机「{ringSelf}」在环里：{(ring.Nodes.Contains(ringSelf, StringComparer.Ordinal) ? "是" : "否——本节点不拥有任何玩家，请求会全部回 421")}");
+                              + (ring.Nodes.Count == 0
+                                  ? "；环是空的——这是「不判归属」的语义，全部玩家都由本进程处理"
+                                  : $"；本机「{ringSelf}」在环里：{(ring.Nodes.Contains(ringSelf, StringComparer.Ordinal) ? "是" : "否——本节点不拥有任何玩家，请求会全部回 421")}"));
         }
 
         // --peers 的节点名（只要名字，不要地址）：环的初值用它们，和 later 的节点表同源。
+        // --peers 允许只写对端（ParsePeers 会把本机补进去），所以这里也必须补：
+        // 少补一次，环初值就不含本机 → 启动窗口内所有玩家请求 421，而 mesh.sh 里
+        // 三个脚本都把本机写进了 --peers，测不出这个形态。
         static string[] PeerNamesOf(string? peers) => string.IsNullOrWhiteSpace(peers)
             ? []
             : peers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -1168,7 +1182,9 @@ internal static class Program
 
                     // 表里没有本机时不自动摘自己：那会让这台机器把所有请求都回 421，
                     // 而下发表漏写本机是常见的手滑，代价与收益完全不对称。要退役就手工摘。
-                    if (!names.Contains(self, StringComparer.Ordinal))
+                    // 比较前 Trim：表里的名字来自别处（可能是手写的 --peers），而环会用 Trim 后的名字。
+                    // 不 Trim 就会「表里明明有本机、却被判成没有」→ 保留旧环 → 两台机器的环不同（实测过）。
+                    if (!names.Any(n => string.Equals(n.Trim(), self, StringComparison.Ordinal)))
                     {
                         Console.WriteLine(
                             $"[placement] 节点表 v{version} 里没有本机「{self}」（表：{string.Join(",", names)}），不自动换环；" +
@@ -1371,7 +1387,9 @@ internal static class Program
             if (eq <= 0 || !EndpointAddress.TryParse(entry[(eq + 1)..], out var address) || !address.IsValid)
                 throw new ArgumentException(
                     $"--peers 的项要写成 名字=主机:端口：{entry}", nameof(text));
-            peers.Add(new KeyValuePair<string, EndpointAddress>(entry[..eq], address));
+            // 名字在这里就 Trim：节点名会在环、节点表、日志、kind 归属里被 Ordinal 比较，
+            // 上一层的空格漏进来，症状是「两台机器的环不一样」而两边都不报错（实测过）。
+            peers.Add(new KeyValuePair<string, EndpointAddress>(entry[..eq].Trim(), address));
         }
         return peers;
     }
