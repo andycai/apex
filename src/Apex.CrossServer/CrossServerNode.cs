@@ -114,7 +114,7 @@ public delegate ValueTask<byte[]?> CrossServerHandler(CrossServerCall call, Canc
 /// 一旦它开始写玩家状态，「谁是唯一写者」这条线就断了，后面所有的幂等与版本号都失去意义。
 /// </para>
 /// </summary>
-public sealed class CrossServerNode : IAsyncDisposable
+public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
 {
     private readonly CrossServerOptions _options;
     private readonly TcpServerTransport _transport;
@@ -187,6 +187,22 @@ public sealed class CrossServerNode : IAsyncDisposable
     /// </summary>
     public event Action<string, string>? ConnectionClosed;
 
+    /// <summary>与 <see cref="ConnectionClosed"/> 是同一个事件：<see cref="IMeshObservability"/> 的入口。</summary>
+    event Action<string, string>? IMeshObservability.LinkClosed
+    {
+        add => ConnectionClosed += value;
+        remove => ConnectionClosed -= value;
+    }
+
+    /// <summary>
+    /// 快照。四个数各自读，不是同一瞬间的原子切片——但每个数本身都准。
+    /// </summary>
+    public MeshStats Snapshot() => new(
+        LiveConnections,
+        FrameRejects,
+        Interlocked.Read(ref _closes),
+        CloseHandlerFaults);
+
     /// <summary>当前已认证的连接数（用于「杀掉对端后本端连接确实清掉了」这类断言）。</summary>
     public int Port => _transport.BoundPort;
 
@@ -218,6 +234,9 @@ public sealed class CrossServerNode : IAsyncDisposable
     /// </summary>
     private void RaiseConnectionClosed(ConnectionState state, string reason)
     {
+        // 先计数再判订阅者：没有订阅者的关闭也是关闭。顺序反过来的话，
+        // 「没人订阅」和「没有断连」在快照里长得一模一样。
+        Interlocked.Increment(ref _closes);
         var handler = ConnectionClosed;
         if (handler is null) return;
         // 逐个订阅者调用：多播委托整体 try 的话，第一个订阅者抛异常，后面所有订阅者
@@ -238,6 +257,7 @@ public sealed class CrossServerNode : IAsyncDisposable
     }
 
     private long _closeHandlerFaults;
+    private long _closes;
 
     /// <summary>订阅 <see cref="ConnectionClosed"/> 的处理器自己抛出的异常数（>0 说明日志链路有 bug）。</summary>
     public long CloseHandlerFaults => Interlocked.Read(ref _closeHandlerFaults);

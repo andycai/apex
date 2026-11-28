@@ -13,6 +13,44 @@ public readonly record struct ForwardedReply(bool Ok, ReadOnlyMemory<byte> Paylo
 }
 
 /// <summary>
+/// 跨服通道某一刻的健康快照。
+/// <para>
+/// <see cref="FrameRejects"/> 是<b>安全信号</b>：正常情况下恒为 0，非零意味着有人能往这条
+/// 链路上写字节、两端密钥已经不一致，或者对端在发连帧头都不成立的字节。
+/// <see cref="CloseHandlerFaults"/> 非零说明日志链路本身有 bug（订阅者抛异常）。
+/// </para>
+/// </summary>
+/// <param name="Links">此刻已认证的入站连接数。</param>
+/// <param name="FrameRejects">累计被拒的入站帧（验签失败 + 拆帧失败）。</param>
+/// <param name="Closes">累计关闭的连接数（无论有没有订阅者）。</param>
+/// <param name="CloseHandlerFaults">订阅关闭事件的处理器自己抛出的异常数。</param>
+public readonly record struct MeshStats(int Links, long FrameRejects, long Closes, long CloseHandlerFaults)
+{
+    /// <summary>全零快照：没有跨服通道时用它。</summary>
+    public static MeshStats Empty => default;
+}
+
+/// <summary>
+/// 会主动报告「链路什么时候断了」的转发器。
+/// <para>
+/// 不塞进 <see cref="ICrossServerForwarder"/>：单节点与测试桩没有链路，逼它们实现一组
+/// 永远返回 0 的成员，只会让「实现了这个接口」不再等于「真的有观测」。
+/// </para>
+/// <para>
+/// 事件而不是日志行：这一层不知道宿主怎么记录。但一定要有人记录——
+/// 「对端说连不上，本端一点动静都没有」是跨服排障里最常见的僵局。
+/// </para>
+/// </summary>
+public interface IMeshObservability
+{
+    /// <summary>某条连接被关闭：<c>(对端自报的节点名, 原因)</c>。握手前进来的连接节点名可能为空。</summary>
+    event Action<string, string>? LinkClosed;
+
+    /// <summary>读一次快照。只读：观测不是控制面。</summary>
+    MeshStats Snapshot();
+}
+
+/// <summary>
 /// 把一条“本节点不负责”的请求转给它的 owner 节点。
 ///
 /// <para>

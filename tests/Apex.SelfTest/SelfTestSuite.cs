@@ -839,6 +839,7 @@ public static partial class SelfTestSuite
         await SelfTestLease.RunAsync(clientTransport);
         await SelfTestLoginClaims.RunAsync();
         await SelfTestRedirect.RunAsync();
+        await SelfTestMeshObservability.RunAsync();
         await SelfTestFencing.RunAsync();
         await SelfTestClusterBackup.RunAsync();
         await DeviceKickAsync();

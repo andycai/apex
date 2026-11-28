@@ -369,6 +369,22 @@ APEX_MONGO='mongodb://127.0.0.1:27017' ./scripts/backup-cluster.sh /backup/2026-
 没有「备份期间不许写」的一致性快照——导出是逐集合读游标，跨集合的时序不一致仍然存在，
 要真一致得先排空流量或对副本集用 `--oplog`。
 
+### 跨服通道的健康：框架自己盯着
+
+`CrossServerNode` 一直暴露 `ConnectionClosed` / `FrameRejects` / `LiveConnections`，
+但过去宿主一条都没订阅——「对端说连不上，本端一点动静都没有」是跨服排障里最常见的僵局。
+现在装上转发表（实现 `IMeshObservability` 的那种）时，框架自己做这件事：
+
+| 数 | 在哪看 | 什么时候该紧张 |
+| --- | --- | --- |
+| `meshLinks` | `/healthz` 的 `meshHealth.links`、`[stats]` 行、`apex_mesh_links` | 期望的连接数掉了 |
+| `meshCloses` | 同上 | 与 `meshLinks` 对照才知道是不是一直在闪断 |
+| `meshRejects` | `frameRejects` / `apex_mesh_frame_rejects_total` | **非 0 就是安全信号**：有人能往这条链路写字节，或两端密钥已经不一致 |
+| `meshCloseFaults` | `closeHandlerFaults` | 非 0 说明日志链路自己有 bug |
+
+链路关闭还会以 `[mesh] 与节点「{对端}」的链路关闭：{原因}` 进日志，并触发 `ServerHost.MeshLinkClosed`
+让宿主挂业务反应。单服部署（没装转发表）时这几处一个字节都不变。
+
 ## 多实例部署（当前不支持）
 
 单个进程是**硬前提**，不是「暂时够用」。跨过它的东西不是一件事，是三件，而且只有第一件有明显的报错：

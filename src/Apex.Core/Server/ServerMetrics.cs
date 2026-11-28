@@ -36,7 +36,18 @@ public sealed record ServerCounters(
     /// <summary>成功转给 owner 节点的请求数（本节点不负责该玩家）。</summary>
     long Forwarded = 0,
     /// <summary>转发失败的请求数；与 <see cref="Forwarded"/> 对照才知道转发链路是否可用。</summary>
-    long ForwardFailed = 0)
+    long ForwardFailed = 0,
+    /// <summary>跨服通道此刻已认证的连接数；没有跨服通道时恒为 0。</summary>
+    int MeshLinks = 0,
+    /// <summary>累计关闭的跨服连接数（含没有订阅者时的关闭）。</summary>
+    long MeshCloses = 0,
+    /// <summary>
+    /// 累计被拒的跨服入站帧（验签失败 + 拆帧失败）。<b>安全信号</b>：正常恒为 0，
+    /// 非零意味着有人能往这条链路写字节，或两端密钥已经不一致。
+    /// </summary>
+    long MeshFrameRejects = 0,
+    /// <summary>订阅跨服关闭事件的处理器自己抛出的异常数（非零说明日志链路有 bug）。</summary>
+    long MeshCloseFaults = 0)
 {
     /// <summary>全零快照，给「还没启动」或测试用。</summary>
     public static ServerCounters Empty { get; } = new(0, 0, 0, 0, 0, 0);

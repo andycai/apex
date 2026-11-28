@@ -394,6 +394,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private readonly RequestDeduplicator? _dedupe;
     private readonly PlayerRouter? _ownership;
     private Apex.Distribution.ICrossServerForwarder? _forwarder;
+    private Apex.Distribution.IMeshObservability? _mesh;
 
     /// <summary>当前生效的配置。handler 要取时钟与会话票有效期时只能从这里读。</summary>
     public ServerOptions Options => _options;
@@ -442,14 +443,74 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     public Apex.Distribution.ICrossServerForwarder? Forwarder
     {
         get => Volatile.Read(ref _forwarder);
-        set => Volatile.Write(ref _forwarder, value);
+        set
+        {
+            var previous = Interlocked.Exchange(ref _forwarder, value);
+            AttachMesh(previous as Apex.Distribution.IMeshObservability,
+                value as Apex.Distribution.IMeshObservability);
+        }
     }
+
+    /// <summary>
+    /// 换观测对象：先退订旧的再订阅新的，同一个对象重复设置不重复订阅
+    /// （重复订阅的后果是每断一条链路打两行日志、计数翻倍）。
+    /// </summary>
+    private void AttachMesh(Apex.Distribution.IMeshObservability? previous, Apex.Distribution.IMeshObservability? next)
+    {
+        if (ReferenceEquals(previous, next)) return;
+        if (previous is not null) previous.LinkClosed -= OnMeshLinkClosed;
+        Volatile.Write(ref _mesh, next);
+        if (next is not null) next.LinkClosed += OnMeshLinkClosed;
+    }
+
+    /// <summary>
+    /// 跨服链路断了。没有订阅者的话，「对端说连不上、本端一点动静都没有」——
+    /// 所以框架自己当这个消费者：进日志、进计数、进事件，三者都不拦。
+    /// </summary>
+    private void OnMeshLinkClosed(string remoteNode, string reason)
+    {
+        var peer = string.IsNullOrEmpty(remoteNode) ? "（未报名的对端）" : remoteNode;
+        Notice?.Invoke($"[mesh] 与节点「{peer}」的链路关闭：{reason}");
+        Interlocked.Increment(ref _meshClosesObserved);
+        try
+        {
+            MeshLinkClosed?.Invoke(remoteNode, reason);
+        }
+        catch (Exception ex)
+        {
+            // 观测失败不改写断连语义：宿主订阅者抛异常，链路已经关完了，没有可回滚的动作。
+            Notice?.Invoke($"[mesh] 宿主订阅者处理「{peer}」断连时抛出异常：{ex.Message}");
+        }
+    }
+
+    /// <summary>宿主自己的跨服断连处理（框架已经记过日志与计数，这里只做业务反应）。</summary>
+    public event Action<string, string>? MeshLinkClosed;
+
+    private long _meshClosesObserved;
+
+    /// <summary>框架自己观察到的跨服断连次数（与对端的 <c>MeshStats.Closes</c> 不该有滞后差异）。</summary>
+    public long MeshClosesObserved => Interlocked.Read(ref _meshClosesObserved);
 
     /// <summary>
     /// 读一次计数快照。只读：给 /healthz、周期日志与告警用，不提供任何写入口。
     /// 各计数各自读，所以不保证同一瞬间的原子快照，但每个数本身都是准的。
     /// </summary>
-    public ServerCounters Snapshot() => _metrics.Snapshot();
+    public ServerCounters Snapshot()
+    {
+        var counters = _metrics.Snapshot();
+        // 跨服那四个数只有实现 IMeshObservability 的转发表才读得到：不把 MeshStats 塞进
+        // ServerMetrics（那层不该知道网络），而是在这里贴上去。
+        var mesh = Volatile.Read(ref _mesh);
+        if (mesh is null) return counters;
+        var m = mesh.Snapshot();
+        return counters with
+        {
+            MeshLinks = m.Links,
+            MeshCloses = m.Closes,
+            MeshFrameRejects = m.FrameRejects,
+            MeshCloseFaults = m.CloseHandlerFaults,
+        };
+    }
 
     /// <summary>
     /// 是否已开始摘流。编排系统（/healthz、负载均衡）据此把本节点从池里摘掉，
@@ -626,7 +687,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         if (_options.NodeId is not null && cluster.Count > 0 && !cluster.Contains(_options.NodeId, StringComparer.Ordinal))
             throw new ArgumentException($"NodeId「{_options.NodeId}」不在 ClusterNodes 里", nameof(options));
         _ownership = cluster.Count == 0 && _options.NodeId is null ? null : new PlayerRouter(cluster, _options.NodeId);
-        _forwarder = _options.Forwarder;
+        // 走 property 而不是直接写字段：订阅跨服观测就发生在 setter 里。
+        Forwarder = _options.Forwarder;
         Ownership = _ownership;
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
@@ -812,6 +874,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             try { await _claimSweep.ConfigureAwait(false); } catch (Exception ex) { Error?.Invoke(ex); }
         }
         _claimCts?.Dispose();
+        // 退订跨服观测：宿主先关，转发表可能还活着（它由宿主自己的装配代码持有），
+        // 留着订阅就是在让一个已释放的 host 继续被回调。
+        AttachMesh(Volatile.Read(ref _mesh), null);
         await _transport.DisposeAsync().ConfigureAwait(false);
     }
 

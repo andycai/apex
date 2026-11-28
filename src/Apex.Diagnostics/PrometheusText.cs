@@ -56,6 +56,14 @@ public static class PrometheusText
             // 转发的两个数必须成对出现：只有失败数时，分不清「没配转发」和「配了但全失败」。
             Counter(sb, "apex_request_forwarded_total", "成功转给 owner 节点的请求", c.Forwarded);
             Counter(sb, "apex_request_forward_failed_total", "转发失败的请求（客户端收到 503）", c.ForwardFailed);
+            // 跨服通道：frameRejects 非 0 是安全信号（有人能往链路写字节 / 两端密钥不一致），
+            // closes 与 links 对照才知道「对端是不是一直在闪断」。
+            Gauge(sb, "apex_mesh_links", "当前已认证的跨服链路数", c.MeshLinks);
+            Counter(sb, "apex_mesh_closes_total", "累计关闭的跨服链路数", c.MeshCloses);
+            Counter(sb, "apex_mesh_frame_rejects_total",
+                "累计被拒的跨服入站帧（验签或拆帧失败；正常恒为 0）", c.MeshFrameRejects);
+            Counter(sb, "apex_mesh_close_handler_faults_total",
+                "跨服关闭事件的订阅者自己抛出的异常数", c.MeshCloseFaults);
             Counter(sb, "apex_protocol_rejected_total", "协议版本不足被拒的请求（426）", c.ProtocolRejected);
         }
 

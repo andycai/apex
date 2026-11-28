@@ -344,6 +344,16 @@ public static class HealthProbe
             }
             sb.Append("]}");
         }
+        // 跨服通道的健康：四个数只在真的装了跨服转发表时才有意义，所以有值才出现，
+        // 单服部署的 /healthz 一个字节都不变（那些脚本按固定字段解析）。
+        if (c.MeshLinks != 0 || c.MeshCloses != 0 || c.MeshFrameRejects != 0 || c.MeshCloseFaults != 0)
+        {
+            sb.Append(",\"meshHealth\":{\"links\":").Append(c.MeshLinks)
+              .Append(",\"closes\":").Append(c.MeshCloses)
+              .Append(",\"frameRejects\":").Append(c.MeshFrameRejects)
+              .Append(",\"closeHandlerFaults\":").Append(c.MeshCloseFaults)
+              .Append('}');
+        }
         sb.Append('}');
         return sb.ToString();
     }
@@ -467,6 +477,14 @@ public static class StatsReporter
         string line = $"[stats] conn={c.Connections} accepted={c.Accepted} overflow={c.RejectedOverflow} " +
                       $"unauth={c.RejectedUnauthenticated} rateLimited={c.RateLimited} slow={c.SlowConsumerDropped} " +
                       $"frames={c.Frames} bytesPerFrame={(long)c.BytesPerFrame}";
+        // 跨服那一段只在装了通道时出现：单服部署的这行日志一个字节都不变。
+        // frameRejects 非 0 是安全信号，放进周期日志里才有前兆可看（没人 curl 的部署里
+        // 只挂在 /healthz 上等于没有）。
+        if (c.MeshLinks != 0 || c.MeshCloses != 0 || c.MeshFrameRejects != 0 || c.MeshCloseFaults != 0)
+        {
+            line += $" meshLinks={c.MeshLinks} meshCloses={c.MeshCloses} meshRejects={c.MeshFrameRejects}"
+                    + (c.MeshCloseFaults != 0 ? $" meshCloseFaults={c.MeshCloseFaults}" : string.Empty);
+        }
         // 不传指标就不加字段：老调用方看到的行与以前逐字相同。
         return metrics is { } m
             ? line + $" dedupeDropped={m.DedupeDropped} dedupeEvicted={m.DedupeEvicted} maxDedupeEntries={m.MaxDedupeEntries}"
