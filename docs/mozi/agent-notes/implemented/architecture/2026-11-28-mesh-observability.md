@@ -64,6 +64,10 @@ Status: implemented
 
 - 跨服链路断了会进日志（`[mesh] 与节点「…」的链路关闭：…`）、进计数、进事件
   `ServerHost.MeshLinkClosed`；宿主订阅者抛异常只多打一行，不改写断连语义。
+- 三条观测（日志、计数、事件）**互不传染**：先记账再观测，`Notice` 与每个
+  `MeshLinkClosed` 订阅者各自兜底。第一版是「Notice 在最外层、事件走多播委托」，
+  于是日志管道一抛，这一次断连的账和**所有**事件订阅者一起丢——多播遇第一个异常就停。
+  回归入口是 `[117] 日志订阅者抛异常时其它订阅者仍收到事件`（删掉逐个兜底即变红）。
 - 单服部署的 `/healthz`、`/metrics`、`[stats]` 输出与改动前逐字节一致（`MeshAttached=false`）。
 - `ServerHost.Forwarder` 不再有「顺带订阅」的副作用，装配代码要分别设两个属性。
 - 已知缺口：`meshRejects` 仍不会被任何周期任务主动检查（只有 `/healthz` 与告警系统看得到）；
@@ -74,4 +78,7 @@ Status: implemented
 - `[117]` `tests/Apex.SelfTest/SelfTestMeshObservability.cs`：含「真节点接真宿主」一组，
   用一条连上就断的 TCP 链路验证关闭计数、宿主事件与日志。
 - 反向检查：把 `AttachMesh` 的订阅短路 → 8 条 `[117]` 变红；把 `MeshAttached` 恒置 false →
-  `/healthz` 两条变红。
+  `/healthz` 两条变红；把 `OnMeshLinkClosed` 的逐个订阅者发退回单个 `Invoke` →
+  `[117] 日志订阅者抛异常时其它订阅者仍收到事件` 变红。
+- `scripts/mesh.sh` 里「撞名告警只打一次」钉住的是 `--peers` 只解析一次：
+  把 `seedPeers!` 换回原地再解析，脚本即红。
