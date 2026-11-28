@@ -593,8 +593,11 @@ internal static class Program
         // --peers 的语法与重名在**起监听之前**校验：它原来在 StartAsync 之后才解析，
         // 于是配错时的形状是「监听已绑上、日志打出 listening、然后整栈崩 134」。
         // 这里只做校验（地址表之后要等节点对象建好、端口定下来才算得准）。
+        // 解析一次，结果留到下面真用：ParsePeers 会在「本机名指向别的端口」时打一行 warn，
+        // 校验时解析一次、真用再解析一次，同一句 warn 就会打印两遍（B 验收抓到的）。
+        List<KeyValuePair<string, Apex.Distribution.EndpointAddress>>? seedPeers = null;
         if (serve && meshNodeName is not null)
-            _ = ParsePeers(meshPeers, meshNodeName, meshPort, bindAddress);
+            seedPeers = ParsePeers(meshPeers, meshNodeName, meshPort, bindAddress);
         TcpServerTransport? tcpTransport = ws || kcp
             ? null
             : new TcpServerTransport(listen.Address, listen.Port, tlsOptions,
@@ -1161,7 +1164,8 @@ internal static class Program
                 // 第一次广播就是「同版本重放」——语义上没错，但接收方不会换表、也不会留日志，
                 // 于是「表到底推过去没有」只能靠发送方的计数自证。高一个版本让第一次广播是真实变更。
                 int seedVersion = string.Equals(meshMaster, self, StringComparison.Ordinal) ? 2 : 1;
-                meshNode.Membership.TryApply(seedVersion, ParsePeers(meshPeers, self, meshPort == 0 ? meshNode.Port : meshPort, bindAddress));
+                meshNode.Membership.TryApply(seedVersion, seedPeers
+                    ?? ParsePeers(meshPeers, self, meshPort == 0 ? meshNode.Port : meshPort, bindAddress));
                 meshClient = new CrossServerClient(meshOptions, meshNode.Membership);
                 // 客户端连到哪台是负载均衡决定的，玩家归哪台是路由表决定的，两者对不上是常态
                 // （扩容/缩容/重连时必然发生）。不装转发就只能回 WrongNode 让客户端重连，
