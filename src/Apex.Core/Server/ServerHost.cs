@@ -554,16 +554,26 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         // 已释放的宿主不再产出日志与事件：那之后没有任何东西会消费它们，
         // 而订阅者集合可能已经销毁——往里投递只会在别人的收尾流程里炸一下。
         if (Volatile.Read(ref _disposed)) return;
-        Notice?.Invoke($"[mesh] 与节点「{peer}」的链路关闭：{reason}");
+        // 先记账再观测、每条观测各自兜底：这段代码声称的是「进日志、进计数、进事件，三者都不拦」。
+        // 原来 Notice 在 try 之外、计数之前，订阅者一抛就同时丢掉「这次断连的账」和所有事件订阅者；
+        // 而多播委托遇到第一个抛异常的订阅者就停，后面的永远收不到——一个坏的观测订阅者
+        // 不该决定别人的观测是否发生（同 CrossServerNode.RaiseConnectionClosed）。
         Interlocked.Increment(ref _meshClosesObserved);
-        try
+        Say($"[mesh] 与节点「{peer}」的链路关闭：{reason}");
+        if (MeshLinkClosed is { } handlers)
         {
-            MeshLinkClosed?.Invoke(remoteNode, reason);
+            foreach (var one in handlers.GetInvocationList())
+            {
+                try { ((Action<string, string>)one)(remoteNode, reason); }
+                catch (Exception ex) { Say($"[mesh] 宿主订阅者处理「{peer}」断连时抛出异常：{ex.Message}"); }
+            }
         }
-        catch (Exception ex)
+
+        // 观测通道自己坏了就到此为止：再往上也没有消费者了。
+        void Say(string line)
         {
-            // 观测失败不改写断连语义：宿主订阅者抛异常，链路已经关完了，没有可回滚的动作。
-            Notice?.Invoke($"[mesh] 宿主订阅者处理「{peer}」断连时抛出异常：{ex.Message}");
+            try { Notice?.Invoke(line); }
+            catch (Exception) { /* 日志管道坏了不改变断连语义 */ }
         }
     }
 

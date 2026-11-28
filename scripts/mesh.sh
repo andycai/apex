@@ -17,6 +17,9 @@ PORT_B=17302
 NODE_A_PORT=17401
 NODE_B_PORT=17402
 PEERS="logic-a=127.0.0.1:$NODE_A_PORT,logic-b=127.0.0.1:$NODE_B_PORT"
+# master 用这份：故意把它自己的名字指向一个错的端口，用来钉住「撞名告警只打一行」。
+# 表里的地址不会被它改掉（本机条目的地址以监听器为准），所以网格照常工作。
+PEERS_SELF_WRONG="logic-a=127.0.0.1:9999,logic-b=127.0.0.1:$NODE_B_PORT"
 LOG_A=$(mktemp -t mesh-a.XXXXXX.log)
 LOG_B=$(mktemp -t mesh-b.XXXXXX.log)
 FAIL=0
@@ -51,7 +54,7 @@ done
 echo "== 起 master（logic-a）=="
 HEALTHZ_PORT=17311 dotnet "$DLL" --serve --port "$PORT_A" \
   --node logic-a --master logic-a --secret "$SECRET" --node-port "$NODE_A_PORT" \
-  --peers "$PEERS" >"$LOG_A" 2>&1 &
+  --peers "$PEERS_SELF_WRONG" >"$LOG_A" 2>&1 &
 PID_A=$!
 
 # 等两边把监听拉起来（最多 30s，AOT/冷启动比 Debug 慢的多）
@@ -79,6 +82,9 @@ check "对端日志没有异常" "! grep -qE '\[error\]|Unhandled exception' '$L
 # （比如 --peers 的项被丢掉、初值退化成单节点）。
 check "master 环初值含本机与对端" "grep -q '\[placement\] 环初值：logic-a,logic-b' '$LOG_A'"
 check "对端环初值含本机与对端" "grep -q '\[placement\] 环初值：logic-a,logic-b' '$LOG_B'"
+# --peers 里本机名指向别的端口时要告警，且**只告警一次**：
+# 解析被调用两次时这句会打印两遍（真的发生过一次，修复是把解析结果留下来复用）。
+check "撞名告警只打一次" "[ \"\$(grep -Fc '[warn] --peers 里「logic-a」' '$LOG_A')\" -eq 1 ]"
 
 echo "== kill 掉对端 =="
 kill -TERM "$PID_B" 2>/dev/null

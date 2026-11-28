@@ -188,6 +188,20 @@ internal static class SelfTestMeshObservability
             notices.Exists(n => n.Contains("宿主订阅者处理「logic-d」断连时抛出异常", StringComparison.Ordinal)),
             string.Join(" | ", notices));
 
+        // ── ⑤a Notice 的订阅者也可能是坏的：日志通道炸了不能把计数和事件一起带走 ──
+        // 这是审查点名的顺序问题：原来 Notice 在 try 之外、在计数之前，
+        // 订阅者一抛就同时丢「这次断连的账」和所有 MeshLinkClosed 订阅者。
+        var sawLinkClosed = 0;
+        server.MeshLinkClosed += (_, _) => Interlocked.Increment(ref sawLinkClosed);
+        // 用有名字的局部函数而不是 lambda：跑完要退订，否则后面任何一次 Notice 都会炸（实测过）。
+        void BadNotice(string _) => throw new IOException("日志管道坏了");
+        server.Notice += BadNotice;
+        long beforeNoticeThrow = server.MeshClosesObserved;
+        second.Raise("logic-e", "日志管道坏掉时的断连");
+        SelfTestSuite.CheckEq("[117] 日志订阅者抛异常时计数照走", server.MeshClosesObserved, beforeNoticeThrow + 1);
+        SelfTestSuite.CheckEq("[117] 日志订阅者抛异常时其它订阅者仍收到事件", sawLinkClosed, 1);
+        server.Notice -= BadNotice;
+
         // ── ⑤b 连接数超上限：静默丢弃过是本次审查点名的 P1 —— 它必须是可数的 ──
         var tightLines = new List<string>();
         await using (var tight = new Apex.CrossServer.CrossServerNode(new Apex.CrossServer.CrossServerOptions

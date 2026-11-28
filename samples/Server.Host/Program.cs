@@ -338,7 +338,7 @@ internal static class Program
             if (string.IsNullOrEmpty(meshSecret))
                 throw new ArgumentException("--mesh-ping 需要 --secret：没有密钥连握手都过不去。", nameof(args));
 
-            var peers = ParsePeers(meshPeers, meshNodeName ?? "mesh-ping", 0, bindAddress);
+            var peers = ParsePeers(meshPeers, meshNodeName ?? "mesh-ping", 0, bindAddress, Console.Error.WriteLine);
             var table = new NodeTable();
             if (!table.TryApply(1, peers))
                 throw new ArgumentException("--mesh-ping 的节点表装不进去（--peers 里有坏项）。", nameof(args));
@@ -593,11 +593,12 @@ internal static class Program
         // --peers 的语法与重名在**起监听之前**校验：它原来在 StartAsync 之后才解析，
         // 于是配错时的形状是「监听已绑上、日志打出 listening、然后整栈崩 134」。
         // 这里只做校验（地址表之后要等节点对象建好、端口定下来才算得准）。
-        // 解析一次，结果留到下面真用：ParsePeers 会在「本机名指向别的端口」时打一行 warn，
-        // 校验时解析一次、真用再解析一次，同一句 warn 就会打印两遍（B 验收抓到的）。
-        List<KeyValuePair<string, Apex.Distribution.EndpointAddress>>? seedPeers = null;
+        // 解析一次，结果留到下面真用（见赋值处的注释）。
+        List<KeyValuePair<string, EndpointAddress>>? seedPeers = null;
         if (serve && meshNodeName is not null)
-            seedPeers = ParsePeers(meshPeers, meshNodeName, meshPort, bindAddress);
+            // 解析只做一次：ParsePeers 会在「本机名指向别的端口」时吐一行 warn，
+            // 校验时解析一次、真用再解析一次，同一句 warn 就会打印两遍（B 验收抓到的）。
+            seedPeers = ParsePeers(meshPeers, meshNodeName, meshPort, bindAddress, Console.Error.WriteLine);
         TcpServerTransport? tcpTransport = ws || kcp
             ? null
             : new TcpServerTransport(listen.Address, listen.Port, tlsOptions,
@@ -1164,8 +1165,11 @@ internal static class Program
                 // 第一次广播就是「同版本重放」——语义上没错，但接收方不会换表、也不会留日志，
                 // 于是「表到底推过去没有」只能靠发送方的计数自证。高一个版本让第一次广播是真实变更。
                 int seedVersion = string.Equals(meshMaster, self, StringComparison.Ordinal) ? 2 : 1;
-                meshNode.Membership.TryApply(seedVersion, seedPeers
-                    ?? ParsePeers(meshPeers, self, meshPort == 0 ? meshNode.Port : meshPort, bindAddress));
+                // seedPeers 一定非空：赋值处的守卫（serve && meshNodeName is not null）与这里
+                // 所在的分支完全相同，且 serve/meshNodeName 都是只读局部量。
+                // 留一句「再解析一次」的兜底看似无害，但一旦有人把 TryApply 挪到 StartAsync 之后，
+                // meshPort == 0 时兜底会拿到系统分配的端口、而 seedPeers 里是 0，两条路就静默分叉了。
+                meshNode.Membership.TryApply(seedVersion, seedPeers!);
                 meshClient = new CrossServerClient(meshOptions, meshNode.Membership);
                 // 客户端连到哪台是负载均衡决定的，玩家归哪台是路由表决定的，两者对不上是常态
                 // （扩容/缩容/重连时必然发生）。不装转发就只能回 WrongNode 让客户端重连，
@@ -1383,7 +1387,7 @@ internal static class Program
     /// 少了它，master 推表时对端会把自己当未知节点，而「未知节点」表现为调用超时而不是报错。
     /// </summary>
     private static List<KeyValuePair<string, EndpointAddress>> ParsePeers(
-        string? text, string self, int selfPort, IPAddress? listen)
+        string? text, string self, int selfPort, IPAddress? listen, Action<string>? warn = null)
     {
         var peers = new List<KeyValuePair<string, EndpointAddress>>
         {
@@ -1417,7 +1421,7 @@ internal static class Program
                 // 否则「我监听 0.0.0.0:7101、对外报 10.0.0.5:7101」会被一个手写地址默默改掉。
                 // 但端口对不上要说话：那通常意味着「另一台机器和我同名」。
                 if (selfPort > 0 && address.Port != selfPort)
-                    Console.Error.WriteLine(
+                    warn?.Invoke(
                         $"[warn] --peers 里「{name}」指向 {address}，与本机监听端口 {selfPort} 不一致；"
                         + "若那是另一台机器，它和你同名了（环里只有这个名字，两台会同时认领同一批玩家）。");
                 continue;
