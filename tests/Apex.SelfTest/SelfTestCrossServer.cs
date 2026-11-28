@@ -246,8 +246,8 @@ public static partial class SelfTestSuite
 
         var resolver = new MapResolver();
         resolver.Set("arbiter", new EndpointAddress("127.0.0.1", node.Port));
-        // 判据 4 那条断言（「失败立刻返回」）用这个超时的一半做上界，所以它得是个具名常量：
-        // 抄两遍字面量，改一处忘一处就会把判据变成「永远成立」或「永远不成立」。
+        // 判据 4 的上界按这个超时算（一半），所以它得是个具名常量：抄两遍字面量，
+        // 改一处忘一处就会把判据变成「永远成立」或「永远不成立」。
         const int CallTimeoutMs = 2000;
         await using var client = new CrossServerClient(
             new CrossServerOptions
@@ -255,10 +255,10 @@ public static partial class SelfTestSuite
                 NodeId = "logic-a",
                 Secret = CrossSecret,
                 CallTimeout = TimeSpan.FromMilliseconds(CallTimeoutMs),
-                // 连接超时显式钉住：判据要求「失败来自连接层」，而连接超时与调用超时默认都是 2s，
-                // 谁先到期决定了错误文案。不写死的话，有人把 ConnectTimeout 调到 500ms
-                // 就会让「等满连接超时」也满足这条断言。
-                ConnectTimeout = TimeSpan.FromMilliseconds(2000),
+                // 连接超时钉得比调用超时**更长**：两条路径的文案不同（连接层 vs「没有应答」），
+                // 这条用例要的是「连上过、随后对端消失」的失败；若两者相等，谁先到期就随机，
+                // 断言就会随别人的调整静默换路径。
+                ConnectTimeout = TimeSpan.FromMilliseconds(CallTimeoutMs * 2),
             }, resolver);
 
         try
@@ -281,16 +281,15 @@ public static partial class SelfTestSuite
             sw.Stop();
 
             Check("[80] 跨服服已关闭时调用失败而不是挂住", !dead.IsSuccess, "(调用成功了，说明它连到了不该连的对端)");
-            // 原判据是 <2000ms 的硬上界，而 CallTimeout 本身就是 2s：机器一忙（load 100+）
-            // 就把整轮打成失败，B 六次整跑撞到一次。要证明的是「立即失败而不是等满超时」，
-            // 所以判据改成「远小于超时」——一半的余量足够区分这两件事，也不会被调度抖动打成红。
-            // 判据钉的是**失败形态**而不是墙钟：真正的失败路径是「对端已 dispose →
-            // 链路缓存里那个 socket 报错」，错误来自连接层；而「等满超时」的文案是
-            // 「超过 {CallTimeout} 没有应答」（CrossServerClient）。墙钟阈值只作 detail——
-            // 拿它当判据既挡不住假绿（1999ms 也能过），又会被调度抖动打成假红。
+            // 要证明的是「立即失败而不是等满超时」，所以两边一起钉（B 实测过单钉一边的漏洞）：
+            //   时间侧：实测连接层失败是 0–5ms，等满超时是 ~2000ms，卡一半（1000ms）余量 200 倍；
+            //   形态侧：超时路径的文案是「超过 {CallTimeout}s 没有应答」（CrossServerClient），
+            //           只靠「不含这句话」会被改文案绕过（B 把文案改掉后假绿过）。
+            // 单独任一侧都不够：卡墙钟挡不住 1999ms，只比文案挡不住文案改动。
             Check("[80] 失败来自连接层，不是等满调用超时",
-                dead.Error is null || !dead.Error.Contains("没有应答", StringComparison.Ordinal),
-                $"错误：{dead.Error}（{sw.ElapsedMilliseconds}ms）");
+                sw.ElapsedMilliseconds < CallTimeoutMs / 2
+                && !(dead.Error?.Contains("没有应答", StringComparison.Ordinal) ?? false),
+                $"实际 {sw.ElapsedMilliseconds}ms（超时 {CallTimeoutMs}ms），错误：{dead.Error}");
             CheckEq("[80] 断链后链路缓存被清掉", client.LinkCount, 0);
 
             // 判据 4 的正题：本地业务不受影响

@@ -60,6 +60,7 @@ Status: implemented
 - 连跑两遍 `--mysql <apex_probe> --reset-store apex_probe` 都是 `PASS 1204 / FAIL 0`，
   且都有 `[reset] MySQL 库 apex_probe 已清空（可见 6 张基表）`。
 - 三传输自测各 `PASS 1207`；6b 打 `[mysql] PASS 1204（另有 3 条 [skip]）`。
+- 删到一半时印一行 `[reset] 中止：…库处于**半清空**状态…` 并 exit 2（不再带栈）。
 - 两条闸都在删除前过完的实证：先让库变脏，再用「合法 MySQL + 不合法 Mongo」的组合跑一次，
   得到一行 `[args]` 与 **0 条 `[reset]` 行**；紧接着不带 `--reset-store` 单跑，
   那三条「预期 10，实际 20」的脏库 FAIL 原样出现——库没被删。
@@ -74,18 +75,22 @@ for i in 1 2; do
   dotnet run --project samples/Server.Host --no-build -- \
     --mysql "Server=127.0.0.1;Port=13306;User ID=root;Database=apex_probe" \
     --reset-store apex_probe >"$out" 2>&1 || { tail -40 "$out"; exit 1; }
-  echo "第 $i 遍：PASS=$(grep -c '^  PASS' "$out") FAIL=$(grep -c '^  FAIL' "$out") reset=$(grep -c '^\[reset\]' "$out")"
+  fail=$(grep -c '^  FAIL' "$out")
+  echo "第 $i 遍：PASS=$(grep -c '^  PASS' "$out") FAIL=$fail reset=$(grep -c '^\[reset\]' "$out")"
+  [ "$fail" = 0 ] || { tail -40 "$out"; exit 1; }   # 只印不断言等于没有判据
 done
 
-# 守卫：三种错法都必须 EXIT=2 + 一行 [args]
-dotnet run --project samples/Server.Host --no-build -- --mysql "…Database=apex_probe" --reset-store                 # 缺值
-dotnet run --project samples/Server.Host --no-build -- --mysql "…Database=apex_probe" --reset-store apex            # 复述不一致
-dotnet run --project samples/Server.Host --no-build -- --mysql "…Database=nextmvp"    --reset-store nextmvp         # 名字不带 probe
+# 守卫：四种错法都必须 EXIT=2 + 一行 [args]（端口按你的映射改）
+MYSQL="Server=127.0.0.1;Port=13306;User ID=root;Password=root;Database=apex_probe"
+dotnet run --project samples/Server.Host --no-build -- --mysql "$MYSQL" --reset-store              # 缺值
+dotnet run --project samples/Server.Host --no-build -- --mysql "$MYSQL" --reset-store apex         # 复述不一致
+dotnet run --project samples/Server.Host --no-build -- --mysql "$MYSQL" --reset-store apex_probe --soak 5   # 一次性入口上不生效
+dotnet run --project samples/Server.Host --no-build -- --reset-store apex_probe                    # 没有仓储
 
 # 整条链（含 6b）：必须 == 全部通过 ==，且 6b 打出 [mysql] PASS 1204（另有 3 条 [skip]）
 env -u NEXT_PROTO_ROOT APEX_MYSQL_URL="Server=127.0.0.1;Port=13306;User ID=root;Database=apex_probe" ./scripts/verify.sh
 
 # 闸门在删除之前：先让库变脏，再给「合法 MySQL + 不合法 Mongo」——必须一行 [args]、零条 [reset]
 dotnet run --project samples/Server.Host --no-build -- \
-  --mysql "…Database=apex_probe" --mongo "mongodb://127.0.0.1:27017/nextmvp" --reset-store apex_probe
+  --mysql "$MYSQL" --mongo "mongodb://127.0.0.1:27017/nextmvp" --reset-store apex_probe
 ```

@@ -64,6 +64,13 @@ internal static class Program
         // 库连不上/读不下去也要一句话 + 2，不能是整栈 + 134：134 在编排眼里是「进程崩了，
         // 拉起来重试」，而这类失败（库没起、连接串写错、DNS 挂了）重试一百次也一样。
         // 这里只在**批处理子命令**上收口：服务进程自己的库故障不该被降级成一句人话就退出。
+        // --reset-store 删到一半：它既不是「参数错」也不是「库连不上」，而是要人立刻
+        // 手工处理的状态。一行说清楚，退出码用 2（与其它批处理失败同一档）。
+        catch (StoreHalfClearedException ex)
+        {
+            Console.Error.WriteLine($"[reset] 中止：{ex.Message}");
+            return 2;
+        }
         catch (Exception ex) when (ex is MongoDB.Driver.MongoException or TimeoutException
                                       or System.Net.Sockets.SocketException
                                       or InvalidOperationException { InnerException: MongoDB.Driver.MongoException })
@@ -234,7 +241,19 @@ internal static class Program
         // 没有仓储就没有库可清：静默 no-op 会让人以为清过了（B 与 C 都点到这一条）。
         // 放在参数循环之后：mongo/mysql 是在循环里赋值的。
         if (resetStore && mongo is null && mysql is null)
-            throw new ArgumentException("--reset-store 需要配合 --mysql 或 --mongo（没有仓储就没有库可清）", nameof(args));
+            throw new ArgumentException(
+                "--reset-store 需要配合 --mysql 或 --mongo（这两个开关决定清哪个库；没有它们就没有库可清）",
+                nameof(args));
+        // 一次性入口在 RunAsync 的后半段之前就返回了，`--reset-store` 在这些入口上是
+        // 「接受了但不生效」——那和静默忽略一样坏，所以明确拒绝。
+        if (resetStore && (mongoProbe is not null || mysqlProbe is not null || mongoBackupProbe is not null
+                          || dumpPath is not null || restorePath is not null || inspectPath is not null
+                          || clusterBackupDir is not null || soakSeconds > 0 || loadPort > 0
+                          || meshPing is not null))
+            throw new ArgumentException(
+                "--reset-store 只在整套自测/服务启动这条路径上生效；和 --*-probe、--dump、--restore、--inspect、"
+                + "--backup-cluster、--soak、--load、--mesh-ping 一起用等于没清（那些入口在清库之前就返回了）",
+                nameof(args));
 
         // 上限是「积压多少条时拒绝启动」的判据，读不出来的数字绝不能悄悄变成 0 或默认值：
         // 前者会让下一次启动因为一个空库而被判超限，后者会让人以为自己设了。

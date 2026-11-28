@@ -29,6 +29,10 @@ namespace Apex.Demo;
 /// 探针库如果跑过更新的分支，会被静默降级后重建，而不是报错。
 /// </para>
 /// </summary>
+/// <summary><c>--reset-store</c> 删到一半失败：库既被清了一部分、又没清完。</summary>
+internal sealed class StoreHalfClearedException(string message, Exception cause)
+    : InvalidOperationException(message, cause);
+
 internal static class StoreReset
 {
     private const string GuardWord = "probe";
@@ -104,7 +108,7 @@ internal static class StoreReset
                 // 不押注异常类型：DROP 阶段驱动能抛出的不止 MySqlException
                 // （InvalidOperationException / ObjectDisposedException 都会），
                 // 而「半清空」这句话正是运维需要的第一个信息，不能只在一种异常上打。
-                throw new InvalidOperationException(
+                throw new StoreHalfClearedException(
                     $"--reset-store 在库 {database}（{target}）删到第 {dropped + 1}/{tables.Count} 张表（{table}）时失败，"
                     + $"库处于**半清空**状态：{ex.Message}。先把剩下的表手工处理干净再重跑。", ex);
             }
