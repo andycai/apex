@@ -120,6 +120,8 @@ check "master 走完了排空" "grep -q '== 排空完成 ==' '$LOG_A'"
 echo "== 再验一次：master 的节点端口由系统分配 =="
 LOG_C=$(mktemp -t mesh-c.XXXXXX.log)
 LOG_D=$(mktemp -t mesh-d.XXXXXX.log)
+# logic-c 用 --node-port 0，它永远不会监听 17403：这里的地址只是个占位。
+# 这正是本次修复的局限——非 master 的一方仍必须给一个固定端口，所以多机部署要固定端口或给 --node-listen。
 HEALTHZ_PORT=17314 dotnet "$DLL" --serve --port 17304 \
   --node logic-d --secret "$SECRET" --node-port 17404 \
   --peers "logic-c=127.0.0.1:17403" >"$LOG_D" 2>&1 &
@@ -133,7 +135,8 @@ for i in $(seq 1 60); do
   grep -q '推送 v3：成功 1/1' "$LOG_C" 2>/dev/null && break
   sleep 0.5
 done
-check "系统分配的端口进了成员表" "grep -q '\\[mesh\\] 本机端口进表：logic-c=' '$LOG_C'"
+check "系统分配的端口进了成员表（主机没被换成监听地址、端口非 0）" \
+  "grep -Eq '\\[mesh\\] 本机端口进表：logic-c=127\\.0\\.0\\.1:[1-9][0-9]*' '$LOG_C'"
 check "系统分配端口时推表仍然成功" "grep -q '推送 v3：成功 1/1' '$LOG_C'"
 check "对端收到带真实端口的表" "grep -q '\\[membership\\] v3 nodes=2' '$LOG_D'"
 kill -TERM "$PID_C" 2>/dev/null; kill -TERM "$PID_D" 2>/dev/null
@@ -143,7 +146,7 @@ unset PID_C PID_D
 echo
 if [ "$FAIL" -eq 0 ]; then
   echo "== 网格通过 =="
-  rm -f "$LOG_A" "$LOG_B"
+  rm -f "$LOG_A" "$LOG_B" "$LOG_C" "$LOG_D"
   exit 0
 fi
 echo "== 网格失败：$FAIL 项（日志：$LOG_A $LOG_B）=="

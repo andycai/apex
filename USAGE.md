@@ -188,7 +188,8 @@ curl -s localhost:18080/debug/actors?limit=5
 | `--restore-any-db` / `--restore-replace` / `--db <name>` | 允许装进别的库 / 覆盖非空库 / 指定库名 |
 | `--mongo-backup-probe <dir>` | 备份包完整性探针 |
 | `--timer-recovery-limit <n>` / `--outbox-recovery-limit <n>` | 单次恢复上限（默认 1000000 / 100000） |
-| `--node <name>` / `--peers a=host:port,…` / `--master <host:port>` / `--secret <s>` / `--node-port <n>` | 跨服网格 |
+| `--node <name>` / `--peers a=host:port,…` / `--master <host:port>` / `--secret <s>` / `--node-port <n>` | 跨服网格（`--node-port 0` = 让系统分配，起监听后补进成员表；多机部署请固定端口） |
+| `--node-listen <ip>` / `--node-allow-plaintext` | 跨服网格的监听地址（默认回环）/ 允许明文绑非回环 |
 | `--mesh-ping <node>` / `--mesh-ping-count <n>` | 节点间点对点探活 |
 | `--actor-lifecycle-only` / `--kcp-lifecycle-only` | 只跑某个子集的用例 |
 

@@ -1186,21 +1186,28 @@ internal static class Program
                 // 端口是 0，而成员表会把地址原样发给对端，对端解码要求 Port > 0 —— 整帧被拒，
                 // 表现是 master 反复打「推给 X 失败：成员表帧被拒」、对端永远拿不到表。
                 // 本机真实端口要等起监听之后才存在，所以在这里补一次（实测：不补就 100% 被拒）。
+                //
+                // 位置是硬约束：必须在 StartAsync 之后（才有 meshNode.Port），
+                // 且在 Membership.Changed 订阅与 new MembershipPublisher 之前（否则推出去的表还是旧的）。
+                // 别把这段往下挪。
                 if (meshPort == 0 && seedPeers is not null)
                 {
-                    string ownHost = (meshListenAddress ?? IPAddress.Loopback).ToString();
+                    // 只换端口，不换主机：seed 里的主机来自 --addr/--node-listen 的解析结果，
+                    // 这里若改用监听地址，--node-listen 0.0.0.0 会把 0.0.0.0 广播给对端
+                    // （IsValid 放行，对端连一个「任意地址」——错得静默）。
                     var withPort = seedPeers
                         .Select(one => string.Equals(one.Key, self, StringComparison.Ordinal)
                             ? new KeyValuePair<string, EndpointAddress>(
-                                one.Key, new EndpointAddress(ownHost, meshNode.Port))
+                                one.Key, new EndpointAddress(one.Value.Host, meshNode.Port))
                             : one)
                         .ToList();
+                    var own = withPort.First(one => string.Equals(one.Key, self, StringComparison.Ordinal)).Value;
                     if (meshNode.Membership.TryApply(meshNode.Membership.Version + 1, withPort))
-                        Console.WriteLine($"[mesh] 本机端口进表：{self}={ownHost}:{meshNode.Port}（--node-port 0 由系统分配）");
+                        Console.WriteLine($"[mesh] 本机端口进表：{self}={own}（--node-port 0 由系统分配）");
                     else
                         Console.WriteLine(
-                            $"[mesh] 本机端口没能补进成员表（版本冲突），对端看到的是 port=0 的地址："
-                            + "用 --node-port 固定端口可以避开这套动态分配。");
+                            $"[mesh] 本机端口没能补进成员表（表版本已被别的更新抢先），对端看到的大概是 port=0 的地址。"
+                            + "多机部署请用 --node-port 固定端口，避开这套动态分配。");
                 }
 
                 // 换环：节点表一变就按新环判归属。没有这一步，扩容/缩容只能靠重启所有节点才生效，
@@ -1442,7 +1449,7 @@ internal static class Program
                 // 否则「我监听 0.0.0.0:7101、对外报 10.0.0.5:7101」会被一个手写地址默默改掉。
                 // 但端口对不上要说话：那通常意味着「另一台机器和我同名」。
                 if (selfPort > 0 && address.Port != selfPort)
-                    warn?.Invoke(
+                    warn(
                         $"[warn] --peers 里「{name}」指向 {address}，与本机监听端口 {selfPort} 不一致；"
                         + "若那是另一台机器，它和你同名了（环里只有这个名字，两台会同时认领同一批玩家）。");
                 continue;

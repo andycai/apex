@@ -576,7 +576,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             foreach (var one in sinks.GetInvocationList())
             {
                 try { ((Action<string>)one)(line); }
-                catch (Exception) { /* 日志管道自身坏了，不改变断连语义，也没有更上游可报 */ }
+                catch (Exception ex)
+                {
+                    // 日志管道坏了不改变断连语义，但也不能一点痕迹不留：Error 是唯一比它更上游的出口
+                    // （同本文件里「订阅者抛出异常」那条的处理）。
+                    Error?.Invoke(new IOException($"Notice 订阅者写日志时抛出异常：{ex.Message}", ex));
+                }
             }
         }
     }
