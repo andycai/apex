@@ -342,6 +342,19 @@ public sealed class ServerOptions
     public Apex.Distribution.ICrossServerForwarder? Forwarder { get; init; }
 
     /// <summary>
+    /// 跨服通道的观测源（典型实现是 <c>CrossServerNode</c>），断连与验签拒绝从这里来。
+    /// <para>
+    /// **它是独立的一个口子，不是从 <see cref="Forwarder"/> 上顺手取的**：转发表（<c>CrossServerForwarder</c>）
+    /// 只包着出站的客户端，入站那一半的断连、验签拒绝、连接数在节点对象上。早先把「装转发表」
+    /// 当成「装观测源」，结果是生产里一个数都看不到——自测里那个既转发又观测的假对象永远不会存在。
+    /// </para>
+    /// <para>
+    /// 不传时退回「转发表要是也实现了观测接口就用它」，为的是不让既有的合并实现失效。
+    /// </para>
+    /// </summary>
+    public Apex.Distribution.IMeshObservability? MeshObservability { get; init; }
+
+    /// <summary>
     /// 「本进程现在还该不该服务自己名下的玩家」的运行时闸门，典型实现是
     /// <see cref="ClusterLeaseKeeper"/>。为 null 时只剩 <see cref="PlayerRouter"/> 的静态判定。
     /// <para>
@@ -395,6 +408,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private readonly PlayerRouter? _ownership;
     private Apex.Distribution.ICrossServerForwarder? _forwarder;
     private Apex.Distribution.IMeshObservability? _mesh;
+    private readonly object _meshGate = new();
+    private bool _disposed;
 
     /// <summary>当前生效的配置。handler 要取时钟与会话票有效期时只能从这里读。</summary>
     public ServerOptions Options => _options;
@@ -443,24 +458,41 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     public Apex.Distribution.ICrossServerForwarder? Forwarder
     {
         get => Volatile.Read(ref _forwarder);
-        set
-        {
-            var previous = Interlocked.Exchange(ref _forwarder, value);
-            AttachMesh(previous as Apex.Distribution.IMeshObservability,
-                value as Apex.Distribution.IMeshObservability);
-        }
+        set => Interlocked.Exchange(ref _forwarder, value);
     }
 
     /// <summary>
-    /// 换观测对象：先退订旧的再订阅新的，同一个对象重复设置不重复订阅
+    /// 换观测源：先退订旧的再订阅新的，同一个对象重复设置不重复订阅
     /// （重复订阅的后果是每断一条链路打两行日志、计数翻倍）。
     /// </summary>
-    private void AttachMesh(Apex.Distribution.IMeshObservability? previous, Apex.Distribution.IMeshObservability? next)
+    public Apex.Distribution.IMeshObservability? MeshObservability
     {
-        if (ReferenceEquals(previous, next)) return;
-        if (previous is not null) previous.LinkClosed -= OnMeshLinkClosed;
-        Volatile.Write(ref _mesh, next);
-        if (next is not null) next.LinkClosed += OnMeshLinkClosed;
+        get => Volatile.Read(ref _mesh);
+        set => AttachMesh(value);
+    }
+
+    /// <summary>
+    /// 换观测源。setter 与 <see cref="DisposeCoreAsync"/> 并发时由 <c>_meshGate</c> 排序：
+    /// 没有它，两个线程可以一个订阅新的、一个退订旧的，最后订阅泄漏在已释放的宿主上。
+    /// </summary>
+    private void AttachMesh(Apex.Distribution.IMeshObservability? next)
+    {
+        lock (_meshGate)
+        {
+            var previous = _mesh;
+            if (ReferenceEquals(previous, next)) return;
+            // 已释放之后只允许「退订」：拒绝的是新装，不是拆除——把这两个混在一起，
+            // 释放在退订那一步自己就被拒了，订阅就永久留在已释放的宿主上。
+            if (_disposed && next is not null)
+            {
+                // 静默忽略会让调用方以为装上了；说一句才有机会发现装配顺序错了。
+                Notice?.Invoke("[mesh] 宿主已释放，不再接受观测源（这次设置被忽略）");
+                return;
+            }
+            if (previous is not null) previous.LinkClosed -= OnMeshLinkClosed;
+            _mesh = next;
+            if (next is not null) next.LinkClosed += OnMeshLinkClosed;
+        }
     }
 
     /// <summary>
@@ -488,23 +520,34 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
 
     private long _meshClosesObserved;
 
-    /// <summary>框架自己观察到的跨服断连次数（与对端的 <c>MeshStats.Closes</c> 不该有滞后差异）。</summary>
+    /// <summary>
+    /// 框架自己观察到的跨服断连次数。
+    /// <para>
+    /// 它与对端的 <c>MeshStats.Closes</c> **不是同一个口径**：观测源在装配之前或卸下之后发生的关闭，
+    /// 这里数不到，而对端数得到。所以两个数的差是一个「装配之前的那段盲区」，不是错误；
+    /// 装配好之后两者应当同步增长，不同步才是信号。
+    /// </para>
+    /// </summary>
     public long MeshClosesObserved => Interlocked.Read(ref _meshClosesObserved);
 
     /// <summary>
     /// 读一次计数快照。只读：给 /healthz、周期日志与告警用，不提供任何写入口。
     /// 各计数各自读，所以不保证同一瞬间的原子快照，但每个数本身都是准的。
+    /// <para>
+    /// 跨服那四个数与其余计数**来自两个不同时刻**（先读 <see cref="ServerMetrics"/>，再问观测源）。
+    /// 所以不要拿它们的比例做判断：把两个时刻的数贴进同一个结构是为了少一次往返，不是为了让它们互相对齐。
+    /// </para>
     /// </summary>
     public ServerCounters Snapshot()
     {
         var counters = _metrics.Snapshot();
-        // 跨服那四个数只有实现 IMeshObservability 的转发表才读得到：不把 MeshStats 塞进
-        // ServerMetrics（那层不该知道网络），而是在这里贴上去。
+        // 跨服那四个数只有观测源读得到：不把 MeshStats 塞进 ServerMetrics（那层不该知道网络），在这里贴上去。
         var mesh = Volatile.Read(ref _mesh);
-        if (mesh is null) return counters;
+        if (mesh is null) return counters with { MeshAttached = false };
         var m = mesh.Snapshot();
         return counters with
         {
+            MeshAttached = true,
             MeshLinks = m.Links,
             MeshCloses = m.Closes,
             MeshFrameRejects = m.FrameRejects,
@@ -687,8 +730,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         if (_options.NodeId is not null && cluster.Count > 0 && !cluster.Contains(_options.NodeId, StringComparer.Ordinal))
             throw new ArgumentException($"NodeId「{_options.NodeId}」不在 ClusterNodes 里", nameof(options));
         _ownership = cluster.Count == 0 && _options.NodeId is null ? null : new PlayerRouter(cluster, _options.NodeId);
-        // 走 property 而不是直接写字段：订阅跨服观测就发生在 setter 里。
         Forwarder = _options.Forwarder;
+        // 观测源优先用显式声明的那个；没声明时退回「转发表也实现了观测接口」的老路子。
+        MeshObservability = _options.MeshObservability ?? _options.Forwarder as Apex.Distribution.IMeshObservability;
         Ownership = _ownership;
         HotReload = new HotReloadHost(this);
         Actors = _options.ActorFactory is null
@@ -874,9 +918,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             try { await _claimSweep.ConfigureAwait(false); } catch (Exception ex) { Error?.Invoke(ex); }
         }
         _claimCts?.Dispose();
-        // 退订跨服观测：宿主先关，转发表可能还活着（它由宿主自己的装配代码持有），
-        // 留着订阅就是在让一个已释放的 host 继续被回调。
-        AttachMesh(Volatile.Read(ref _mesh), null);
+        // 退订跨服观测：宿主先关，观测源可能还活着（它由宿主自己的装配代码持有），
+        // 留着订阅就是在让一个已释放的 host 继续被回调。先立旗再退订，setter 之后一律被拒。
+        lock (_meshGate) _disposed = true;
+        AttachMesh(null);
         await _transport.DisposeAsync().ConfigureAwait(false);
     }
 

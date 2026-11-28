@@ -346,7 +346,9 @@ public static class HealthProbe
         }
         // 跨服通道的健康：四个数只在真的装了跨服转发表时才有意义，所以有值才出现，
         // 单服部署的 /healthz 一个字节都不变（那些脚本按固定字段解析）。
-        if (c.MeshLinks != 0 || c.MeshCloses != 0 || c.MeshFrameRejects != 0 || c.MeshCloseFaults != 0)
+        // 装没装观测源由 MeshAttached 说，不看四个数是否非零：
+        // 装了而四个数全零（刚启动、对端还没连上来）与没装是两种相反的处境，不能长得一样。
+        if (c.MeshAttached)
         {
             sb.Append(",\"meshHealth\":{\"links\":").Append(c.MeshLinks)
               .Append(",\"closes\":").Append(c.MeshCloses)
@@ -480,7 +482,7 @@ public static class StatsReporter
         // 跨服那一段只在装了通道时出现：单服部署的这行日志一个字节都不变。
         // frameRejects 非 0 是安全信号，放进周期日志里才有前兆可看（没人 curl 的部署里
         // 只挂在 /healthz 上等于没有）。
-        if (c.MeshLinks != 0 || c.MeshCloses != 0 || c.MeshFrameRejects != 0 || c.MeshCloseFaults != 0)
+        if (c.MeshAttached)
         {
             line += $" meshLinks={c.MeshLinks} meshCloses={c.MeshCloses} meshRejects={c.MeshFrameRejects}"
                     + (c.MeshCloseFaults != 0 ? $" meshCloseFaults={c.MeshCloseFaults}" : string.Empty);

@@ -1052,6 +1052,10 @@ internal static class Program
                 // 而客户端并不知道该连哪台——表现是「扩容后一部分人登录不了」。
                 if (!noMeshForward)
                     server.Forwarder = new CrossServerForwarder(meshClient, self);
+                // 观测源是**节点**，不是上面那个转发表：cross-server-forwarder 只包着出站客户端，
+                // 断连、验签拒绝、已认证连接数都在节点对象上。早先把两者当同一件事，
+                // 于是生产里 /healthz 的跨服段永远是零、日志里一条断连都看不到。
+                server.MeshObservability = meshNode;
                 await meshNode.StartAsync().ConfigureAwait(false);
                 Console.WriteLine($"[mesh] 节点 {self} 监听 {meshNode.Port}，表内 {meshNode.Membership.Count} 个节点，master={meshMaster ?? "无"}");
 

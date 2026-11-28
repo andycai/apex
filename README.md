@@ -373,7 +373,16 @@ APEX_MONGO='mongodb://127.0.0.1:27017' ./scripts/backup-cluster.sh /backup/2026-
 
 `CrossServerNode` 一直暴露 `ConnectionClosed` / `FrameRejects` / `LiveConnections`，
 但过去宿主一条都没订阅——「对端说连不上，本端一点动静都没有」是跨服排障里最常见的僵局。
-现在装上转发表（实现 `IMeshObservability` 的那种）时，框架自己做这件事：
+现在把**节点**（实现 `IMeshObservability` 的那个对象）装到宿主上，框架自己做这件事：
+
+```csharp
+server.Forwarder = new CrossServerForwarder(meshClient, self);   // 出站转发
+server.MeshObservability = meshNode;                             // 入站观测（断连/验签拒绝/连接数）
+```
+
+两者**必须分开装**：`CrossServerForwarder` 只包着出站客户端，而断连、验签拒绝、已认证连接数在
+节点对象上。早先把「装转发表」当成「装观测源」，结果是自测里那个「既转发又观测」的假对象永远通过、
+生产里一个数都看不到。
 
 | 数 | 在哪看 | 什么时候该紧张 |
 | --- | --- | --- |
@@ -383,7 +392,13 @@ APEX_MONGO='mongodb://127.0.0.1:27017' ./scripts/backup-cluster.sh /backup/2026-
 | `meshCloseFaults` | `closeHandlerFaults` | 非 0 说明日志链路自己有 bug |
 
 链路关闭还会以 `[mesh] 与节点「{对端}」的链路关闭：{原因}` 进日志，并触发 `ServerHost.MeshLinkClosed`
-让宿主挂业务反应。单服部署（没装转发表）时这几处一个字节都不变。
+让宿主挂业务反应。单服部署（没装观测源）时这几处一个字节都不变。
+
+`meshHealth` 段出现与否由「装没装观测源」决定，不看四个数是不是非零：装了而四个数全零（刚启动、
+对端还没连上来）与没装是两种相反的处境。同样地 `/metrics` 里有 `apex_mesh_installed 0|1` 这一位。
+
+两个计数不是同一个口径：`ServerHost.MeshClosesObserved` 只数「装上之后框架看到的关闭」，对端的
+`meshCloses` 连装上之前那段也数得到。所以两者之差是装配盲区，不是错误；装上之后不同步增长才是信号。
 
 ## 多实例部署（当前不支持）
 

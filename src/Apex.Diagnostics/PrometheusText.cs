@@ -65,6 +65,8 @@ public static class PrometheusText
             Counter(sb, "apex_mesh_close_handler_faults_total",
                 "跨服关闭事件的订阅者自己抛出的异常数", c.MeshCloseFaults);
             Counter(sb, "apex_protocol_rejected_total", "协议版本不足被拒的请求（426）", c.ProtocolRejected);
+            // 0/1 的 gauge：四个跨服数全为 0 时，只能靠它区分「没装通道」与「装了但没连上」。
+            Gauge(sb, "apex_mesh_installed", "宿主是否装了跨服观测源（1=装了）", c.MeshAttached ? 1 : 0);
         }
 
         Gauge(sb, "apex_rpc_in_flight", "当前在途的 RPC 数（出站）", report.InFlightRpc);

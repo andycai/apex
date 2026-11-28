@@ -47,7 +47,15 @@ public sealed record ServerCounters(
     /// </summary>
     long MeshFrameRejects = 0,
     /// <summary>订阅跨服关闭事件的处理器自己抛出的异常数（非零说明日志链路有 bug）。</summary>
-    long MeshCloseFaults = 0)
+    long MeshCloseFaults = 0,
+    /// <summary>
+    /// 宿主到底装没装跨服观测源。
+    /// <para>
+    /// 为什么要这个位：光看上面四个数分不出「没装通道」与「装了、对端还没连上来」——
+    /// 两种情况都是四个 0，而它们的处置完全相反（前者正常，后者说明对端挂了）。
+    /// </para>
+    /// </summary>
+    bool MeshAttached = false)
 {
     /// <summary>全零快照，给「还没启动」或测试用。</summary>
     public static ServerCounters Empty { get; } = new(0, 0, 0, 0, 0, 0);
