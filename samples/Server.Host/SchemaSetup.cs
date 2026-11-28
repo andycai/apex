@@ -29,6 +29,26 @@ internal static class SchemaSetup
         CancellationToken ct = default)
     {
         var action = ActionFromEnvironment();
+
+        // 先把两个库都预检一遍（只读），再动手：MySQL 迁完才在 Mongo 上发现"库比代码新"，
+        // 会让两个库停在不同的版本上，而它们之间没有事务能救。
+        if (mysql is not null && mysqlParts.Count > 0)
+        {
+            await using var pre = await OpenMysqlStoreAsync(mysql, ct).ConfigureAwait(false);
+            await new SchemaMigrations(MysqlSteps(mysql, mysqlParts))
+                .PrecheckAsync(pre, action, ct: ct).ConfigureAwait(false);
+        }
+
+        if (mongoConnection is not null && mongoParts.Count > 0)
+        {
+            var pre = new MongoSchemaVersionStore(new MongoOptions { ConnectionString = mongoConnection });
+            await using (pre)
+            {
+                await new SchemaMigrations(MongoSteps(mongoParts))
+                    .PrecheckAsync(pre, action, ct: ct).ConfigureAwait(false);
+            }
+        }
+
         if (mysql is not null && mysqlParts.Count > 0)
         {
             await using var store = await OpenMysqlStoreAsync(mysql, ct).ConfigureAwait(false);

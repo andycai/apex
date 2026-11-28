@@ -280,10 +280,9 @@ public sealed class SchemaMigrations
                 applied++;
             }
 
+            // applied == 0 只可能是「拿到锁时已经是最新」：pending 空 ⇔ current == Latest。
             log?.Invoke(applied == 0
-                ? (current == Latest
-                    ? $"[schema] 已经在 v{Latest}，没有要执行的步骤"
-                    : $"[schema] 已在 v{current}（另一节点刚刚迁完到 v{Latest}）")
+                ? $"[schema] 已经在 v{Latest}，没有要执行的步骤"
                 : $"[schema] v{current} → v{Latest}，执行 {applied} 步");
 
             // 账本必须真的跟上了：迁移锁只能挡住「同时进来的人」，挡不住「写账本被静默吞掉」

@@ -44,6 +44,12 @@ internal static class SelfTestRingChange
         CheckEq("[119] 环大小 = 节点数 × 每节点虚拟节点数", router.RingSize,
             PlayerRouter.VirtualNodesPerNode * 2);
 
+        // 节点名两侧空白必须被规范化：它在 --node、--peers、拓扑、节点表里各出现一次，
+        // 比较全是 Ordinal，多一个空格就永远不相等——症状是这台机器把全部请求都回 421。
+        var padded = new PlayerRouter(["node-a"], "node-a");
+        Check("[119] 节点名两侧的空白被规范化（不算新节点）", !padded.SetNodes([" node-a "]),
+            $"（环里是 {string.Join(",", padded.Nodes)}）");
+
         var changes = new List<PlayerRouter.RingChange>();
         router.Changed += change => { lock (changes) changes.Add(change); };
 
@@ -165,6 +171,12 @@ internal static class SelfTestRingChange
         try { host.UpdateCluster([]); }
         catch (ArgumentException ex) { emptyRejected = ex.Message.Contains("空集合", StringComparison.Ordinal); }
         Check("[119] 空集合被拒绝（否则被踢出集群的节点会把所有玩家认成自己的）", emptyRejected);
+
+        // 只有空白项的集合 Count 不为 0、但规范化之后是空环——同一个 fail-open，走另一条路进来。
+        var blankRejected = false;
+        try { host.UpdateCluster(["  ", "\t"]); }
+        catch (ArgumentException ex) { blankRejected = ex.Message.Contains("空集合", StringComparison.Ordinal); }
+        Check("[119] 只有空白项的集合也被拒绝（Count 不为 0，环却是空的）", blankRejected);
     }
 
     /// <summary>单节点部署没有环：换环请求是空操作，但要说出来（静默 no-op 会被当成生效）。</summary>

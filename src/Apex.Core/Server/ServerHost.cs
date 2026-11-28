@@ -473,20 +473,25 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             return false;
         }
 
-        if (nodes.Count == 0)
+        // 判空要对**规范化之后**的集合判：SetNodes 会 Trim 并丢掉空白项，
+        // 所以 ["  "] / ["", ""] 在 Count 上不是空、在环里是空。放到规范化之后才判，
+        // 才不会出现「守卫没拦住、环变空、OwnerOf 恒 null、归属恒真」的 fail-open。
+        if (!nodes.Any(n => !string.IsNullOrWhiteSpace(n)))
             throw new ArgumentException(
                 "空节点集合不能用来表示「本节点什么都不是」：空集合的语义是「没配置集群」，归属会恒为真，" +
                 "被踢出集群的节点会把全部玩家都认成自己的。要从环里摘掉本节点，就把集合设成剩下的节点。",
                 nameof(nodes));
 
-        if (!router.SetNodes(nodes))
+        var changed = router.SetNodes(nodes);
+        if (!changed)
             return false;
 
         var self = router.Self;
-        var owns = self is null || nodes.Contains(self, StringComparer.Ordinal);
+        // 用环里的名字判，不用入参：入参可能带空白项，判断与真正生效的环必须同源。
+        var owns = self is null || router.Nodes.Contains(self, StringComparer.Ordinal);
         Notice?.Invoke(
             $"[placement] 环已更新：{string.Join(",", router.Nodes)}；本机「{self ?? "?"}」在环里：{(owns ? "是" : "否——本节点不再拥有任何玩家，请求会全部回 421")}");
-        return true;
+        return changed;
     }
 
     /// <summary>玩家归属判定；未配置 <see cref="ServerOptions.NodeId"/> 时为 null。</summary>

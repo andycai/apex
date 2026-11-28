@@ -62,7 +62,11 @@ public sealed class PlayerRouter
     public bool SetNodes(IEnumerable<string> nodes)
     {
         ArgumentNullException.ThrowIfNull(nodes);
-        var list = nodes.Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.Ordinal)
+        // Trim 是必须的，不是讲究：节点名在这里、在 --node、在节点表里各出现一次，
+        // 任何一侧多一个空格就永远不相等（比较全是 Ordinal），而症状是「这台机器把全部请求
+        // 都回 421」。把规范化放在唯一的入口上，比要求三处配置都干净现实。
+        var list = nodes.Select(n => n?.Trim() ?? string.Empty)
+            .Where(n => n.Length > 0).Distinct(StringComparer.Ordinal)
             .OrderBy(n => n, StringComparer.Ordinal).ToArray();
         var count = list.Length * VirtualNodesPerNode;
         var hashes = new uint[count];

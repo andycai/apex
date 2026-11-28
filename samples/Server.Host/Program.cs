@@ -787,8 +787,17 @@ internal static class Program
             // 开了网格（--node）也算多节点：运行期的节点表可能比编译期常量表更长，而「环要不要参与」
             // 不能由常量表单独决定——否则「先单节点上线、之后扩容」这件事根本没有入口，
             // 只能改 proto/topology.json 重新编译所有节点。
-            NodeId = Topology.Nodes.Length > 1 || meshNodeName is not null ? Topology.LocalNode : null,
-            ClusterNodes = Topology.Nodes.Length > 1 || meshNodeName is not null ? Topology.Nodes : Array.Empty<string>(),
+            // 名字必须只有一套：环里的名字来自节点表（也就是 `--node`/`--peers` 的名字），
+            // 而那套名字和 proto/topology.json 的 node-1/node-2 是**两个命名空间**。
+            // 早先把 Self 钉在 Topology.LocalNode 上、环却用网格名，结果是一换环、
+            // 本机名字压根不在环里，全部玩家请求立刻回 421。开了网格就以网格名为准。
+            // 名字必须只有一套：环里的名字来自节点表（`--node`/`--peers` 的名字），
+            // Self 必须取同一个来源，否则「本机不在环里」→ 全部请求 421。
+            NodeId = meshNodeName ?? (Topology.Nodes.Length > 1 ? Topology.LocalNode : null),
+            // 网格开着时环的初值取 --peers 里的名字（不是空表）：监听一开始就可能收到请求，
+            // 而「环还是空的」在本类里的语义是「归属恒真」——那正是扩容瞬间双写的来源。
+            // 之后由 SyncRing 跟着节点表换，这里的初值只负责「第一帧进来时不 fail-open」。
+            ClusterNodes = meshNodeName is not null ? PeerNamesOf(meshPeers) : (Topology.Nodes.Length > 1 ? Topology.Nodes : Array.Empty<string>()),
             OwnershipGuard = lease ?? testGuard,
             LoginClaims = loginClaims,
             // 只读类请求并行：SLG 登录后客户端一口气拉主城/部队/邮件/任务，
@@ -1005,6 +1014,16 @@ internal static class Program
         // ④ 中间件 + 热更模块：生成器产出的显式模块实例列表，替代 Activator.CreateInstance
         server.Middlewares.Add(new LoggingMiddleware());
         server.HotReload.LoadModules(HotReloadModules.CreateAll(server.Services));
+
+        // --peers 的节点名（只要名字，不要地址）：环的初值用它们，和 later 的节点表同源。
+        static string[] PeerNamesOf(string? peers) => string.IsNullOrWhiteSpace(peers)
+            ? []
+            : peers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                   .Select(p => p.Split('=', 2)[0].Trim())
+                   .Where(n => n.Length > 0)
+                   .Distinct(StringComparer.Ordinal)
+                   .OrderBy(n => n, StringComparer.Ordinal)
+                   .ToArray();
 
         try
         {

@@ -75,6 +75,9 @@ public sealed class DiagnosticsBridge : IDisposable
             return;
         }
 
+        // 锁里只做计数，**不在锁里调 sink**：sink 是外部代码（控制台、文件、网络出口），
+        // 它抛异常或阻塞时，把锁一起带进坑里是自找的；而且锁序会变成「预算锁 → sink 内部锁」。
+        bool allowed;
         int dropped;
         lock (_budgetGate)
         {
@@ -91,22 +94,17 @@ public sealed class DiagnosticsBridge : IDisposable
                 dropped = 0;
             }
 
-            if (_budgetUsed >= _noticesPerSecond)
-            {
-                _suppressed++;
-                if (dropped > 0)
-                    _sink.Write(new LogEntry(LogLevel.Notice, "server",
-                        $"[notice] 上一秒另有 {dropped} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
-                return;
-            }
-
-            _budgetUsed++;
+            allowed = _budgetUsed < _noticesPerSecond;
+            if (allowed) _budgetUsed++;
+            else _suppressed++;
         }
 
         if (dropped > 0)
             _sink.Write(new LogEntry(LogLevel.Notice, "server",
-                $"[notice] 上一秒另有 {dropped} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
-        _sink.Write(new LogEntry(LogLevel.Notice, "server", message));
+                $"[notice] 另有 {dropped} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
+
+        if (allowed)
+            _sink.Write(new LogEntry(LogLevel.Notice, "server", message));
     }
 
     public void Dispose()
