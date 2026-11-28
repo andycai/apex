@@ -83,6 +83,27 @@ internal static class SchemaSetup
         CancellationToken ct = default)
     {
         var any = false;
+
+        // 先对**所有**配置了仓储的库做一遍只读预检，全部通过再动手。
+        // 少了这一步会出现「MySQL 已经退到 v1，Mongo 那边因为缺回滚动作拒绝了」的现场，
+        // 而两个库之间没有事务能救它。
+        if (mysql is not null && mysqlParts.Count > 0)
+        {
+            await using var pre = await OpenMysqlStoreAsync(mysql, ct).ConfigureAwait(false);
+            await new SchemaMigrations(MysqlSteps(mysql, mysqlParts))
+                .PrecheckAsync(pre, SchemaAction.Rollback, to, ct).ConfigureAwait(false);
+        }
+
+        if (mongoConnection is not null && mongoParts.Count > 0)
+        {
+            var pre = new MongoSchemaVersionStore(new MongoOptions { ConnectionString = mongoConnection });
+            await using (pre)
+            {
+                await new SchemaMigrations(MongoSteps(mongoParts))
+                    .PrecheckAsync(pre, SchemaAction.Rollback, to, ct).ConfigureAwait(false);
+            }
+        }
+
         if (mysql is not null && mysqlParts.Count > 0)
         {
             any = true;

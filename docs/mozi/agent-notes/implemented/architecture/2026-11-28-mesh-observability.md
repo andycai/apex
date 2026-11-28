@@ -50,6 +50,16 @@ Status: implemented
 - `/metrics` 里除 `apex_mesh_installed` 以外的跨服家族与 `/healthz` 的 `meshHealth` 同一口径：
   只在装了观测源时出现。恒印 0 会制造「这些数是不是坏了」的疑问。
 
+## 附带：Notice 通道要有上界
+
+接 `DiagnosticsBridge` 之后 `Notice` 第一次真的进了控制台，于是它的量级变成了问题：归属拒绝、
+限速拒绝、断连都在热路径上，一个被刷的连接能每秒写几千行，而 `ConsoleLogSink` 里那把锁会把
+整台机器的日志一起拖慢（症状是「服务变慢了但 CPU 不高」）。
+
+`DiagnosticsBridge.Attach(server, sink, noticesPerSecond: N)` 给出上界（示例宿主取 100），
+超出部分每秒补一行「已省略 N 行」——静默丢弃比刷屏更糟，因为「日志看着正常」本身就是误导。
+`Error` 通道不设上界：程序缺陷本来就该叫醒人。
+
 ## 后果
 
 - 跨服链路断了会进日志（`[mesh] 与节点「…」的链路关闭：…`）、进计数、进事件

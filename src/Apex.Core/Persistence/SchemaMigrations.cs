@@ -107,14 +107,63 @@ public sealed class SchemaRollbackUnavailableException(IReadOnlyList<SchemaStep>
     public IReadOnlyList<SchemaStep> Blocking { get; } = blocking;
 }
 
-/// <summary>某一步执行失败。带上版本与人话名字，运维才知道卡在哪。</summary>
-public sealed class SchemaStepFailedException(int version, string name, Exception inner)
-    : Exception($"表结构步骤 v{version}（{name}）执行失败：{inner.Message}。" +
-                "库停在这一步之前（版本号还是上一步记下的），修掉原因后重跑同一条命令即可——" +
-                "每一步都要求幂等。", inner)
+/// <summary>等表结构迁移锁超时。</summary>
+/// <remarks>
+/// <see cref="TimeoutException"/> 太宽（连不上库、网络超时也用它），宿主没法区分
+/// 「并发保护生效」和「库根本连不上」——两者的处置完全不同。
+/// </remarks>
+public sealed class SchemaLockTimeoutException(TimeSpan waited, SchemaAction action)
+    : TimeoutException(
+        $"等了 {waited.TotalSeconds:0}s 没拿到表结构迁移锁（{(action == SchemaAction.Rollback ? "回滚" : "迁移")}）：" +
+        "另一个节点正在改表结构。这不是失败，是并发保护生效；但若每次启动都看到它，" +
+        "说明那个节点卡在迁移里没退出。")
 {
+    /// <summary>等了多久。</summary>
+    public TimeSpan Waited { get; } = waited;
+
+    /// <summary>当时想做哪个方向。</summary>
+    public SchemaAction Action { get; } = action;
+}
+
+/// <summary>
+/// 跑完了，但账本上的版本与预期不一致：要么别的节点同时改了，要么写账本没生效。
+/// </summary>
+/// <remarks>
+/// 单独成一类，是因为它的后果既不是失败也不是成功：真实结构可能已经改了。
+/// 归进「失败」会让人重跑（可能重复 ALTER），归进「成功」会让下一次迁移从错的起点开始。
+/// </remarks>
+public sealed class SchemaLedgerException(int expected, int actual, SchemaAction action)
+    : Exception(
+        $"{(action == SchemaAction.Rollback ? "回滚" : "迁移")}结束时账本在 v{actual}，预期 v{expected}：" +
+        "要么有别的节点同时在改（迁移锁没能挡住它），要么版本号写入没生效。" +
+        "先查清当前结构再决定下一步，别直接重跑。")
+{
+    /// <summary>预期停在的版本。</summary>
+    public int Expected { get; } = expected;
+
+    /// <summary>实际读到的版本。</summary>
+    public int Actual { get; } = actual;
+}
+
+/// <summary>某一步执行失败。带上版本与人话名字与方向，运维才知道卡在哪、以及别重跑。/// </summary>
+public sealed class SchemaStepFailedException(
+    int version, string name, Exception inner, SchemaAction action = SchemaAction.Apply)
+    : Exception(
+        action == SchemaAction.Rollback
+            ? $"回滚 v{version}（{name}）失败：{inner.Message}。账本已退到 v{version - 1}，更早的步骤没退——" +
+              "先看清库里的实际结构再修，别直接重跑。"
+            : $"表结构步骤 v{version}（{name}）执行失败：{inner.Message}。" +
+              "库停在这一步之前（版本号还是上一步记下的），修掉原因后重跑同一条命令即可——每一步都要求幂等。",
+        inner)
+{
+    /// <summary>出问题的那一步。</summary>
     public int Version { get; } = version;
+
+    /// <summary>那一步的名字。</summary>
     public string Name { get; } = name;
+
+    /// <summary>当时在做哪个方向。</summary>
+    public SchemaAction Action { get; } = action;
 }
 
 /// <summary>一次迁移的结果。</summary>
@@ -209,9 +258,7 @@ public sealed class SchemaMigrations
 
         var wait = lockTimeout ?? TimeSpan.FromSeconds(30);
         if (!await store.TryLockAsync(wait, ct).ConfigureAwait(false))
-            throw new TimeoutException(
-                $"等了 {wait.TotalSeconds:0}s 没拿到表结构迁移锁：另一个节点正在迁移。" +
-                "这不是失败，是并发保护生效——但若每次重启都看到它，说明那个节点卡在迁移里没退出。");
+            throw new SchemaLockTimeoutException(wait, action);
 
         try
         {
@@ -234,14 +281,75 @@ public sealed class SchemaMigrations
             }
 
             log?.Invoke(applied == 0
-                ? $"[schema] 已是最新 v{Latest}（另一节点刚刚迁完）"
+                ? (current == Latest
+                    ? $"[schema] 已经在 v{Latest}，没有要执行的步骤"
+                    : $"[schema] 已在 v{current}（另一节点刚刚迁完到 v{Latest}）")
                 : $"[schema] v{current} → v{Latest}，执行 {applied} 步");
+
+            // 账本必须真的跟上了：迁移锁只能挡住「同时进来的人」，挡不住「写账本被静默吞掉」
+            // （Mongo 的 upsert 与 MySQL 的 UPDATE 都可能因为权限/网络只改了一半）。
+            // 不核对的话，下一次迁移会从错的起点开始，而且没有任何信号。
+            int settled = await store.ReadAsync(ct).ConfigureAwait(false);
+            if (settled != Latest)
+                throw new SchemaLedgerException(Latest, settled, action);
             return new SchemaOutcome(current, Latest, applied);
         }
         finally
         {
             await store.UnlockAsync(CancellationToken.None).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// 只做读与校验：版本对不对、目标版本合不合法、要退过的步骤是否都声明了回滚。
+    /// <para>
+    /// 它的用途是**多库预检**：一个宿主同时有 MySQL 与 Mongo 两份仓储时，先对两边都预检、
+    /// 全部通过再动手。否则会出现「MySQL 已经退到 v1，Mongo 那边因为缺回滚动作拒绝了」这种
+    /// 一半升级一半回滚的现场，而两个库之间没有事务能救它。
+    /// </para>
+    /// </summary>
+    public async Task PrecheckAsync(
+        ISchemaVersionStore store, SchemaAction action = SchemaAction.Apply, int? to = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+
+        int from = await store.ReadAsync(ct).ConfigureAwait(false);
+        if (from > Latest)
+            throw new SchemaTooNewException(from, Latest);
+
+        if (action == SchemaAction.Check)
+        {
+            var pending = PendingFrom(from);
+            if (pending.Count > 0)
+                throw new SchemaOutOfDateException(from, pending);
+            return;
+        }
+
+        if (action != SchemaAction.Rollback)
+            return;
+
+        int target = RollbackTarget(from, to);
+        var blocking = StepsBetween(target, from).Where(s => s.Rollback is null).ToArray();
+        if (blocking.Length > 0)
+            throw new SchemaRollbackUnavailableException(blocking);
+    }
+
+    /// <summary>回滚参数校验（预检与真回滚共用，避免两处判断漂移）。</summary>
+    private static int RollbackTarget(int from, int? to)
+    {
+        if (to is not { } target)
+            throw new ArgumentException(
+                "回滚必须显式给出目标版本：没有默认值。默认值只能靠猜，而猜错的代价是数据。" +
+                "用 --schema-rollback-to <版本>。", nameof(to));
+        if (target < 1)
+            throw new ArgumentException(
+                $"目标版本 {target} 不成立：退到 0 等于把所有表删掉。那是 --reset-store 的事" +
+                "（它有库名复述与名字校验），不是迁移回滚。", nameof(to));
+        if (target > from)
+            throw new ArgumentException(
+                $"回滚只能往下：库在 v{from}，目标是 v{target}。要往上升用 apply（默认就是）。", nameof(to));
+        return target;
     }
 
     /// <summary>
@@ -256,17 +364,7 @@ public sealed class SchemaMigrations
         ISchemaVersionStore store, int from, int? to, Action<string>? log,
         TimeSpan? lockTimeout, CancellationToken ct)
     {
-        if (to is not { } target)
-            throw new ArgumentException(
-                "回滚必须显式给出目标版本：没有默认值。默认值只能靠猜，而猜错的代价是数据。" +
-                "用 --schema-rollback-to <版本>。", nameof(to));
-        if (target < 1)
-            throw new ArgumentException(
-                $"目标版本 {target} 不成立：退到 0 等于把所有表删掉。那是 --reset-store 的事" +
-                "（它有库名复述与名字校验），不是迁移回滚。", nameof(to));
-        if (target > from)
-            throw new ArgumentException(
-                $"回滚只能往下：库在 v{from}，目标是 v{target}。要往上升用 apply（默认就是）。", nameof(to));
+        int target = RollbackTarget(from, to);
         if (target == from)
             return new SchemaOutcome(from, from, 0, 0);
 
@@ -276,8 +374,7 @@ public sealed class SchemaMigrations
 
         var wait = lockTimeout ?? TimeSpan.FromSeconds(30);
         if (!await store.TryLockAsync(wait, ct).ConfigureAwait(false))
-            throw new TimeoutException(
-                $"等了 {wait.TotalSeconds:0}s 没拿到表结构迁移锁：另一个节点正在迁移，现在回滚会与它打架。");
+            throw new SchemaLockTimeoutException(wait, SchemaAction.Rollback);
 
         try
         {
@@ -305,13 +402,20 @@ public sealed class SchemaMigrations
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    throw new SchemaStepFailedException(step.Version, step.Name, ex);
+                    // 方向要带对：回滚失败时"重跑同一条命令即可"是句假话——真实结构可能已经退了一半。
+                    throw new SchemaStepFailedException(
+                        step.Version, step.Name, ex, SchemaAction.Rollback);
                 }
                 await store.RewindAsync(step.Version - 1, ct).ConfigureAwait(false);
                 rolledBack++;
             }
 
             log?.Invoke($"[schema] v{current} → v{target}，回滚 {rolledBack} 步");
+
+            // 和 Apply 一样：账本必须真的退到了目标版本。退一半而不自知，下一次启动会按错的版本继续。
+            int settled = await store.ReadAsync(ct).ConfigureAwait(false);
+            if (settled != target)
+                throw new SchemaLedgerException(target, settled, SchemaAction.Rollback);
             return new SchemaOutcome(current, target, 0, rolledBack);
         }
         finally

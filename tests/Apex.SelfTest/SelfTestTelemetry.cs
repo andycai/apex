@@ -155,6 +155,30 @@ public static partial class SelfTestSuite
             Check("[68] DiagnosticsBridge 摘订阅后不再投递",
                 sinkA.Count >= 1 && sinkA.LastLevel == LogLevel.Notice && sinkB.Count == 0,
                 $"(a={sinkA.Count} b={sinkB.Count})");
+
+            // Notice 有上界：热路径上的拒绝按请求量刷屏，而 sink 里那把锁会把整台机器的日志拖慢。
+            // 超出预算不静默丢——下一秒补一行「已省略 N 行」，否则「日志看着正常」本身就是误导。
+            var bounded = new CountingSink();
+            // 用可控时钟：限速窗口翻页靠推进时钟，不靠 sleep。
+            var budgetClock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+            using (DiagnosticsBridge.Attach(probeServer, bounded, noticesPerSecond: 1, clock: budgetClock))
+            {
+                using var flood = new FrameClient(probeTransport.BoundPort);
+                for (var i = 0; i < 6; i++)
+                    await flood.SendAsync(malformed).ConfigureAwait(false);
+                await Task.Delay(400).ConfigureAwait(false);
+                Check("[68] Notice 超预算时被挡掉（不会按请求量线性写日志）", bounded.Count == 1,
+                    $"(6 条 notice 只应留下 1 条，实际 {bounded.Count})");
+
+                // 推进一秒：窗口翻页后的第一条要先补一行「已省略 N 行」。
+                budgetClock.Advance(TimeSpan.FromSeconds(1));
+                await flood.SendAsync(malformed).ConfigureAwait(false);
+                await Task.Delay(400).ConfigureAwait(false);
+            }
+
+            Check("[68] 被省略的 notice 会补一行说明（不静默丢弃）",
+                bounded.Lines.Any(l => l.Contains("被省略", StringComparison.Ordinal)),
+                $"（共 {bounded.Count} 行：{string.Join(" | ", bounded.Lines.Take(4))}）");
         }
         finally
         {
@@ -227,10 +251,14 @@ public static partial class SelfTestSuite
         public int Count { get; private set; }
         public LogLevel LastLevel { get; private set; }
 
+        /// <summary>留下的原文，断言「被省略」这类内容要用。</summary>
+        public List<string> Lines { get; } = [];
+
         public void Write(LogEntry entry)
         {
             Count++;
             LastLevel = entry.Level;
+            lock (Lines) Lines.Add(entry.Message);
         }
     }
 }

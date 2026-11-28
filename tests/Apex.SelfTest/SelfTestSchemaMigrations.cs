@@ -151,6 +151,73 @@ public static partial class SelfTestSuite
         Check("[108] 库比代码新时回滚同样拒绝",
             await ThrowsAsync<SchemaTooNewException>(() =>
                 reversible.RunAsync(new FakeSchemaStore { Version = 9 }, SchemaAction.Rollback, to: 1)));
+
+        await GuardsAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 回滚的收尾核对与失败方向：
+    /// <list type="number">
+    /// <item>账本没落到目标版本时必须报错——当成成功会让下一次迁移从错的起点开始。</item>
+    /// <item>回滚失败的消息必须是「别直接重跑」，不能沿用升级那句「重跑同一条命令即可」。</item>
+    /// <item>等不到锁时抛专用异常，不是笼统的 <c>TimeoutException</c>（宿主靠它区分并发保护与连不上库）。</item>
+    /// <item>预检只读：不取锁、不改版本。</item>
+    /// </list>
+    /// </summary>
+    private static async Task GuardsAsync()
+    {
+        var reversible = new SchemaMigrations(
+        [
+            new SchemaStep(1, "基线", _ => Task.CompletedTask),
+            new SchemaStep(2, "加列", _ => Task.CompletedTask, _ => Task.CompletedTask),
+        ]);
+
+        var deaf = new FakeSchemaStore { Version = 2, IgnoreWrites = true };
+        SchemaLedgerException? drifted = null;
+        try { await reversible.RunAsync(deaf, SchemaAction.Rollback, to: 1).ConfigureAwait(false); }
+        catch (SchemaLedgerException ex) { drifted = ex; }
+        Check("[108] 回滚结束时账本没落到目标版本要明确报错（不能当成成功）",
+            drifted is { Expected: 1, Actual: 2 }, drifted?.Message ?? "没有抛出");
+
+        var deafApply = new FakeSchemaStore { Version = 0, IgnoreWrites = true };
+        SchemaLedgerException? forward = null;
+        try { await reversible.RunAsync(deafApply).ConfigureAwait(false); }
+        catch (SchemaLedgerException ex) { forward = ex; }
+        Check("[108] 升级结束时账本没跟上同样报错", forward is { Actual: 0 }, forward?.Message ?? "没有抛出");
+
+        var broken = new SchemaMigrations(
+        [
+            new SchemaStep(1, "基线", _ => Task.CompletedTask),
+            new SchemaStep(2, "加列", _ => Task.CompletedTask,
+                _ => throw new InvalidOperationException("模拟：DROP COLUMN 失败")),
+        ]);
+        SchemaStepFailedException? failed = null;
+        try { await broken.RunAsync(new FakeSchemaStore { Version = 2 }, SchemaAction.Rollback, to: 1).ConfigureAwait(false); }
+        catch (SchemaStepFailedException ex) { failed = ex; }
+        Check("[108] 回滚失败的消息说的是回滚、且不叫人直接重跑",
+            failed is { Action: SchemaAction.Rollback } && failed.Message.Contains("回滚 v2", StringComparison.Ordinal)
+            && failed.Message.Contains("别直接重跑", StringComparison.Ordinal),
+            failed?.Message ?? "没有抛出");
+
+        var locked = new FakeSchemaStore { Version = 2, LockAvailable = false };
+        Check("[108] 等不到迁移锁时抛专用异常（宿主才分得清并发保护与连不上库）",
+            await ThrowsAsync<SchemaLockTimeoutException>(() =>
+                reversible.RunAsync(locked, SchemaAction.Rollback, to: 1, lockTimeout: TimeSpan.FromMilliseconds(10))));
+
+        // 预检只读：这是「两个库先都验一遍再动手」能成立的前提。
+        var peek = new FakeSchemaStore { Version = 2 };
+        await reversible.PrecheckAsync(peek, SchemaAction.Rollback, to: 1).ConfigureAwait(false);
+        Check("[108] 预检不取锁、不改版本",
+            !peek.LockTaken && peek.Rewinds.Count == 0 && peek.Version == 2);
+
+        var peekBlocked = new SchemaMigrations(
+        [
+            new SchemaStep(1, "基线", _ => Task.CompletedTask),
+            new SchemaStep(2, "只进不退的一步", _ => Task.CompletedTask),
+        ]);
+        Check("[108] 预检就能发现缺回滚声明（不必等到动手）",
+            await ThrowsAsync<SchemaRollbackUnavailableException>(() =>
+                peekBlocked.PrecheckAsync(new FakeSchemaStore { Version = 2 }, SchemaAction.Rollback, to: 1)));
     }
 
     /// <summary>异步版：回滚断言要等任务，不能用同步的 <see cref="Throws"/>。</summary>
@@ -175,6 +242,9 @@ public static partial class SelfTestSuite
         public int Version { get; set; }
         public int? FromSecondRead { get; init; }
         public bool LockAvailable { get; init; } = true;
+
+        /// <summary>模拟「版本号写入被静默吞掉」：写调用照常返回，但版本不变。</summary>
+        public bool IgnoreWrites { get; init; }
         public bool LockTaken { get; private set; }
         public bool LockHeld { get; private set; }
         // 锁是连接级的，内存假实现没有需要释放的东西——接口要求它是为了让真实实现
@@ -195,7 +265,7 @@ public static partial class SelfTestSuite
         public Task RecordAsync(int version, CancellationToken ct)
         {
             Records.Add(version);
-            Version = Math.Max(Version, version);
+            if (!IgnoreWrites) Version = Math.Max(Version, version);
             return Task.CompletedTask;
         }
 
@@ -205,7 +275,7 @@ public static partial class SelfTestSuite
         public Task RewindAsync(int version, CancellationToken ct)
         {
             Rewinds.Add(version);
-            Version = Math.Min(Version, version);
+            if (!IgnoreWrites) Version = Math.Min(Version, version);
             return Task.CompletedTask;
         }
 

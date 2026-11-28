@@ -23,18 +23,91 @@ public sealed class DiagnosticsBridge : IDisposable
     private readonly Action<Exception> _onError;
     private readonly Action<string> _onNotice;
 
-    private DiagnosticsBridge(ServerHost server, ILogSink sink)
+    private readonly int _noticesPerSecond;
+    private readonly IClock? _clock;
+    private readonly object _budgetGate = new();
+    private long _budgetWindow;
+    private int _budgetUsed;
+    private int _suppressed;
+
+    private DiagnosticsBridge(ServerHost server, ILogSink sink, int noticesPerSecond, IClock? clock)
     {
         _server = server;
         _sink = sink;
+        _noticesPerSecond = noticesPerSecond;
+        _clock = clock;
         _onError = ex => sink.Write(new LogEntry(LogLevel.Error, "server", ex.Message, ex));
         // Notice 的消息里已经带了连接号与原因；这里不再补字段，补了反而和文本重复两遍。
-        _onNotice = message => sink.Write(new LogEntry(LogLevel.Notice, "server", message));
+        _onNotice = WriteNotice;
         _server.Error += _onError;
         _server.Notice += _onNotice;
     }
 
-    public static DiagnosticsBridge Attach(ServerHost server, ILogSink sink) => new(server, sink);
+    /// <param name="noticesPerSecond">
+    /// Notice 的上界。<c>0</c> = 不限（默认，兼容既有调用）。
+    /// <para>
+    /// 为什么要上界：归属拒绝、限速拒绝、断连都在**热路径**上，一个被刷的连接能每秒产生几千条，
+    /// 而 sink 里通常有一把锁——它会把整台机器的日志一起拖慢，症状是"服务变慢了但 CPU 不高"。
+    /// </para>
+    /// <para>
+    /// 超出预算的部分不静默丢弃：每秒补一行「已省略 N 行」，否则"日志看着正常"本身就是误导。
+    /// </para>
+    /// </param>
+    /// <param name="clock">
+    /// 限速窗口用的时钟。**必须显式给**：架构规则要求只有 <c>Time/</c> 与 <c>Persistence.*</c>
+    /// 能回答「现在几点」，而限速窗口一旦偷偷读墙钟，测试里就只能靠 sleep 等窗口翻页。
+    /// </param>
+    public static DiagnosticsBridge Attach(
+        ServerHost server, ILogSink sink, int noticesPerSecond = 0, IClock? clock = null)
+    {
+        if (noticesPerSecond > 0 && clock is null)
+            throw new ArgumentException(
+                "限速需要一个时钟（IClock）：不传就得读墙钟，而只有 Time/ 与 Persistence.* 允许读墙钟。",
+                nameof(clock));
+        return new DiagnosticsBridge(server, sink, noticesPerSecond, clock);
+    }
+
+    private void WriteNotice(string message)
+    {
+        if (_noticesPerSecond <= 0)
+        {
+            _sink.Write(new LogEntry(LogLevel.Notice, "server", message));
+            return;
+        }
+
+        int dropped;
+        lock (_budgetGate)
+        {
+            long now = _clock!.UtcNow.ToUnixTimeSeconds();
+            if (now != _budgetWindow)
+            {
+                _budgetWindow = now;
+                _budgetUsed = 0;
+                dropped = _suppressed;
+                _suppressed = 0;
+            }
+            else
+            {
+                dropped = 0;
+            }
+
+            if (_budgetUsed >= _noticesPerSecond)
+            {
+                _suppressed++;
+                if (dropped > 0)
+                    _sink.Write(new LogEntry(LogLevel.Notice, "server",
+                        $"[notice] 上一秒另有 {dropped} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
+                return;
+            }
+
+            _budgetUsed++;
+        }
+
+        if (dropped > 0)
+            _sink.Write(new LogEntry(LogLevel.Notice, "server",
+                $"[notice] 上一秒另有 {dropped} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
+        _sink.Write(new LogEntry(LogLevel.Notice, "server", message));
+    }
 
     public void Dispose()
     {

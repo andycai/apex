@@ -254,10 +254,14 @@ internal static class Program
         if (schemaRollbackTo is not null && (mongoProbe is not null || mysqlProbe is not null || mongoBackupProbe is not null
                           || dumpPath is not null || restorePath is not null || inspectPath is not null
                           || clusterBackupDir is not null || soakSeconds > 0 || loadPort > 0
-                          || meshPing is not null))
+                          || meshPing is not null || serve
+                          || Array.IndexOf(args, "--mongo-cancellation-only") >= 0
+                          || Array.IndexOf(args, "--actor-lifecycle-only") >= 0
+                          || Array.IndexOf(args, "--kcp-lifecycle-only") >= 0))
             throw new ArgumentException(
-                "--schema-rollback-to 只在整套自测/服务启动这条路径上生效；和 --*-probe、--dump、--restore、--inspect、"
-                + "--backup-cluster、--soak、--load、--mesh-ping 一起用等于没回滚（那些入口在它之前就返回了）",
+                "--schema-rollback-to 只在整套自测或服务启动这条路径上生效；和 --*-probe、--dump、--restore、--inspect、"
+                + "--backup-cluster、--soak、--load、--mesh-ping、--serve、--*-only 一起用等于没回滚"
+                + "（那些入口在它之前就返回了，命令会安静地什么都不做）",
                 nameof(args));
 
         // 没有仓储就没有库可清：静默 no-op 会让人以为清过了（B 与 C 都点到这一条）。
@@ -948,7 +952,9 @@ internal static class Program
         LoginHandler.PermissionsOfUid = uid =>
             uid == DemoUids.Of("tom") ? new[] { DemoAuth.AdminPermission } : Array.Empty<string>();
 
-        server.Error += ex => Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
+        // 不再单独接 server.Error：下面那个 DiagnosticsBridge 已经把 Error 与 Notice 两条通道
+        // 都转给了控制台出口。两边都接的结果是每条例外打两行（一行带类型名、一行不带），
+        // 而"为什么同一个错出现两次"会花掉排查的一半时间。
         // Notice 是「预期内的拒绝」通道（限速、被顶、跨服断连、重定向推送失败…）。它以前
         // **一条都没有出口**：Error 接了 Console，Notice 全仓只有自测接。于是
         // 「跨服链路断了会进日志」在自测里成立、在这条真实装配上不成立——B 用真 --serve
@@ -956,7 +962,11 @@ internal static class Program
         // 接 DiagnosticsBridge 而不是直接 `Notice += Console.WriteLine`：前者把两条通道
         // 分别映射成 Error/Notice 级别，语义不会在转接时被抹平。
         var logSink = new ConsoleLogSink(includeFields: false);
-        using var diagnostics = DiagnosticsBridge.Attach(server, logSink);
+        // Notice 要走**有上界的**通道：归属拒绝、限速拒绝这些是热路径，一个被刷的连接
+        // 就能每秒写几千行，而 ConsoleLogSink 里那把锁会把整台机器的日志一起拖慢。
+        // 超出的部分不丢语义：每秒补一行「已省略 N 行」。
+        using var diagnostics = DiagnosticsBridge.Attach(
+            server, logSink, noticesPerSecond: 100, clock: SystemClock.Instance);
         if (server.Actors is not null)
         {
             server.Actors.ActorError += (id, ex) => Console.WriteLine($"[actor-error] {id}: {ex.Message}");
