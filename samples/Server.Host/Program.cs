@@ -43,6 +43,10 @@ internal static class Program
         // 参数读错必须是「一句话 + 退出码 2」，不是一串栈：脚本判错时只拿得到非 0，
         // 而人看到栈会以为是程序缺陷，去查代码而不是查自己那条命令。
         // 参数解析抛的都是 ArgumentException（含 PositiveLimit 与 --addr），在这一层收口。
+        // 服务模式（--serve）不接下面那条库异常兜底：一道 bind 失败、一次到对端的连接被拒
+        // 也会是 SocketException/TimeoutException，降级成「[mongo] 连不上库」是贴错标签
+        // （实测：网格脚本里端口撞了，日志里出现的却是库连接失败）。
+        bool serving = Array.IndexOf(args, "--serve") >= 0;
         try
         {
             return await RunAsync(args).ConfigureAwait(false);
@@ -71,9 +75,10 @@ internal static class Program
             Console.Error.WriteLine($"[reset] 中止：{ex.Message}");
             return 2;
         }
-        catch (Exception ex) when (ex is MongoDB.Driver.MongoException or TimeoutException
-                                      or System.Net.Sockets.SocketException
-                                      or InvalidOperationException { InnerException: MongoDB.Driver.MongoException })
+        catch (Exception ex) when (!serving
+                                   && (ex is MongoDB.Driver.MongoException or TimeoutException
+                                       or System.Net.Sockets.SocketException
+                                       or InvalidOperationException { InnerException: MongoDB.Driver.MongoException }))
         {
             // 驱动那句话本身能印二十行（选择器、拓扑、心跳异常…），运维要的是「连不上哪」：
             // 取第一行，再截断到一段能读完的长度。
@@ -585,6 +590,11 @@ internal static class Program
             }
         }
         var listen = new IPEndPoint(bindAddress ?? IPAddress.Loopback, bindPort);
+        // --peers 的语法与重名在**起监听之前**校验：它原来在 StartAsync 之后才解析，
+        // 于是配错时的形状是「监听已绑上、日志打出 listening、然后整栈崩 134」。
+        // 这里只做校验（地址表之后要等节点对象建好、端口定下来才算得准）。
+        if (serve && meshNodeName is not null)
+            _ = ParsePeers(meshPeers, meshNodeName, meshPort, bindAddress);
         TcpServerTransport? tcpTransport = ws || kcp
             ? null
             : new TcpServerTransport(listen.Address, listen.Port, tlsOptions,
@@ -1385,18 +1395,29 @@ internal static class Program
             int eq = entry.IndexOf('=');
             if (eq <= 0 || !EndpointAddress.TryParse(entry[(eq + 1)..], out var address) || !address.IsValid)
                 throw new ArgumentException(
-                    $"--peers 的项要写成 名字=主机:端口：{entry}", nameof(text));
+                    $"--peers 的项要写成 名字=主机:端口：{entry}", "args");
             // 名字在这里就 Trim：节点名会在环、节点表、日志、kind 归属里被 Ordinal 比较，
             // 上一层的空格漏进来，症状是「两台机器的环不一样」而两边都不报错（实测过）。
             string name = entry[..eq].Trim();
-            if (!seen.Add(name) && !string.Equals(name, self, StringComparison.Ordinal))
+            // 本机名允许在 --peers 里出现**一次**（脚本惯例：master 的表里带自己），第二次就是手滑，
+            // 而且它掩盖的是最坏的一种配置错误：两台机器都叫同一个名字、各自把对方写成自己，
+            // 于是地址被丢弃、环退化成单节点、两台都认领全部玩家——无声双写。
+            if (!seen.Add(name))
                 throw new ArgumentException(
-                    $"--peers 里节点名重复：{name}。同名两项会被后一条地址静默覆盖，而两条都进环，"
-                    + "那正是「两台机器的环不一样」的来源。",
-                    nameof(text));
-            // 本机条目的地址以监听器为准（上面那条），--peers 里再写一遍只用来占名字，不覆盖地址：
-            // 否则「我监听 0.0.0.0:7101、对外报 10.0.0.5:7101」会被一个手写地址默默改掉。
-            if (peers.Any(p => string.Equals(p.Key, name, StringComparison.Ordinal))) continue;
+                    $"--peers 里节点名重复：{name}。同名两项只留一条地址，而两条名字都会进环，"
+                    + "那正是「两台机器的环不一样」的来源；本机名在这里最多出现一次。",
+                    "args");
+            if (peers.Any(p => string.Equals(p.Key, name, StringComparison.Ordinal)))
+            {
+                // 本机条目的地址以监听器为准（上面那条），--peers 里再写一遍只用来占名字，不覆盖地址：
+                // 否则「我监听 0.0.0.0:7101、对外报 10.0.0.5:7101」会被一个手写地址默默改掉。
+                // 但端口对不上要说话：那通常意味着「另一台机器和我同名」。
+                if (selfPort > 0 && address.Port != selfPort)
+                    Console.Error.WriteLine(
+                        $"[warn] --peers 里「{name}」指向 {address}，与本机监听端口 {selfPort} 不一致；"
+                        + "若那是另一台机器，它和你同名了（环里只有这个名字，两台会同时认领同一批玩家）。");
+                continue;
+            }
             peers.Add(new KeyValuePair<string, EndpointAddress>(name, address));
         }
         return peers;

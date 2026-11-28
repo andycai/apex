@@ -488,7 +488,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
 
         var self = router.Self;
         // 用环里的名字判，不用入参：入参可能带空白项，判断与真正生效的环必须同源。
-        var owns = self is null || router.Nodes.Contains(self, StringComparer.Ordinal);
+        // Ownership 非空 ⟹ 构造期已经要求 self 可判定（见 ctor 的两条守卫），所以这里不写
+        // 「self 为空就当拥有」——那种兜底正是这道闸门被悄悄打开时的形状。
+        var owns = self is not null && router.Nodes.Contains(self, StringComparer.Ordinal);
         Notice?.Invoke(
             $"[placement] 环已更新：{string.Join(",", router.Nodes)}；本机「{self ?? "?"}」在环里：{(owns ? "是" : "否——本节点不再拥有任何玩家，请求会全部回 421")}");
         return changed;

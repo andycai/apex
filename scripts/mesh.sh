@@ -73,11 +73,12 @@ check "master 把表推到了对端" "grep -q '推送 v2：成功 1/1' '$LOG_A'"
 check "对端记下了收到的表（接收方视角）" "grep -q '\[membership\] v2 nodes=2' '$LOG_B'"
 check "对端日志没有异常" "! grep -qE '\[error\]|Unhandled exception' '$LOG_B'"
 
-# 名字只有一套：环里的名字来自节点表（logic-a/logic-b），本机身份必须取同一个来源。
-# 早先 Self 钉在 proto/topology.json 的 node-1，于是换环之后本机「不在环里」——
-# 而这台机器会因此把**全部**玩家请求回 421。这两条就是那个回归的钉子。
-check "master 在环里（名字同源）" "grep -q '本机「logic-a」在环里：是' '$LOG_A'"
-check "对端在环里（名字同源）" "grep -q '\[placement\] 环初值：.*本机「logic-b」在环里：是' '$LOG_B'"
+# 环的内容（本机 + 对端）：不验那个 是/否 分支——它在构造期就被守卫钉死了
+# （「本机不在 ClusterNodes 里」直接抛，见 tests/Apex.SelfTest/SelfTestRouting.cs 的 [46]），
+# 所以这里只验「环初值里同时有我和对端」，那才是本脚本能测到的回归
+# （比如 --peers 的项被丢掉、初值退化成单节点）。
+check "master 环初值含本机与对端" "grep -q '\[placement\] 环初值：logic-a,logic-b' '$LOG_A'"
+check "对端环初值含本机与对端" "grep -q '\[placement\] 环初值：logic-a,logic-b' '$LOG_B'"
 
 echo "== kill 掉对端 =="
 kill -TERM "$PID_B" 2>/dev/null

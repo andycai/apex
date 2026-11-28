@@ -37,7 +37,7 @@ public sealed class DiagnosticsBridge : IDisposable
         _sink = sink;
         _noticesPerSecond = noticesPerSecond;
         _clock = clock;
-        _onError = ex => sink.Write(new LogEntry(LogLevel.Error, "server", ex.Message, ex));
+        _onError = ex => Emit(new LogEntry(LogLevel.Error, "server", ex.Message, ex));
         // Notice 的消息里已经带了连接号与原因；这里不再补字段，补了反而和文本重复两遍。
         _onNotice = WriteNotice;
         _server.Error += _onError;
@@ -76,7 +76,7 @@ public sealed class DiagnosticsBridge : IDisposable
         if (_disposed) return;
         if (_noticesPerSecond <= 0)
         {
-            _sink.Write(new LogEntry(LogLevel.Notice, "server", message));
+            Emit(new LogEntry(LogLevel.Notice, "server", message));
             return;
         }
 
@@ -105,11 +105,32 @@ public sealed class DiagnosticsBridge : IDisposable
         }
 
         if (dropped > 0)
-            _sink.Write(new LogEntry(LogLevel.Notice, "server",
+            Emit(new LogEntry(LogLevel.Notice, "server",
                 $"[notice] 另有 {dropped} 条 notice 因速率超限（{_noticesPerSecond}/s）被省略"));
 
         if (allowed)
-            _sink.Write(new LogEntry(LogLevel.Notice, "server", message));
+            Emit(new LogEntry(LogLevel.Notice, "server", message));
+    }
+
+    /// <summary>
+    /// 唯一出口：已释放就丢，sink 抛 <see cref="ObjectDisposedException"/> 就吞。
+    /// <para>
+    /// 为什么要统一：<c>Error</c> 的调用点大量在 <c>catch</c> 块里（宿主把自己的异常转过来），
+    /// sink 在那时抛出去会把原始异常吃掉——症状是「日志里只剩一个无关的 ObjectDisposedException」。
+    /// 两个通道的待遇也必须一致，否则「Notice 安全、Error 危险」这件事靠读代码才看得出来。
+    /// </para>
+    /// </summary>
+    private void Emit(in LogEntry entry)
+    {
+        if (_disposed) return;
+        try
+        {
+            _sink.Write(entry);
+        }
+        catch (ObjectDisposedException)
+        {
+            // 出口已经关了；这一条丢掉的代价远小于把它抛回宿主的热路径。
+        }
     }
 
     public void Dispose()
@@ -124,7 +145,11 @@ public sealed class DiagnosticsBridge : IDisposable
             pending = _suppressed;
             _suppressed = 0;
         }
-        // 关闭路径上唯一还允许发生的事就是把这行补写出去。sink 可能比 bridge 先关
+        // 关闭路径上唯一还允许发生的事就是把这行补写出去（刻意不过 Emit：它会被 _disposed 挡掉）。
+        // 仍有一个固有窗口：已经通过预算判定、正在 _sink.Write 前的线程，可能在这之后才写完，
+        // 于是「省略 N 条」出现在它们之前。这个窗口修不掉（要修就得让写入串行化），
+        // 影响的也只是日志顺序，所以在这里认领它、不改代码。
+        // sink 可能比 bridge 先关
         // （宿主手工 Dispose 的顺序不归这里管），那一下的 ObjectDisposedException 会从
         // using 作用域退出点冒出来，盖掉真正的停机原因——所以只在这一处吞掉它。
         if (pending > 0)
