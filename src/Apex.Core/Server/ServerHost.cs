@@ -319,6 +319,29 @@ public sealed class ServerOptions
     public int RequestDeduplicationCapacity { get; init; } = 8192;
 
     /// <summary>
+    /// 跨实例的玩家级去重表（IdemToken 那一半）；null = 只用本进程的表。
+    /// <para>
+    /// 给它的理由：进程内的表答不了「这条请求是不是已经在别的节点上执行过」。玩家重连
+    /// 落到另一台机器后重发，两台各自执行一次——对经济操作就是双倍发币。连接内去重
+    /// （没带 IdemToken 的那些）永远留在本地：它按 <c>ConnectionId</c> 作用域，跨进程共享没有意义。
+    /// </para>
+    /// </summary>
+    public IPlayerDedupeStore? PlayerDedupe { get; init; }
+
+    /// <summary>
+    /// 跨实例的 uid→连接分布表；null = 不记录（旧行为）。
+    /// 它只服务「这个 uid 现在挂在哪」，不是登录归属的权威——归属由 <see cref="LoginClaims"/> 裁决。
+    /// 所以写失败只发 <see cref="Notice"/>，不影响登录应答。
+    /// </summary>
+    public IPlayerBindingStore? PlayerBindings { get; init; }
+
+    /// <summary>
+    /// 跨实例的按用途配额表；null = 按连接计（旧行为）。
+    /// 未认证请求（uid=0）仍走进程内配额：登录就该被限速，不能按 uid 合并。
+    /// </summary>
+    public IQuotaStore? Quotas { get; init; }
+
+    /// <summary>
     /// 会话票有效期。登录成功时签一张，断线重连拿它静默重登。
     /// 默认 7 天：要跨过「用户睡一觉」与「手机上切个网」；再长就该重新授权了。
     /// 必须小于 <c>SignedToken</c> 的有效期上限，否则签发时会直接抛错。
@@ -405,6 +428,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     private readonly Dictionary<int, MessageQuota> _quotas;
     private readonly IReadOnlyDictionary<int, int> _messageMinProtocol;
     private readonly RequestDeduplicator? _dedupe;
+    private readonly IPlayerDedupeStore? _playerDedupe;
+    private readonly IPlayerBindingStore? _bindings;
+    private readonly IQuotaStore? _quotaStore;
     private readonly PlayerRouter? _ownership;
     private Apex.Distribution.ICrossServerForwarder? _forwarder;
     private Apex.Distribution.IMeshObservability? _mesh;
@@ -795,6 +821,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             ? new RequestDeduplicator(
                 _options.RequestDeduplicationCapacity, _options.RequestDeduplicationWindow, _options.Clock)
             : null;
+        // 没配共享表时用本进程的表包一层，请求管线于是只有一条路径。
+        _playerDedupe = _options.PlayerDedupe ?? (_dedupe is null ? null : new LocalPlayerDedupeStore(_dedupe));
+        _bindings = _options.PlayerBindings;
+        _quotaStore = _options.Quotas;
         Router = new MessageRouter();
         Broadcaster = new PushBroadcaster(Push, Serializers, _options.MaxFrameSize);
         // 只给 NodeId 时就当单节点集群：否则「配了本节点名却什么都没配」会被静默当成不判归属。
@@ -1130,6 +1160,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             _ = KickDuplicateLoginAsync(existing, uid);
         Players.Bind(uid, session);
         if (_claims is not null) _ = RecordClaimAsync(uid, session);
+        // 分布表只汇报「这个账号现在挂在哪」，不是归属的权威（权威是上面的 LoginClaim），
+        // 所以不 await、失败只记一条 Notice：登录应答不该为观测数据多等一次往返。
+        if (_bindings is not null) _ = RecordBindingAsync(uid, session);
     }
 
     /// <summary>
@@ -1439,7 +1472,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             _myClaims.TryRemove(new KeyValuePair<long, LoginClaimEntry>(session.UserId, mine));
         _metrics.ConnectionClosed();
         if (session.UserId != 0)
+        {
             Players.Unbind(session.UserId, session); // 比对引用，旧断连不会踢掉重连的新连接
+            // 带上这条连接自己的 Id：顶号时旧连接的断开事件可能晚到，按 uid 直接删
+            // 会把新连接的记录擦掉（和前面 _myClaims 的处理同一个道理）。
+            if (_bindings is not null) _ = DropBindingAsync(session.UserId, session.Id);
+        }
         // 订阅表存的是连接，所以断连必须把它从所有组里摘掉。漏了的话这个 Session
         // 会活在组里直到进程重启：广播照常往一排死连接上写，而新登录的同一个人
         // 收不到——因为组里只有旧连接。
@@ -1518,12 +1556,135 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         ctx.Reply = await Router.DispatchAsync(session, ctx.MsgId, ctx.Message, ct).ConfigureAwait(false);
     }
 
+    private readonly struct DedupeHandle
+    {
+        private DedupeHandle(bool isPlayer, RequestDeduplicator.Key local, PlayerDedupeKey player, string lease)
+        {
+            IsPlayer = isPlayer;
+            Local = local;
+            Player = player;
+            Lease = lease;
+        }
+
+        public bool IsPlayer { get; }
+        public RequestDeduplicator.Key Local { get; }
+        public PlayerDedupeKey Player { get; }
+        public string Lease { get; }
+
+        public static DedupeHandle ForConnection(in RequestDeduplicator.Key key) =>
+            new(false, key, default, string.Empty);
+
+        public static DedupeHandle ForPlayer(in PlayerDedupeKey key, string lease) =>
+            new(true, default, key, lease);
+    }
+
+    /// <summary>
+    /// 完成一次去重登记。<paramref name="frame"/> 为 null 表示「已完成、无事可回」（Notify 那次），
+    /// 和 <see cref="RequestDeduplicator.CompleteWithoutReply"/> 是同一套语义。
+    /// </summary>
+    private async ValueTask CompleteDedupeAsync(DedupeHandle handle, byte[]? frame)
+    {
+        if (handle.IsPlayer)
+        {
+            await _playerDedupe!
+                .CompleteAsync(handle.Player, handle.Lease, frame ?? Array.Empty<byte>(), CancellationToken.None)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (frame is null) _dedupe!.CompleteWithoutReply(handle.Local);
+        else _dedupe!.Complete(handle.Local, frame);
+    }
+
+    /// <summary>释放登记，让同一个键可以重新开始（执行失败、没执行到的情况）。</summary>
+    private async ValueTask ForgetDedupeAsync(DedupeHandle handle)
+    {
+        if (handle.IsPlayer)
+        {
+            await _playerDedupe!.ForgetAsync(handle.Player, handle.Lease, CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        _dedupe!.Forget(handle.Local);
+    }
+
+    /// <summary>
+    /// 按用途配额。<see cref="ServerOptions.Quotas"/> 为 null 或未认证时退回按连接计（登录本身就该被限速），
+    /// 否则问共享表。
+    ///
+    /// <para>
+    /// 共享表抛异常时**放行**：配额是保护 CPU 的闸门，把它变成「Redis 一抖全站 429」
+    /// 是把可用性问题放大成业务中断。放行的代价是一段时间内限流失效，这比拒绝所有请求小得多。
+    /// </para>
+    /// </summary>
+    private async ValueTask<bool> QuotaAllowsAsync(Session session, int msgId, MessageQuota quota)
+    {
+        if (_quotaStore is null || session.UserId == 0) return session.TryConsumeQuota(msgId, quota);
+
+        try
+        {
+            return await _quotaStore.TryConsumeAsync(session.UserId, msgId, quota, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Notice?.Invoke($"配额表不可用，已放行 uid={session.UserId} msg={msgId}：{ex.Message}");
+            return true;
+        }
+    }
+
+    private async Task RecordBindingAsync(long uid, Session session)
+    {
+        try
+        {
+            var binding = new PlayerBinding(
+                uid, _options.NodeId ?? string.Empty, session.Id,
+                _options.Clock.UtcNow + _options.SessionTicketLifetime);
+            await _bindings!.BindAsync(binding, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Notice?.Invoke($"绑定表写入失败 uid={uid}：{ex.Message}");
+        }
+    }
+
+    private async Task DropBindingAsync(long uid, long connectionId)
+    {
+        try
+        {
+            await _bindings!.UnbindAsync(uid, connectionId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Notice?.Invoke($"绑定表删除失败 uid={uid}：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 查这个账号现在挂在哪。只读查询，给路由/运维用；不在任何鉴权路径上。
+    /// 表未配置或查询失败返回 null（与「查不到」同解：调用方只能退回自己的判断）。
+    /// </summary>
+    public async ValueTask<PlayerBinding?> LookupPlayerNodeAsync(long uid, CancellationToken ct = default)
+    {
+        if (_bindings is null) return null;
+
+        try
+        {
+            return await _bindings.LookupAsync(uid, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Notice?.Invoke($"绑定表读取失败 uid={uid}：{ex.Message}");
+            return null;
+        }
+    }
+
     private async ValueTask ProcessAsync(Session session, InboundFrame inbound)
     {
         _metrics.Frame();
         var flags = inbound.Flags;
         // 在 try 之外声明：catch 里也要能放手，否则异常会把这条请求永远钉成「执行中」。
-        RequestDeduplicator.Key? dedupeKey = null;
+        DedupeHandle? dedupeKey = null;
         try
         {
             // 限速在认证之前：连登录都刷的连接不该走到鉴权逻辑里去比对 HMAC。
@@ -1545,7 +1706,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 否则「先被拒、再合法重试」会被当成重放而拿回 429。
             if (_quotas.Count > 0
                 && _quotas.TryGetValue(inbound.MsgId, out var quota)
-                && !session.TryConsumeQuota(inbound.MsgId, quota))
+                && !await QuotaAllowsAsync(session, inbound.MsgId, quota).ConfigureAwait(false))
             {
                 _metrics.RateLimited();
                 ApexTelemetry.RateLimited.Add(1);
@@ -1722,21 +1883,55 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 && session.UserId != 0
                 && (hasIdemToken || ((flags & FrameFlags.RpcRequest) != 0 && inbound.RequestId != 0)))
             {
-                var key = hasIdemToken
-                    ? RequestDeduplicator.Key.OfIdemToken(session.UserId, inbound.MsgId, inbound.IdemToken)
-                    : RequestDeduplicator.Key.OfRequest(
-                        session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
-                if (!_dedupe.TryBegin(key, out var cachedFrame))
+                if (hasIdemToken)
                 {
-                    // 重放：把第一次的响应再发一遍；还在执行时什么都不发，
-                    // 因为那次的响应会带回同一个 RequestId。
-                    // 空数组 = Notify 那次已完成、无事可回（见 CompleteWithoutReply）。
-                    if (cachedFrame is { Length: > 0 })
-                        await session.SendEncodedAsync(RewriteRequestId(cachedFrame, inbound.RequestId))
+                    var playerKey = new PlayerDedupeKey(session.UserId, inbound.MsgId, inbound.IdemToken);
+                    DedupeSlot slot;
+                    try
+                    {
+                        slot = await _playerDedupe!.TryBeginAsync(playerKey, CancellationToken.None)
                             .ConfigureAwait(false);
-                    return;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // 去重表不可用：不执行。退回本地等于把跨节点保护关掉，
+                        // 而它的症状只在「重连 + 重发」时出现——双倍发币，且没有日志。
+                        Notice?.Invoke(
+                            $"去重表不可用，已拒绝 uid={session.UserId} msg={inbound.MsgId}：{ex.Message}");
+                        if ((flags & FrameFlags.RpcRequest) != 0)
+                            await session.ReplyErrorAsync(
+                                inbound.RequestId, ErrorCodes.Unavailable, "去重表不可用，请稍后重试")
+                                .ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (!slot.IsFirst)
+                    {
+                        // 与进程内那条路径同一套语义：已完成就重放，执行中就什么都不发。
+                        if (slot.Frame is { Length: > 0 })
+                            await session.SendEncodedAsync(RewriteRequestId(slot.Frame, inbound.RequestId))
+                                .ConfigureAwait(false);
+                        return;
+                    }
+
+                    dedupeKey = DedupeHandle.ForPlayer(playerKey, slot.Lease ?? string.Empty);
                 }
-                dedupeKey = key;
+                else
+                {
+                    var key = RequestDeduplicator.Key.OfRequest(
+                        session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
+                    if (!_dedupe.TryBegin(key, out var cachedFrame))
+                    {
+                        // 重放：把第一次的响应再发一遍；还在执行时什么都不发，
+                        // 因为那次的响应会带回同一个 RequestId。
+                        // 空数组 = Notify 那次已完成、无事可回（见 CompleteWithoutReply）。
+                        if (cachedFrame is { Length: > 0 })
+                            await session.SendEncodedAsync(RewriteRequestId(cachedFrame, inbound.RequestId))
+                                .ConfigureAwait(false);
+                        return;
+                    }
+                    dedupeKey = DedupeHandle.ForConnection(key);
+                }
             }
 
             var message = Serializers.Deserialize(inbound.MsgId, inbound.Payload);
@@ -1758,7 +1953,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 ApexTelemetry.Shed.Add(1);
                 // 被拒的请求根本没执行：去重键必须放手。留在「执行中」的话，
                 // 客户端照提示退避后原样重发，会被当成「还在处理」静默吞掉，直到去重窗口过期。
-                if (dedupeKey is { } shedKey) _dedupe!.Forget(shedKey);
+                if (dedupeKey is { } shedKey) await ForgetDedupeAsync(shedKey).ConfigureAwait(false);
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(inbound.RequestId, ErrorCodes.Unavailable,
                         $"本节点在途请求已达上限 {_options.MaxConcurrentHandlers}，请退避后重试").ConfigureAwait(false);
@@ -1793,7 +1988,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             {
                 // Notify 也带了幂等键：执行完了要标一声，否则重发会被当成第一次请求再执行一遍。
                 // 标成「已完成、无事可回」而不是丢掉条目。
-                if (dedupeKey is { IsPlayerScoped: true } notifyKey) _dedupe!.CompleteWithoutReply(notifyKey);
+                if (dedupeKey is { } notifyKey) await CompleteDedupeAsync(notifyKey, null).ConfigureAwait(false);
                 return;
             }
 
@@ -1808,8 +2003,10 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 把错误也缓存两分钟等于让玩家在两分钟内反复拿到同一个失败。
             if (dedupeKey is { } completedKey)
             {
-                if ((reply.Flags & FrameFlags.Error) == 0) _dedupe!.Complete(completedKey, FrameCodec.ToArray(reply));
-                else _dedupe!.Forget(completedKey);
+                if ((reply.Flags & FrameFlags.Error) == 0)
+                    await CompleteDedupeAsync(completedKey, FrameCodec.ToArray(reply)).ConfigureAwait(false);
+                else
+                    await ForgetDedupeAsync(completedKey).ConfigureAwait(false);
             }
             await session.SendFrameAsync(reply).ConfigureAwait(false);
         }
@@ -1827,16 +2024,17 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     // 放手的话，同一个 RequestId/幂等键的重发会把同一笔操作再做一遍。
                     // 把这次的错误当成「这次请求的结果」记下来，重发拿到的是同一句话。
                     if ((flags & FrameFlags.RpcRequest) != 0)
-                        _dedupe!.Complete(failedKey,
-                            FrameCodec.ToArray(Session.BuildError(inbound.RequestId, code, Describe(ex))));
+                        await CompleteDedupeAsync(failedKey,
+                            FrameCodec.ToArray(Session.BuildError(inbound.RequestId, code, Describe(ex))))
+                            .ConfigureAwait(false);
                     else
-                        _dedupe!.CompleteWithoutReply(failedKey);
+                        await CompleteDedupeAsync(failedKey, null).ConfigureAwait(false);
                 }
                 else
                 {
                     // 其余失败必须放手：不放的话这个 (uid, 连接, MsgId, RequestId) 会永远停在「执行中」，
                     // 客户端重发只能等到 RPC 超时——比根本没做去重更糟。
-                    _dedupe!.Forget(failedKey);
+                    await ForgetDedupeAsync(failedKey).ConfigureAwait(false);
                 }
             }
             if (code == ErrorCodes.RateLimited) _metrics.RateLimited();

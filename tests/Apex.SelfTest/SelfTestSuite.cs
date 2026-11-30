@@ -840,6 +840,7 @@ public static partial class SelfTestSuite
         await PushAsync();
         await DistributionAsync();
         await IdemTokenAsync();
+        await SharedCrossNodeStoresAsync();
         await ChaosAsync();
         await BattleAsync();
         await BattleVerifyAsync();
