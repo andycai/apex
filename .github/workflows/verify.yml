@@ -30,6 +30,21 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+      # 第 6/6b 步要一个真 mysqld：「无改动的 UPDATE 也报 1 行受影响」会把冲突当成功，
+      # 只有真库并发实测看得见。CI 里跳过按失败算（verify.sh 的口径），所以这里必须起它——
+      # 少了它，CI 从第 6 步起每次都红，第 7/8 步也从没在流水线上跑过。
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: apex_probe
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
 
     steps:
       - uses: actions/checkout@v4
@@ -46,3 +61,5 @@ jobs:
         run: ./scripts/verify.sh
         env:
           APEX_MONGO_URL: mongodb://127.0.0.1:27017
+          # 6b 用它把整套自测换到 MySQL 仓储上跑；库名必须带 probe（--reset-store 的护栏）。
+          APEX_MYSQL_URL: Server=127.0.0.1;Port=3306;User ID=root;Database=apex_probe
