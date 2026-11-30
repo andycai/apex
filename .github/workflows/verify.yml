@@ -53,7 +53,7 @@ jobs:
         with:
           # 与 csproj 的 TargetFramework 对齐。本机可以装更新的 SDK，
           # 但流水线只验这一个版本，免得「本机能过、CI 不过」变成两套事实。
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       # 没有缓存：三传输自测是这份仓库耗时的大头，NuGet 还原不是。
       # 等它真的成为瓶颈再加，省下来的复杂度比省下来的秒数值钱。

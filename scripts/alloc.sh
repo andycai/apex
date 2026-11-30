@@ -7,7 +7,7 @@
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-bin=${ALLOC_BIN:-$root/samples/Server.Host/bin/Debug/net8.0/Server.Host}
+bin=${ALLOC_BIN:-$root/samples/Server.Host/bin/Debug/net10.0/Server.Host}
 [ -x "$bin" ] || { echo "找不到可执行文件：$bin（先 dotnet build samples/Server.Host）"; exit 1; }
 
 clients=${ALLOC_CLIENTS:-8}

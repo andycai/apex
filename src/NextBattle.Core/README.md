@@ -4,7 +4,7 @@
 **这里没有 `float`、没有时钟、没有随机源、没有任何包引用**——它要同时被 Unity（`Game.HotUpdate`）和服务端编译，
 两端算出逐位相同的结果，这是「前端算完、后端校验」方案能成立的地基。
 
-- 目标框架：`netstandard2.1;net8.0`（`ImplicitUsings disable`、`TreatWarningsAsErrors true`、`Deterministic true`、`RootNamespace NextBattle`）
+- 目标框架：`netstandard2.1;net10.0`（`ImplicitUsings disable`、`TreatWarningsAsErrors true`、`Deterministic true`、`RootNamespace NextBattle`）
 - 依赖：**零 PackageReference、零 ProjectReference**（硬约束，不是巧合）
 - 规模：9 个 `.cs` / 约 1424 行 + `battle-vectors.gold.txt`
 

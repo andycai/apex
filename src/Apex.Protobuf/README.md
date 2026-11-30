@@ -4,7 +4,7 @@ protobuf 适配器：把 `Google.Protobuf` 挂到 `Apex.Core` 的 `SerializerReg
 **只负责 Payload 的「对象 ↔ 字节」**——信封、路由、RPC 全在 Core 里，所以生成出来的 `.proto` 类
 不需要实现任何框架接口，也不需要 partial 补丁。
 
-- 目标框架：`net8.0`
+- 目标框架：`net10.0`
 - 依赖：`Apex.Core`、`Google.Protobuf 3.28.3`
 - 规模：1 个 `.cs` / 约 27 行
 

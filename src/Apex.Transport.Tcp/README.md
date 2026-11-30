@@ -2,7 +2,7 @@
 
 裸 TCP 传输（可选 TLS）。字节流上跑 `FrameCodec` 帧：长度前缀 + 头 + 载荷，与 WebSocket 通道上的字节逐字节相同。
 
-- 目标框架：`net8.0`
+- 目标框架：`net10.0`
 - 依赖：`Apex.Core`（零包：`System.Net.Sockets` + `System.Net.Security`）
 - 规模：3 个 `.cs` / 约 513 行
 

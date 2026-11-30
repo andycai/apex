@@ -3,7 +3,7 @@
 把多个传输挂到**同一个** `ServerHost` 上：一条连接来自 TCP、WebSocket 还是 KCP，对上层都是同一个 `IConnection`，
 于是 `PlayerSessionRegistry` / `MessageRouter` / `ActorSystem` 只有一份。
 
-- 目标框架：`net8.0`
+- 目标框架：`net10.0`
 - 依赖：`Apex.Core`（不引用具体传输，只认 `ITransport`）
 - 规模：1 个 `.cs` / 约 158 行
 

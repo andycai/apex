@@ -14,7 +14,7 @@
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-bin=${SOAK_SPLIT_BIN:-$root/samples/Server.Host/bin/Release/net8.0/Server.Host}
+bin=${SOAK_SPLIT_BIN:-$root/samples/Server.Host/bin/Release/net10.0/Server.Host}
 [ -x "$bin" ] || { echo "找不到可执行文件：$bin（先 dotnet build samples/Server.Host -c Release）"; exit 1; }
 
 clients=${SOAK_SPLIT_CLIENTS:-128}

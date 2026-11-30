@@ -41,7 +41,7 @@ done
 echo "== 卡牌+SLG 基准：$RUNS 轮 =="
 dotnet build samples/Bench.CardSlg/Bench.CardSlg.csproj -v q --nologo
 
-BIN=samples/Bench.CardSlg/bin/Debug/net8.0/Bench.CardSlg
+BIN=samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg
 [[ -x "$BIN" ]] || { echo "找不到可执行文件：$BIN" >&2; exit 1; }
 
 ARGS=(--actors "$ACTORS" --connections "$CONNECTIONS" --rate "$RATE"

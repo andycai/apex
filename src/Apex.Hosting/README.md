@@ -3,7 +3,7 @@
 进程级外壳：等停机信号 → 摘流 → 观察窗 → 停传输排空 → 给出退出码，外加只读探针与 TLS 证书装配。
 **它不知道有哪些业务**：actor 工厂、handler、中间件、仓储都由调用方装配。
 
-- 目标框架：`net8.0`
+- 目标框架：`net10.0`
 - 依赖：`Apex.Core`、`Apex.Diagnostics`、`Apex.Transport.Tcp`
 - 规模：4 个 `.cs` / 约 537 行
 

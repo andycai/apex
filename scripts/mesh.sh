@@ -35,7 +35,7 @@ trap cleanup EXIT
 echo "== 构建 =="
 dotnet build samples/Server.Host/Server.Host.csproj -v q -nologo >/dev/null || { echo "构建失败"; exit 1; }
 
-DLL=samples/Server.Host/bin/Debug/net8.0/Server.Host.dll
+DLL=samples/Server.Host/bin/Debug/net10.0/Server.Host.dll
 
 echo "== 起对端（logic-b）=="
 HEALTHZ_PORT=17312 dotnet "$DLL" --serve --port "$PORT_B" \

@@ -111,7 +111,7 @@ fi
 # --battle-bench 每轮都比一次摘要，mismatches != 0 直接非 0 退出，
 # 顺带把「单场重算够快，可以全量校验」这个前提也钉住。
 step "7/8 战斗确定性（20000 轮同输入，摘要必须逐轮相同）"
-./samples/Bench.CardSlg/bin/Debug/net8.0/Bench.CardSlg --battle-bench 20000 --battle-units 12
+./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-bench 20000 --battle-units 12
 
 # 黄金向量：跨平台一致性的钉住点。上面那一步只说「自己跑一百次一样」，
 # 它保证不了「x86 与 IL2CPP 一样」——那需要一个固定期望值。
@@ -120,7 +120,7 @@ step "7/8 战斗确定性（20000 轮同输入，摘要必须逐轮相同）"
 step "8/8 战斗黄金向量（与 gold 文件逐字节比对）"
 GOLD="src/NextBattle.Core/battle-vectors.gold.txt"
 ACTUAL="$(mktemp -t apex-vectors)"
-./samples/Bench.CardSlg/bin/Debug/net8.0/Bench.CardSlg --battle-vectors > "$ACTUAL"
+./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-vectors > "$ACTUAL"
 if ! diff -u "$GOLD" "$ACTUAL"; then
   echo "== 黄金向量不匹配：战斗结果变了或者跨平台分叉了 ==" >&2
   echo "   规则改动请升 BattleSetup.Version 并同步更新 $GOLD" >&2

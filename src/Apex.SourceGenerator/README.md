@@ -3,7 +3,7 @@
 把「运行期反射」搬到编译期的那个分析器。它读契约文件（`proto/msg_id.json` + `proto/*.proto` + `proto/topology.json`），
 产出 7 个 `.g.cs`，让 `ServerHost` 在启动时既不用扫描程序集、也不用构造 `Type`。
 
-- 目标框架：`net8.0`
+- 目标框架：`netstandard2.0`（分析器只能是它）
 - 依赖：`Microsoft.CodeAnalysis.CSharp 4.8.0`、`System.Collections.Immutable 8.0.0`（均 `PrivateAssets=all`）
 - **不引用 `Apex.Core`**：只按符号名字识别 `MessageHandlerBase<,>` 等，避免「生成器与框架互相引用」的鸡生蛋问题
 - 规模：6 个 `.cs` / 约 1383 行

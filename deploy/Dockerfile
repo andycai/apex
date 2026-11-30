@@ -15,7 +15,7 @@
 
 # syntax=docker/dockerfile:1
 
-FROM mcr.microsoft.com/dotnet/sdk:8.0-jammy AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
 # binutils 必须显式装：ILC 用 `-fuse-ld=bfd` 调 ld.bfd，而它只是 clang 的 Recommends，
 # 在 --no-install-recommends 下不会被带上 —— 症状是编译全部通过、最后一步链接报
 # `clang : error : linker command failed`（真正的 ld 错误被 MSB3073 吞掉）。
@@ -47,7 +47,7 @@ RUN ARCH="${TARGETARCH:-$(uname -m)}" \
  && dotnet publish samples/Server.Host -c Release -r "linux-${RID}" \
       -p:ApexPublishAot=true -o /out -v q --nologo
 
-FROM mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy
+FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble
 
 # 非 root 是硬要求：一个跑游戏逻辑的进程被拿下时，能读 /etc/shadow 与否是两回事。
 RUN groupadd --system --gid 10001 apex \

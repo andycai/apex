@@ -3,7 +3,7 @@
 MongoDB 适配器：状态（整份 + 分区）、outbox、定时器、审计、战斗录像。
 框架只定义了契约（`Apex.Core/Persistence/`），实现全部在这里。
 
-- 目标框架：`net8.0`
+- 目标框架：`net10.0`
 - 依赖：`Apex.Core`、`NextBattle.Core`（录像复用了战斗模型）、`MongoDB.Driver 3.14.1`
 - 规模：7 个 `.cs` / 约 1404 行
 

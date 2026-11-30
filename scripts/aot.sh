@@ -26,7 +26,7 @@ dotnet publish samples/Server.Host -c Release -r "$RID" -p:ApexPublishAot=true -
 
 BIN="${OUT}/Server.Host"
 [ -x "${BIN}" ] || { echo "发布件不存在：$BIN"; exit 1; }
-echo "  产物 $(du -h "${BIN}" | cut -f1)（对比：JIT 的 dll 目录 $(du -sh samples/Server.Host/bin/Release/net8.0 2>/dev/null | cut -f1)）"
+echo "  产物 $(du -h "${BIN}" | cut -f1)（对比：JIT 的 dll 目录 $(du -sh samples/Server.Host/bin/Release/net10.0 2>/dev/null | cut -f1)）"
 
 # 自测跑在发布件上：Check/CheckEq 有任一失败就非 0，set -e 直接终止。
 # 只跑默认传输：ws/kcp 的实现差异在 verify.sh 第 4 步由 JIT 覆盖，AOT 要验的是「有没有反射依赖」。

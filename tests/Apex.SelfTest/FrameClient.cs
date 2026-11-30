@@ -69,7 +69,7 @@ internal sealed class FrameClient : IDisposable
         using var created = request.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
         // 重新导入一次：Windows 上 CreateSelfSigned 产出的私钥有时不可用于 SslStream
-        return new X509Certificate2(created.Export(X509ContentType.Pfx));
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null);
     }
 
     public async Task SendAsync(byte[] data, CancellationToken ct = default)

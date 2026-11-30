@@ -3,7 +3,7 @@
 MySQL 适配器：状态、分区、outbox、定时器、审计、战斗录像。与 `Apex.Persistence.Mongo` **共享契约、不共享代码**——
 两边逐字段对应，换库时改的是装配行，不是业务行。
 
-- 目标框架：`net8.0`
+- 目标框架：`net10.0`
 - 依赖：`Apex.Core`、`NextBattle.Core`、`MySqlConnector 2.6.2`
 - 规模：9 个 `.cs` / 约 1570 行
 

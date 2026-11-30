@@ -3,7 +3,7 @@
 最小 WebSocket 传输：`HttpListener` 握手 + 每连接一个读循环。一条 WS 二进制消息 = **一个** `FrameCodec` 帧，
 与 TCP 上的字节流逐字节相同。
 
-- 目标框架：`net8.0`
+- 目标框架：`net10.0`
 - 依赖：`Apex.Core`（零包：`System.Net.HttpListener`）
 - 规模：1 个 `.cs` / 约 239 行
 

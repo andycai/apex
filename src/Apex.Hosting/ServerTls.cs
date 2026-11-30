@@ -26,7 +26,7 @@ public static class ServerTls
         if (string.IsNullOrWhiteSpace(pfxPath))
             throw new ArgumentException("pfx 路径不能为空", nameof(pfxPath));
         // 用 MachineKeySet 不需要：服务端只需要私钥在本进程内可读一遍。
-        var cert = new X509Certificate2(pfxPath, password);
+        var cert = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, password);
         return new TlsServerOptions { Certificate = cert };
     }
 
@@ -59,7 +59,7 @@ public static class ServerTls
         // 会让刚生成的证书在慢一秒的机器上被判「尚未生效」。
         using var created = request.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(1));
         // 重新导入一次：Windows 上 CreateSelfSigned 产出的私钥有时不可用于 SslStream。
-        return new X509Certificate2(created.Export(X509ContentType.Pfx));
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null);
     }
 
     /// <summary>证书指纹（SHA-256），用来在日志里说清「现在用的是哪一张」。</summary>
