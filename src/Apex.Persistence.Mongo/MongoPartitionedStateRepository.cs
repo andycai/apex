@@ -132,6 +132,8 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateB
     {
         foreach (var partition in _shapeSample.Partitions)
         {
+            // 先按类型判：样本里的字典是空的，下面那次真序列化对非字符串键是盲的。
+            MongoShapeGuard.Verify(_shapeSample.BodyTypeOf(partition), $"{typeof(TState).Name} 的分区「{partition.Name}」");
             object body = _shapeSample.BodyOf(partition);
             try
             {

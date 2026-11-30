@@ -847,6 +847,7 @@ public static partial class SelfTestSuite
         await DeviceKickAsync();
         await AdminMessagesAsync();
         PartitionContractAsync();
+        MongoShapeChecks();
         await WriteBatchAsync();
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();

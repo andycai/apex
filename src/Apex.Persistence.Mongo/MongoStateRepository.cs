@@ -131,6 +131,8 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
     {
         EnsureReflectionAvailable();
         var name = collectionName ?? $"actor_state_{typeof(TState).Name.ToLowerInvariant()}";
+        // 形状不对就在构造期失败：否则要等某个玩家第一次往字典里放东西，那一刻的落库才炸。
+        MongoShapeGuard.Verify(typeof(TState), $"{typeof(TState).Name}（集合 {name}）");
         _collection = database.GetCollection<StateDocument<TState>>(name);
         _operationTimeout = operationTimeout ?? TimeSpan.FromSeconds(5);
     }
