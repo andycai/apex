@@ -22,8 +22,9 @@ public sealed class RedisOptions
     public TimeSpan OperationTimeout { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// 去重条目存活多久。这是**固定窗口**：从占位那一刻算起，过了这个点的重发会被当成新请求执行；
-    /// 重放不续期（续期会让一个持续重试的幂等键永远不过期，等于没有窗口）。
+    /// 去重条目存活多久。窗口从占位那一刻开始，完成时再从完成那一刻重起算一次
+    /// （让重放有一个完整窗口的寿命）；**重放本身不续期**——续期会让一个持续重试的
+    /// 幂等键永远不过期，等于没有窗口。
     /// </summary>
     public TimeSpan DedupeTtl { get; set; } = TimeSpan.FromMinutes(2);
 

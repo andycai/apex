@@ -1,6 +1,7 @@
 using Apex.Persistence.Redis;
 using Apex.Protocol;
 using Apex.Sessions;
+using StackExchange.Redis;
 
 namespace Apex.Demo;
 
@@ -43,8 +44,8 @@ public static class RedisProbe
         try
         {
             await DedupeAsync(stores, options, ct).ConfigureAwait(false);
-            await BindingsAsync(stores, ct).ConfigureAwait(false);
-            await QuotasAsync(stores, ct).ConfigureAwait(false);
+            await BindingsAsync(stores, options, ct).ConfigureAwait(false);
+            await QuotasAsync(stores, options, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -95,6 +96,19 @@ public static class RedisProbe
         SelfTestSuite.Check("空帧重放是「已完成但无事可回」，不是执行中",
             !notifyReplay.IsFirst && notifyReplay.Frame is { Length: 0 });
 
+        // 重放不续期：续期会让「重试快于 ttl 的客户端」永远不过期，等于没有窗口。
+        // 这条只能看 PTTL——重放本身每次都成功，续不续期它都一样绿。
+        var db = stores.Connection.GetDatabase();
+        // 留 200ms 的间隔再重放：不续期的话剩余寿命必须跟着减少，
+        // 续期则会跳回满窗口。比「前后各读一次直接比较」稳得多——那只有 1ms 的余量。
+        var ttlBefore = await db.KeyTimeToLiveAsync(DedupeKey(options, notifyKey)).ConfigureAwait(false);
+        await Task.Delay(200, ct).ConfigureAwait(false);
+        await stores.Dedupe.TryBeginAsync(notifyKey, ct).ConfigureAwait(false);
+        var ttlAfter = await db.KeyTimeToLiveAsync(DedupeKey(options, notifyKey)).ConfigureAwait(false);
+        SelfTestSuite.Check("重放不延长去重窗口（否则持续重试的幂等键永不过期）",
+            ttlBefore is not null && ttlAfter is not null && ttlAfter <= ttlBefore - TimeSpan.FromMilliseconds(150),
+            $"(before={ttlBefore?.TotalMilliseconds:F0}ms, after={ttlAfter?.TotalMilliseconds:F0}ms)");
+
         // 窗口过期：键自己消失，重发变回 First（代价是这一段时间外的重试会再执行一次，
         // 所以 DedupeTtl 必须覆盖客户端重试的窗口，而不是随便设）。
         await Task.Delay(options.DedupeTtl + TimeSpan.FromMilliseconds(400), ct).ConfigureAwait(false);
@@ -102,11 +116,19 @@ public static class RedisProbe
         SelfTestSuite.Check("去重窗口过期后重新登记为 First", expired.IsFirst);
     }
 
-    private static async Task BindingsAsync(RedisCrossNodeStores stores, CancellationToken ct)
+    private static async Task BindingsAsync(RedisCrossNodeStores stores, RedisOptions options, CancellationToken ct)
     {
         var expires = DateTimeOffset.UtcNow.AddMinutes(5);
         await stores.Bindings.BindAsync(new PlayerBinding(9001, "node-1", 111, expires), ct)
             .ConfigureAwait(false);
+
+        // 写入得原子：HSET 与 PEXPIREAT 分开做的话，两步之间崩掉就留下一条永远不过期的
+        // 死绑定。看 PTTL 才看得见——查回来的内容一模一样。
+        var ttl = await stores.Connection.GetDatabase().KeyTimeToLiveAsync(BindKey(options, 9001))
+            .ConfigureAwait(false);
+        SelfTestSuite.Check("绑定写入同时带上 TTL（原子写，不会留下永不过期的死节点）",
+            ttl is { } t && t > TimeSpan.FromMinutes(4) && t <= TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(2),
+            $"(ttl={ttl?.TotalSeconds:F0}s)");
 
         var found = await stores.Bindings.LookupAsync(9001, ct).ConfigureAwait(false);
         SelfTestSuite.CheckEq("绑定读回节点名", found?.NodeId, "node-1");
@@ -124,7 +146,7 @@ public static class RedisProbe
             await stores.Bindings.LookupAsync(9001, ct).ConfigureAwait(false) is null);
     }
 
-    private static async Task QuotasAsync(RedisCrossNodeStores stores, CancellationToken ct)
+    private static async Task QuotasAsync(RedisCrossNodeStores stores, RedisOptions options, CancellationToken ct)
     {
         var quota = new MessageQuota(PerSecond: 1, Burst: 3);
         int allowed = 0;
@@ -141,7 +163,30 @@ public static class RedisProbe
 
         SelfTestSuite.Check("不同 MsgId 各自一个桶",
             await stores.Quotas.TryConsumeAsync(9002, 1002, quota, ct).ConfigureAwait(false));
+
+        // 时钟回拨（NTP step / 虚机迁移）：桶里的 ts 在未来时，差额为负会把桶扣成负数，
+        // 之后要拒到时钟追平为止。往 ts 里预置一个未来时间就是在模拟这件事。
+        var db = stores.Connection.GetDatabase();
+        var rollbackKey = QuotaKey(options, 9003, 1001);
+        await db.HashSetAsync(rollbackKey, [
+            new HashEntry("tokens", 2),
+            new HashEntry("ts", DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeMilliseconds()),
+        ]).ConfigureAwait(false);
+        var allowedAfterRollback = await stores.Quotas.TryConsumeAsync(9003, 1001, quota, ct).ConfigureAwait(false);
+        var tokensAfter = double.Parse(
+            (await db.HashGetAsync(rollbackKey, "tokens").ConfigureAwait(false)).ToString(),
+            System.Globalization.CultureInfo.InvariantCulture);
+        SelfTestSuite.Check("服务端时钟回拨时不把桶扣成负数（照常放行一次）",
+            allowedAfterRollback && tokensAfter >= 1, $"(tokens={tokensAfter:F2})");
     }
+
+    private static RedisKey DedupeKey(RedisOptions options, PlayerDedupeKey key) =>
+        $"{options.KeyPrefix}:dedupe:{key.Uid}:{key.MsgId}:{key.IdemToken}";
+
+    private static RedisKey BindKey(RedisOptions options, long uid) => $"{options.KeyPrefix}:bind:{uid}";
+
+    private static RedisKey QuotaKey(RedisOptions options, long uid, int msgId) =>
+        $"{options.KeyPrefix}:quota:{uid}:{msgId}";
 
     private static async Task ClearAsync(RedisCrossNodeStores stores, RedisOptions options)
     {

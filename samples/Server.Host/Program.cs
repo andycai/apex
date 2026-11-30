@@ -559,7 +559,11 @@ internal static class Program
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                Console.Error.WriteLine($"--redis-probe {redisProbe} 连不上：{ex.Message}");
+                // 驱动那句话能印一行 900 多字符的客户端状态转储，运维要的是「连不上哪」：
+                // 与上面的 Mongo 探针同一口径——取第一行再截断。
+                var firstLine = ex.Message.Split('\n')[0].Trim();
+                if (firstLine.Length > 220) firstLine = firstLine[..220] + "…";
+                Console.Error.WriteLine($"--redis-probe {redisProbe} 连不上：{firstLine}");
                 return 2;
             }
 
