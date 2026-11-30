@@ -3,12 +3,9 @@
   <!--
     跨仓版本边界。
     ==============
-    业务仓（../next/Server/Host）现在用 8 个 ProjectReference 直接指向这里的源码。
-    那意味着「框架改了行代码」与「业务要发版」之间没有任何边界：业务仓 clone 下来的
-    永远是 apex 的 HEAD，构建结果取决于别人今天提交了什么。
-
-    这里把框架做成可打包的一组 NuGet 包，业务仓改成 PackageReference + 钉住版本号，
-    于是「升级框架」变成一次显式的版本变更，而不是 git pull 的副作用。
+    业务仓（../next/Server）通过 PackageReference 钉住版本，包来自它自己仓库里的
+    Server/packages/apex；「升级框架」因此是一次显式的版本变更，而不是 git pull 的副作用。
+    两边同时改时用源码模式：显式传 ApexSourceDir（见 next/Server/Directory.Build.props）。
 
     版本号只有一个来源：下面这一行。所有 src/ 下的工程共用它——
     混版本是这类拆分最典型的坑：Core 是 1.2 而 Transport 还是 1.1，
