@@ -12,7 +12,7 @@
 ## 0. 一页速查
 
 ```bash
-git clone <repo> && cd nexts
+git clone <repo> && cd apex
 dotnet build Apex.sln                      # 构建（含源生成器）
 dotnet run --project samples/Server.Host   # 默认形态：跑一整套自测，不是起服务
 ./scripts/verify.sh                        # 提交前的唯一判据，退出码 0 才算过

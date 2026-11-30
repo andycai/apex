@@ -44,6 +44,16 @@
 
 - **旧部署的配置会静默回到默认值。** 仍用 `NEXTS_MONGO_URL` 的机器不会再连到指定 mongod，而是走默认 `mongodb://127.0.0.1:27017`。这是硬切要付的代价，改配置即可。
 - **`nexts` 库里的状态不会被新版本读到。** 需要保留数据时手工迁移或改库名。
-- **同一套名字在四个位置不再一致**：代码与运维词汇是 `Apex`，跨仓坐标与检出目录仍是 `nexts`。看到 `nexts` 时按「另一侧的位置」理解，不要顺手改成 `apex`——那会打断 `check_kcp_vendor.py` 的双份拷贝比对与兄弟仓的联调。
+- **同一套名字在四个位置不再一致**：代码与运维词汇是 `Apex`，跨仓坐标与检出目录仍是 `nexts`（2026-11-30 起仓库名与检出目录已改为 `apex`，见文末「后续」）。看到 `nexts` 时按「另一侧的位置」理解，不要顺手改成 `apex`——那会打断 `check_kcp_vendor.py` 的双份拷贝比对与兄弟仓的联调。
 - **打包元数据会先指向一个还没改名的仓库。** `Directory.Build.props` 的 `PackageProjectUrl` / `RepositoryUrl` 已写成 `https://github.com/andycai/apex`，而 GitHub 仓库此刻仍叫 `nexts`——在这两处同步之前，nupkg 里的链接是死链。取舍是：让发布物跟随目标名（改名后即一致），而不是锁定旧名再改一次。
 - **收益**：改名之后没有一处需要「先读新名再退回旧名」的分支，诊断号、包 ID 与库名都只有一种写法。
+
+## 后续：仓库名与检出目录已改为 `apex`（2026-11-30）
+
+上次决策把「GitHub 仓库名与检出目录也一起改」留作独立动作，该动作已完成，事实更新如下（决策本体不变）：
+
+- GitHub 仓库名与 origin 均为 `https://github.com/andycai/apex.git`；本机检出目录为 `/Users/andy/Workspace/github/andycai/apex`（旧路径 `.../andycai/nexts` 已不存在）。
+- `package.json` / `package-lock.json` 的 `name` 为 `apex`；`USAGE.md` 的 clone 步骤已改成 `cd apex`。
+- `Directory.Build.props` 的 `PackageProjectUrl` / `RepositoryUrl` 与仓库名一致，nupkg 里的链接不再是死链。
+- 兄弟仓 CI 里的 `NEXTS_ROOT` / `NEXTS_REPO_TOKEN`、checkout 目录 `nexts-src` 不在本仓内，本仓无入站引用，仍需两侧同步时才改。
+- MongoDB 旧库 `nexts` 的存量状态依旧不会被读到（原「后果」不变，需要时手工迁移）。
