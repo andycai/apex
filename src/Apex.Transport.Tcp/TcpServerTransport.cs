@@ -101,12 +101,15 @@ public sealed class TcpServerTransport : ITransport
     public async Task StopAsync()
     {
         _stopCts?.Cancel();
-        _listener?.Stop();
+        try { _listener?.Stop(); } catch (Exception) { }
         foreach (var conn in _connections.Values) conn.Close();
         if (_acceptLoop is not null)
         {
+            // 接入循环的任何失败都不能让停止失败：宿主只在传输停成功后才置「输入已关」，
+            // 这里一抛，每次停机重试都会再 await 同一个已失败的任务，永远走不到 Actor 的最终落库。
+            // 出错这件事交给 AcceptError 报（安全触发，订阅方抛异常也不会带塌这条路径）。
             try { await _acceptLoop.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
+            catch (Exception ex) { TransportEvents.Raise(AcceptError, ex); }
         }
     }
 
@@ -127,12 +130,14 @@ public sealed class TcpServerTransport : ITransport
             }
             catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
+            // 监听器已停但取消信号还没到（StopAsync 先 Stop 再等循环）：正常停机，不是故障。
+            catch (InvalidOperationException) when (ct.IsCancellationRequested) { return; }
             catch (SocketException ex)
             {
                 // try 包住整个 while 的话，一次 EMFILE / ECONNABORTED 就让服务端
                 // 永久不再接受连接（进程活着、端口在听，但没人 accept），且静默：
                 // 这里只让当前这次失败退出，退避后继续。
-                AcceptError?.Invoke(ex);
+                TransportEvents.Raise(AcceptError, ex);
                 try { await Task.Delay(TimeSpan.FromMilliseconds(100), ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
                 continue;
@@ -156,7 +161,7 @@ public sealed class TcpServerTransport : ITransport
             // TLS 下 Start 里先握手、成功后才 OnConnected：业务层永远看不到一条
             // 还没加密的连接，握手期间也不占业务层的连接名额。
             var conn = new TcpConnection(id, client, _sink!, OnClosed, _tls,
-                ex => HandshakeError?.Invoke(ex));
+                ex => TransportEvents.Raise(HandshakeError, ex));
             _connections[id] = conn;
             conn.Start();
         }

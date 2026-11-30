@@ -74,6 +74,9 @@ public sealed class WebSocketServerTransport : ITransport
     /// <summary>实际监听端口。port 传 0 时由系统分配，但 <see cref="StartAsync"/> 之后才有值。</summary>
     public int BoundPort { get; private set; }
 
+    /// <summary>当前在线连接数。与 <c>KcpServerTransport</c> / <c>CompositeTransport</c> 同名同义：诊断与自测用。</summary>
+    public int ConnectionCount => _connections.Count;
+
     public void Attach(ITransportSink sink) => _sink = sink;
 
     public Task StartAsync(CancellationToken ct)
@@ -103,7 +106,7 @@ public sealed class WebSocketServerTransport : ITransport
             // 这里一抛，每次停机重试都会再 await 同一个已失败的任务，永远走不到 Actor 的最终落库。
             // 出错这件事交给 AcceptError 报（订阅方自己记日志）。
             try { await _acceptLoop.ConfigureAwait(false); }
-            catch (Exception ex) { AcceptError?.Invoke(ex); }
+            catch (Exception ex) { TransportEvents.Raise(AcceptError, ex); }
         }
     }
 
@@ -130,7 +133,7 @@ public sealed class WebSocketServerTransport : ITransport
             catch (SocketException ex)
             {
                 // 文件句柄耗尽之类：报出去，退避一下继续接，而不是让接入循环永久停掉。
-                AcceptError?.Invoke(ex);
+                TransportEvents.Raise(AcceptError, ex);
                 try { await Task.Delay(100, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
                 continue;
@@ -214,7 +217,7 @@ public sealed class WebSocketServerTransport : ITransport
         catch (Exception ex)
         {
             client.Dispose();
-            AcceptError?.Invoke(ex);
+            TransportEvents.Raise(AcceptError, ex);
         }
         finally
         {

@@ -76,8 +76,12 @@ internal static class Program
             return 2;
         }
         catch (Exception ex) when (!serving
-                                   && (ex is MongoDB.Driver.MongoException or TimeoutException
+                                   && (ex is MongoDB.Driver.MongoException
                                        or System.Net.Sockets.SocketException
+                                       // 超时必须带 Mongo 的根因才算「连不上库」：普通 TimeoutException
+                                       // 是自测里某条等待超时（实测被误标成 [mongo] 连不上库），
+                                       // 把它归到库故障会让真正的原因消失在一句错话里。
+                                       or TimeoutException { InnerException: MongoDB.Driver.MongoException }
                                        or InvalidOperationException { InnerException: MongoDB.Driver.MongoException }))
         {
             // 驱动那句话本身能印二十行（选择器、拓扑、心跳异常…），运维要的是「连不上哪」：
@@ -118,6 +122,8 @@ internal static class Program
             return await OnlyAsync(SelfTestSuite.StopDeadlineOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--ws-handshake-only") >= 0)
             return await OnlyAsync(SelfTestSuite.WsHandshakeOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--transport-stop-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.TransportStopOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--mongo-shape-only") >= 0)
             return await OnlyAsync(SelfTestSuite.MongoShapeOnlyAsync).ConfigureAwait(false);
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
@@ -281,6 +287,7 @@ internal static class Program
                           || Array.IndexOf(args, "--ask-outcome-only") >= 0
                           || Array.IndexOf(args, "--stop-deadline-only") >= 0
                           || Array.IndexOf(args, "--ws-handshake-only") >= 0
+                          || Array.IndexOf(args, "--transport-stop-only") >= 0
                           || Array.IndexOf(args, "--mongo-shape-only") >= 0))
             throw new ArgumentException(
                 "--schema-rollback-to 只在整套自测或服务启动这条路径上生效；和 --*-probe、--dump、--restore、--inspect、"

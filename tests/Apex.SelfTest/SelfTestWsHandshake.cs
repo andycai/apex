@@ -48,6 +48,9 @@ public static partial class SelfTestSuite
         {
             await host.DisposeAsync().ConfigureAwait(false);
         }
+
+        // 并进同一个入口：以前这条只在 --ws-handshake-only 里跑，整套自测（verify.sh）永远看不到它。
+        await WsRejectedConnectionIsCleanedUpAsync().ConfigureAwait(false);
     }
 
     /// <summary>订阅方在 OnConnected 里拒收：连接必须被摘掉并关掉，接入循环要继续接下一个。</summary>
@@ -56,16 +59,28 @@ public static partial class SelfTestSuite
         var sink = new RejectingSink();
         var transport = new WebSocketServerTransport(IPAddress.Loopback, 0);
         var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        // 等到「回调真的发生了」再断言，而不是等 sink 抛异常那一刻就去数：
+        // 实现是 Close() 之后才调 AcceptError，抢跑会时红时绿（实测 20 次里 9 次红）。
+        var reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         transport.Attach(sink);
-        transport.AcceptError += errors.Enqueue;
+        transport.AcceptError += error =>
+        {
+            errors.Enqueue(error);
+            reported.TrySetResult();
+        };
         await transport.StartAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             CheckEq("[RWs] 订阅方拒收时不再给客户端 101 之外的承诺（握手照常回包，随后断开）",
                 await StatusAsync(transport.BoundPort, Upgrade("/ws/", "x", version: "13")).ConfigureAwait(false), 101);
             await sink.Rejected.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await reported.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
             Check("[RWs] 订阅方拒收被报成错误（不是静默丢弃）", errors.Count == 1,
                 $"AcceptError 次数={errors.Count}");
+            // 核心是清理：连接必须已从在线表摘掉并关闭。断言 AcceptError 次数区分不出修复前后
+            // （修复前外层 catch 也会报错），只有在线表里还有没有它才区分得出。
+            Check("[RWs] 被拒的连接已从在线表摘除（不会变成没人消费的黑洞）",
+                transport.ConnectionCount == 0, "连接数=" + transport.ConnectionCount);
 
             // 拒收之后接入循环仍在工作：把拒收关掉，下一条连接必须被正常接收。
             sink.Throw = false;

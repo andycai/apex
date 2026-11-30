@@ -128,11 +128,8 @@ public static partial class SelfTestSuite
         return Task.CompletedTask;
     }
 
-    public static async Task WsHandshakeOnlyAsync()
-    {
-        await WsHandshakeAsync().ConfigureAwait(false);
-        await WsRejectedConnectionIsCleanedUpAsync().ConfigureAwait(false);
-    }
+    public static Task WsHandshakeOnlyAsync() => WsHandshakeAsync();
+    public static Task TransportStopOnlyAsync() => TransportStopAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
         IStateRepository<PlayerState> repository, bool usingDurableStore)
@@ -867,6 +864,7 @@ public static partial class SelfTestSuite
         await AskOutcomeAsync();
         await MessageBoundaryAsync();
         await WsHandshakeAsync();
+        await TransportStopAsync();
         return _failures;
     }
 
