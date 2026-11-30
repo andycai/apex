@@ -126,11 +126,13 @@ public static partial class SelfTestSuite
             {
                 await actors.AskAsync<CoinsDto>(player, new AddCoins(5, "flaky-1")).ConfigureAwait(false);
             }
-            catch (IOException)
+            catch (TimeoutException ex) when (ex.GetType().Name == "ActorOutcomeUnknownException"
+                                               && ex.InnerException is IOException)
             {
+                // IO 失败发生在「请求已发出」之后，库里可能已经写入：报「结果未知」，原因留在 InnerException。
                 firstFailed = true;
             }
-            Check("[77] 第一次落库失败把异常交给了调用方", firstFailed);
+            Check("[77] 第一次落库失败把异常交给了调用方（结果未知，原因是 IOException）", firstFailed);
 
             // 失败的那 5 分不能留在库里：重载后的实例从 0 开始，这笔新的 +5 才是 5。
             await actors.AskAsync<CoinsDto>(player, new AddCoins(5, "flaky-2")).ConfigureAwait(false);

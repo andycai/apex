@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using Apex.Actors;
 using Apex.Persistence;
 using Apex.Protocol;
 using Apex.Server;
+using Apex.Time;
 using Apex.Transport;
 
 namespace Apex.Demo;
@@ -92,6 +94,7 @@ public static partial class SelfTestSuite
 
         await HostStopBoundedAsync();
         await GameHostRetryAsync();
+        await StopDeadlineCoversAllWaitsAsync();
     }
 
     /// <summary>
@@ -246,6 +249,132 @@ public static partial class SelfTestSuite
         Check($"[RStop] {label}重试完成原写入并最终落库", saved?.State.Coins == 24
             && host.Actors.Count == 0 && transport.DisposeCount == 1 && transport.StopCount == 1);
         await host.Actors.DisposeAsync();
+    }
+
+    /// <summary>
+    /// 停机时限要罩住所有等待，而不只是「最终落库」那一次：
+    ///
+    /// <para>
+    /// ① 过了整轮时限的实例不能再开始停止。一调用 <c>StopAsync</c> 就封邮箱并开始落库，
+    /// 时限已过才发现并报超时，等于给排在后面的每个实例都白白发起一次写——并发上限形同虚设，
+    /// 而库慢、脏实例多恰好是这个上限要防的场景。
+    /// </para>
+    /// <para>
+    /// ② 槽门被一次卡住的停止握着时，有界停机不能被这把门重新拖成无限挂起；
+    /// ③ 销毁容器也不能被空闲清扫器里那次卡住的最终落库挂住（否则 SIGTERM 只等得到 SIGKILL）。
+    /// </para>
+    /// </summary>
+    private static async Task StopDeadlineCoversAllWaitsAsync()
+    {
+        // ① 33 个实例 > 并发上限 32：前 32 个卡在最终落库上，第 33 个必须根本不开始停止。
+        const int parallel = 32, total = 33;
+        var repo = new HeldSaveRepository();
+        var system = new ActorSystem((id, clock) => new FlushProbeActor(id, repo, clock,
+            persistInterval: TimeSpan.FromHours(1)));
+        var ids = Enumerable.Range(0, total).Select(i => ActorId.Player(9800 + i)).ToArray();
+        try
+        {
+            foreach (var id in ids) await system.AskAsync<CoinsDto>(id, new Deposit(1)).ConfigureAwait(false);
+
+            var stop = system.StopAllAsync(TimeSpan.FromMilliseconds(400));
+            bool finished = await Task.WhenAny(stop, Task.Delay(TimeSpan.FromSeconds(20))) == stop;
+            Check("[RStop] 多个实例同时卡在最终落库上，整轮停机仍在时限内返回", finished);
+            if (!finished)
+            {
+                repo.Release.TrySetResult();
+                await stop.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            }
+            else
+            {
+                Exception? error = null;
+                try { await stop.ConfigureAwait(false); } catch (Exception ex) { error = ex; }
+                Check("[RStop] 超时如实报告为失败（AggregateException 里带 TimeoutException）",
+                    error is AggregateException agg && agg.InnerExceptions.Any(e => e is TimeoutException));
+            }
+
+            // 基线在这里会给第 33 个也发起一次落库（并发上限被绕开）；修复后它不开始。
+            await Task.Delay(300).ConfigureAwait(false);
+            CheckEq("[RStop] 过了整轮时限就不再发起新的最终落库（并发上限不被绕开）",
+                repo.Started.Count, parallel);
+
+            repo.Release.TrySetResult();
+            await system.StopAllAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            CheckEq("[RStop] 释放写之后重试把余下的实例全部停完", system.Count, 0);
+        }
+        finally
+        {
+            repo.Release.TrySetResult();
+            try { await system.DisposeAsync().ConfigureAwait(false); } catch (Exception) { }
+        }
+
+        // ② 槽门被卡住的停止握着：有界停机不能无限等门。
+        // ③ 销毁容器：清扫器里那次卡住的最终落库不能把 Dispose 挂住。
+        var stuckRepo = new HeldSaveRepository();
+        var clock = new ManualClock();
+        var idle = new ActorSystem((id, c) => new FlushProbeActor(id, stuckRepo, c,
+                persistInterval: TimeSpan.FromHours(1)),
+            idleTimeout: TimeSpan.FromSeconds(1), clock: clock, stopTimeout: TimeSpan.FromSeconds(1));
+        var stuckId = ActorId.Player(9880);
+        try
+        {
+            await idle.AskAsync<CoinsDto>(stuckId, new Deposit(3)).ConfigureAwait(false);
+            clock.Advance(TimeSpan.FromSeconds(10));
+            // 清扫器每轮至少 5s；它取到实例后会在最终落库上停住并一直握着槽门。
+            await stuckRepo.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+
+            var bounded = Task.Run(async () =>
+            {
+                try { await idle.StopAllAsync(TimeSpan.FromMilliseconds(200)).ConfigureAwait(false); return (Exception?)null; }
+                catch (Exception ex) { return ex; }
+            });
+            bool gateReturned = await Task.WhenAny(bounded, Task.Delay(TimeSpan.FromSeconds(5))) == bounded;
+            Check("[RStop] 槽门被卡住的停止握着时，有界停机仍在时限内交还控制权", gateReturned);
+            if (gateReturned)
+            {
+                Check("[RStop] 槽门等不到时如实报超时（不是静默跳过）",
+                    await bounded.ConfigureAwait(false) is AggregateException);
+            }
+            else
+            {
+                stuckRepo.Release.TrySetResult();
+                await bounded.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            }
+
+            var dispose = Task.Run(async () =>
+            {
+                try { await idle.DisposeAsync().ConfigureAwait(false); } catch (Exception) { }
+            });
+            bool disposeReturned = await Task.WhenAny(dispose, Task.Delay(TimeSpan.FromSeconds(5))) == dispose;
+            Check("[RStop] 销毁容器不被清扫器里卡住的最终落库挂住", disposeReturned);
+            stuckRepo.Release.TrySetResult();
+            await dispose.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        }
+        finally
+        {
+            stuckRepo.Release.TrySetResult();
+        }
+    }
+
+    /// <summary>所有落库都记一次「尝试」并停在 Release 上：模拟「请求发出、库没回应」。</summary>
+    private sealed class HeldSaveRepository : IStateRepository<PlayerState>
+    {
+        private readonly InMemoryStateRepository<PlayerState> _inner = new();
+        public readonly ConcurrentDictionary<string, byte> Started = new();
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
+            => _inner.LoadAsync(key, ct);
+
+        public async Task<long> SaveAsync(StateKey key, PlayerState state, long version, long? fence, CancellationToken ct)
+        {
+            Started.TryAdd(key.Value, 0);
+            Entered.TrySetResult();
+            await Release.Task.ConfigureAwait(false);
+            return await _inner.SaveAsync(key, state, version, fence, ct).ConfigureAwait(false);
+        }
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);
     }
 
     private static async Task<Exception?> StopFailureAsync(Task task)

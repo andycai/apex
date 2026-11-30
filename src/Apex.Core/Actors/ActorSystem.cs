@@ -434,7 +434,21 @@ public sealed class ActorSystem : IAsyncDisposable
                     {
                         if (Volatile.Read(ref slot.Users) != 0) continue;
                         if (_clock.UtcNow.UtcDateTime - slot.Actor.Value.LastActiveUtc < _idleTimeout) continue;
-                        await slot.Actor.Value.StopAsync().ConfigureAwait(false);
+                        var stopping = slot.Actor.Value.StopAsync();
+                        try
+                        {
+                            // 等最终落库期间一直握着槽门（回收完成前不能建第二个实例），所以这一等必须能被打断：
+                            // 一次永不返回的写会让清扫器连同槽门一起挂死，销毁容器时 await 清扫器就无限等，
+                            // 有界停机从此失效。
+                            await stopping.WaitAsync(ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            // 容器正在销毁：不再替这次停止占着槽门。它在后台照常跑完，
+                            // StopAllAsync 随后接着等同一次停止（ActorBase.StopAsync 对并发调用串行），不会再起一份。
+                            ObserveFault(stopping);
+                            return;
+                        }
                         _actors.TryRemove(new KeyValuePair<ActorId, Slot>(kv.Key, slot));
                     }
                     catch (Exception ex) { ActorError?.Invoke(kv.Key, ex); }
@@ -524,7 +538,18 @@ public sealed class ActorSystem : IAsyncDisposable
 
     private async Task StopSlotAsync(ActorId id, Slot slot, long deadline)
     {
-        await slot.Gate.WaitAsync().ConfigureAwait(false);
+        // 槽门的等待同样算在整轮时限里：门可能正被空闲清扫器握着，而它在等一次永不返回的写。
+        // 这里无限等，「有界停机」就从第一个这样的槽开始重新变成无限挂起。
+        if (deadline == long.MaxValue)
+        {
+            await slot.Gate.WaitAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            long wait = deadline - _clock.TimestampMs;
+            if (wait <= 0 || !await slot.Gate.WaitAsync(TimeSpan.FromMilliseconds(wait)).ConfigureAwait(false))
+                throw new TimeoutException($"Actor {id} 的槽门在停机时限内没有等到（它正在被停止或回收），保留实例以便重试");
+        }
         try
         {
             // 等这个槽上在途的调用退出。以前靠一只 TaskCompletionSource 在 0→1 时重建来通知，
@@ -539,6 +564,13 @@ public sealed class ActorSystem : IAsyncDisposable
             }
             if (slot.Actor.IsValueCreated)
             {
+                // 先看时限、再动手：StopAsync 一调用就封邮箱并开始最终落库。时限已过才发现并报超时，
+                // 等于给排在后面的每个实例都白白发起一次写——并发上限（StopParallelism）形同虚设，
+                // 而库慢、脏实例多，恰好是这个上限要防的场景。
+                long remaining = deadline == long.MaxValue ? long.MaxValue : deadline - _clock.TimestampMs;
+                if (remaining <= 0)
+                    throw new TimeoutException($"Actor {id} 在整轮停机时限内没轮到，没有开始停止，保留实例以便重试");
+
                 var stopping = slot.Actor.Value.StopAsync();
                 if (deadline == long.MaxValue)
                 {
@@ -546,20 +578,24 @@ public sealed class ActorSystem : IAsyncDisposable
                 }
                 else
                 {
-                    long remaining = deadline - _clock.TimestampMs;
                     try
                     {
-                        if (remaining <= 0) throw new TimeoutException();
                         await stopping.WaitAsync(TimeSpan.FromMilliseconds(remaining)).ConfigureAwait(false);
                     }
                     catch (TimeoutException)
                     {
-                        // 不等它，但也不能让它的失败变成没人观察的异常：下一轮重试会再等同一次停止。
-                        _ = stopping.ContinueWith(
-                            static t => _ = t.Exception, CancellationToken.None,
-                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                            TaskScheduler.Default);
-                        throw new TimeoutException($"Actor {id} 的最终落库在停机时限内没有完成，保留实例以便重试");
+                        // 「时限到了」与「停止本身抛了 TimeoutException」长得一样：已经结束的按它自己的结果走
+                        //（成功就继续，失败就抛它真正的异常）。
+                        if (stopping.IsCompleted)
+                        {
+                            await stopping.ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            // 不等它，但也不能让它的失败变成没人观察的异常：下一轮重试会再等同一次停止。
+                            ObserveFault(stopping);
+                            throw new TimeoutException($"Actor {id} 的最终落库在停机时限内没有完成，保留实例以便重试");
+                        }
                     }
                 }
             }
@@ -567,6 +603,13 @@ public sealed class ActorSystem : IAsyncDisposable
         }
         finally { slot.Gate.Release(); }
     }
+
+    /// <summary>不再等这个任务了，但它之后的失败也不能变成没人观察的异常。</summary>
+    private static void ObserveFault(Task task)
+        => _ = task.ContinueWith(
+            static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
     public async ValueTask DisposeAsync()
     {
@@ -576,6 +619,7 @@ public sealed class ActorSystem : IAsyncDisposable
             _disposed = true;
         }
         // StopAll 后容器仍可复用，只有 Dispose 才终止空闲回收循环。
+        // 清扫器唯一的长等待（最终落库）可被这一取消打断，所以下面的 await 不会无限挂起。
         _stopCts.Cancel();
         await _sweeper.ConfigureAwait(false);
         await _watchdog.ConfigureAwait(false);

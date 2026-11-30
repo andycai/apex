@@ -26,9 +26,96 @@ public static partial class SelfTestSuite
 
     private static async Task AskOutcomeAsync()
     {
-        await AskTimeoutSemanticsAsync().ConfigureAwait(false);
+        await AskOutcomeActorOnlyAsync().ConfigureAwait(false);
+        // 下面两条要起一个带登录处理器的宿主，依赖整套自测之前注册好的序列化器与路由：
+        // 不能单独跑，只在整套里执行。
         await OutcomeUnknownIsNotReplayedAsync().ConfigureAwait(false);
         await ShedReleasesDedupeKeyAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>只依赖 Actor 本身的几条：不起宿主，可以单独重跑（<c>--ask-outcome-only</c>）。</summary>
+    private static async Task AskOutcomeActorOnlyAsync()
+    {
+        await AskTimeoutSemanticsAsync().ConfigureAwait(false);
+        await CommitFailureIsUnknownAsync().ConfigureAwait(false);
+        await SealedActorRejectsQueuedAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 行内提交失败：库可能已经写进去了（请求发出、响应没回来），这是「结果未知」而不是普通失败。
+    /// 报成普通失败，宿主会把它当成「没发生」放掉去重键，同一个 RequestId 的重发就再执行一遍。
+    /// </summary>
+    private static async Task CommitFailureIsUnknownAsync()
+    {
+        var repo = new SwitchableFailRepository(new InMemoryStateRepository<PlayerState>());
+        var id = new ActorId("askprobe", "commit");
+        var actor = new AskProbeActor(id, repo, SystemClock.Instance);
+        try
+        {
+            CheckEq("[RAsk] 预热：不落库的加数照常执行", await actor.AskAsync<int>(new BumpProbe()), 1);
+
+            repo.FailSaves = true;
+            var failure = await FailureOf(actor.AskAsync<string>(new CommitProbe(), TimeSpan.FromSeconds(5)))
+                .ConfigureAwait(false);
+            Check("[RAsk] 落库失败可能已写入时抛「结果未知」，不是普通失败",
+                failure?.GetType().Name == OutcomeUnknown && failure.InnerException is IOException,
+                (failure?.GetType().Name ?? "没有抛") + " ← " + (failure?.InnerException?.GetType().Name ?? "无 inner"));
+            Check("[RAsk] 「结果未知」仍然是 TimeoutException（只认超时的旧调用方照常接住）",
+                failure is TimeoutException);
+
+            // 实例封死：下一笔当场失败。若报成超时，宿主会把它误判成「结果未知」；
+            // 若真的执行，就会被改成「成功」——两种都不行。
+            var sealedFailure = await FailureOf(actor.AskAsync<int>(new BumpProbe())).ConfigureAwait(false);
+            Check("[RAsk] 提交失败后新请求当场被拒（InvalidOperationException，不是超时）",
+                sealedFailure is InvalidOperationException && sealedFailure is not TimeoutException,
+                sealedFailure?.GetType().Name ?? "没有抛");
+            CheckEq("[RAsk] 被拒的消息没有执行", actor.Count, 1);
+        }
+        finally
+        {
+            try { await actor.StopAsync().ConfigureAwait(false); } catch (Exception) { }
+        }
+    }
+
+    /// <summary>
+    /// 提交失败发生在一条消息执行中途：它后面已经排队的 Ask 不能再执行（它们的改动同样落不了库），
+    /// 必须当场以「实例已废」失败——确定的失败，宿主可以放手让客户端重试。
+    /// </summary>
+    private static async Task SealedActorRejectsQueuedAsync()
+    {
+        var repo = new SwitchableFailRepository(new InMemoryStateRepository<PlayerState>());
+        var id = new ActorId("askprobe", "sealed");
+        var actor = new AskProbeActor(id, repo, SystemClock.Instance);
+        try
+        {
+            var entered = NewSignal();
+            var release = NewSignal();
+            var holding = actor.AskAsync<string>(new HoldProbe(entered, release), TimeSpan.FromSeconds(10));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+            repo.FailSaves = true;
+            var failing = actor.AskAsync<string>(new CommitProbe(), TimeSpan.FromSeconds(10));
+            var queued = actor.AskAsync<int>(new BumpProbe(), TimeSpan.FromSeconds(10));
+            release.TrySetResult();
+
+            CheckEq("[RAsk] 封死前的最后一条消息照常完成",
+                await holding.AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false), "held");
+            var fail = await FailureOf(failing).ConfigureAwait(false);
+            Check("[RAsk] 触发封死的那条报「结果未知」或封死原因，但不吞成成功",
+                fail is not null, fail?.GetType().Name ?? "返回了成功");
+
+            var queuedFailure = await FailureOf(queued).ConfigureAwait(false);
+            Check("[RAsk] 封死后排队的消息当场失败，不是超时/结果未知",
+                queuedFailure is InvalidOperationException
+                && queuedFailure is not TimeoutException
+                && queuedFailure.Message.Contains("提交失败", StringComparison.Ordinal),
+                queuedFailure?.GetType().Name ?? "执行了");
+            CheckEq("[RAsk] 封死后排队的消息没有执行（这条用例里没有别的 Bump，计数必须是 0）", actor.Count, 0);
+        }
+        finally
+        {
+            try { await actor.StopAsync().ConfigureAwait(false); } catch (Exception) { }
+        }
     }
 
     private static async Task AskTimeoutSemanticsAsync()
@@ -210,6 +297,24 @@ public static partial class SelfTestSuite
 
     private sealed record HoldProbe(TaskCompletionSource Entered, TaskCompletionSource Release);
     private sealed record BumpProbe;
+    private sealed record CommitProbe;
+
+    /// <summary>写盘可以按需失败的仓储：故障只发生在「写」上，读照常。</summary>
+    private sealed class SwitchableFailRepository(IStateRepository<PlayerState> inner)
+        : IStateRepository<PlayerState>
+    {
+        public volatile bool FailSaves;
+
+        public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
+            => inner.LoadAsync(key, ct);
+
+        public Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
+            => FailSaves
+                ? Task.FromException<long>(new IOException("注入的落库故障"))
+                : inner.SaveAsync(key, state, expectedVersion, fence, ct);
+
+        public Task DeleteAsync(StateKey key, CancellationToken ct) => inner.DeleteAsync(key, ct);
+    }
     private sealed record ReadProbe;
     private sealed record TextProbe;
     private sealed record AskSelfProbe(ActorSystem System);
@@ -221,6 +326,9 @@ public static partial class SelfTestSuite
         public AskProbeActor(ActorId id, IStateRepository<PlayerState> repository, IClock clock)
             : base(id, repository, clock, TimeSpan.FromHours(1)) { }
 
+        /// <summary>BumpProbe 执行过的次数。封死后实例不能再 Ask，只能从外面读它。</summary>
+        public int Count => _count;
+
         protected override async ValueTask<object?> HandleAsync(object message, CancellationToken ct)
         {
             switch (message)
@@ -231,6 +339,11 @@ public static partial class SelfTestSuite
                     return "held";
                 case BumpProbe:
                     return ++_count;
+                case CommitProbe:
+                    State.Coins += 1;
+                    MarkDirty();
+                    await CommitAsync(ct).ConfigureAwait(false);
+                    return "committed";
                 case ReadProbe:
                     return _count;
                 case TextProbe:

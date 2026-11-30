@@ -106,14 +106,26 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private sealed record TellItem(object Message) : WorkItem;
     private sealed record AskItem(object Message, TaskCompletionSource<object> Tcs) : WorkItem
     {
-        private const int Queued = 0, Started = 1, Abandoned = 2;
+        private const int Queued = 0, Started = 1, Abandoned = 2, Rejected = 3;
         private int _state;
 
         /// <summary>主循环取到它时调用；等待方已经放弃（超时/取消）就返回 false，消息不执行。</summary>
         public bool TryStart() => Interlocked.CompareExchange(ref _state, Started, Queued) == Queued;
 
-        /// <summary>等待方放弃时调用；返回 false 说明消息已经开始执行，结果未知。</summary>
+        /// <summary>等待方放弃时调用；返回 false 说明它已经开始执行（结果未知），或已被拒绝（结果确定）。</summary>
         public bool TryAbandon() => Interlocked.CompareExchange(ref _state, Abandoned, Queued) == Queued;
+
+        /// <summary>
+        /// 不执行，直接以 <paramref name="error"/> 结束（激活失败清空邮箱、实例已封死）。
+        /// 单独一个状态而不是借用 Started：等待方恰好在这时超时，据此知道「消息没执行」，
+        /// 而不是误报「结果未知」——后者会让宿主把一次可以安全重试的失败钉进去重表。
+        /// </summary>
+        public void Reject(Exception error)
+        {
+            if (Interlocked.CompareExchange(ref _state, Rejected, Queued) == Queued) Tcs.TrySetException(error);
+        }
+
+        public bool WasRejected => Volatile.Read(ref _state) == Rejected;
     }
     // 定时落库也排进邮箱：State 的读写全部收敛到单 reader，避免定时器与业务并发
     private sealed record FlushItem : WorkItem;
@@ -623,12 +635,44 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             _lastPersistError = ex;
             _commitError = ex;
             PersistError?.Invoke(Id, ex);
-            throw;
+            // 不确定的失败要报成「结果未知」而不是普通失败：库里可能已经写进去了，
+            // 宿主把普通失败当成「没发生」放掉去重键，同一个 RequestId 的重发就会再做一遍。
+            throw IsAmbiguousFailure(ex, ct)
+                ? new ActorOutcomeUnknownException(Id, nameof(CommitAsync), ex)
+                : ex;
         }
         finally
         {
             activity?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// 这次落库失败是不是「不确定写没写进去」。
+    ///
+    /// <para>
+    /// 只有能从异常类型上断定「写没发生」的才算确定：版本冲突/围栏拒绝是库明确拒绝，
+    /// 熔断器根本没发起往返，参数与反射类错误在写之前就抛了。其余（超时、IO、
+    /// 认不出的驱动异常）都可能发生在「请求发出、响应没回来」之后——库那边可能已经落库。
+    /// </para>
+    /// <para>
+    /// 调用方自己取消不算：handler 正在被放弃，响应不会回到客户端，客户端重连后重试
+    /// 与「不确定」处置相同，而报成结果未知只会让宿主在停机路径上多缓存一帧。
+    /// </para>
+    /// </summary>
+    private static bool IsAmbiguousFailure(Exception ex, CancellationToken ct)
+    {
+        if (ex is StateConflictException or StateFencedException) return false;
+        if (ct.IsCancellationRequested && ex is OperationCanceledException) return false;
+        return ex switch
+        {
+            Persistence.RepositoryUnavailableException => false,
+            ArgumentException => false,
+            // 包含 ObjectDisposedException：它们都在「发起写之前」就抛了。
+            InvalidOperationException => false,
+            NotSupportedException => false,
+            _ => true,
+        };
     }
 
     /// <summary>看门狗读的两个字段：只在主循环里写，读方无锁。</summary>
@@ -681,6 +725,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
             await foreach (var item in _mailbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
+                // 封死的实例不再执行任何消息：它的改动落不了库，执行了只会让客户端以为成了，
+                // 重启后一切回到原样。排队的 Ask 当场以封死原因失败——这是确定的失败，
+                // 和「还在排队就被撤回」一样可以安全重试；Tell 本来就不回话，直接丢弃。
+                if (_commitError is not null)
+                {
+                    if (item is AskItem sealedAsk) sealedAsk.Reject(CommitSealedException());
+                    continue;
+                }
+
                 // 只有真实消息算「活跃」。FlushItem 是这个类自己每 _persistInterval 投的维护工作，
                 // 如果连它也算，LastActiveUtc 就永远比 _idleTimeout 新，空闲回收到不了那个判据上
                 // （默认 persist 5s / idle 10min，回收 100% 不会触发）。soak 的 [29] 钉的就是这条。
@@ -698,38 +751,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 LastActiveUtc = _clock.UtcNow.UtcDateTime;
                 Volatile.Write(ref _inFlightSince, MonotonicTimer.GetTimestamp());
                 Volatile.Write(ref _inFlightMessage, Describe(item));
-                try
-                {
-                    // 定时器走独立钩子而不是塞进 HandleAsync：业务的 switch 分支里
-                    // 混进一个框架类型，会让每个 actor 都要写一条自己不该关心的 case，
-                    // 而漏写的 symptom 是运行期抛「未知 Actor 消息」。
-                    if (item is TellItem { Message: OutboxReplay replay })
-                    {
-                        await ApplyReplayedAsync(replay, ct).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    if (item is TellItem { Message: TimerFired fired })
-                    {
-                        await OnTimerAsync(fired, ct).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    var result = await HandleAsync(GetMessage(item), ct).ConfigureAwait(false);
-                    if (item is AskItem ask) ask.Tcs.TrySetResult(result ?? null!);
-                }
-                catch (Exception ex)
-                {
-                    if (item is AskItem ask) ask.Tcs.TrySetException(ex);
-                    // Tell 的异常不吞掉业务问题，交给 Error 钩子由宿主记录
-                    OnHandlerError(ex);
-                }
-                finally
-                {
-                    // 收尾必须清掉：留着不清的后果是「已经处理完的 Actor」被看门狗当成卡死，
-                    // 于是一个真卡死的实例会淹没在一堆假警报里。
-                    Volatile.Write(ref _inFlightSince, 0);
-                }
+                await RunItemAsync(item, ct).ConfigureAwait(false);
+                // 收尾必须清掉：留着不清的后果是「已经处理完的 Actor」被看门狗当成卡死，
+                // 于是一个真卡死的实例会淹没在一堆假警报里。
+                Volatile.Write(ref _inFlightSince, 0);
             }
 
             _stopCts.Cancel(); // 让 tick 退出
@@ -741,14 +766,55 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             ActorCallContext.Current = previousContext;
             // 任何出口都要封邮箱（含激活失败与主循环异常），否则 TryWrite 会一直「成功」
             _mailbox.Writer.TryComplete(_activationError);
-            // 已经排进邮箱但还没人处理的 Ask 不能留到超时：当场全部失败掉
+            // 已经排进邮箱但还没人处理的 Ask 不能留到超时：当场全部失败掉。
+            // 走独立的「已拒绝」状态而不是借用「已开始」：等待方恰好在这时放弃时，
+            // 据它知道消息没有执行、可以安全重试，而不是收到「结果未知」、
+            // 让宿主把一次根本没做的请求钉进去重表。
+            var drainError = _activationError
+                ?? (_commitError is not null ? CommitSealedException() : null)
+                ?? new ObjectDisposedException($"Actor {Id} 已停止");
             while (_mailbox.Reader.TryRead(out var pending))
-                // 已被等待方放弃的不再设结果：没人观察它，设了只会留下一个未观察的异常。
-                if (pending is AskItem ask && ask.TryStart())
-                    ask.Tcs.TrySetException(
-                        _activationError ?? new ObjectDisposedException($"Actor {Id} 已停止"));
+                if (pending is AskItem ask) ask.Reject(drainError);
 
             // 最终落库由 StopAsync 执行：失败必须传播，并允许保留原实例重试。
+        }
+    }
+
+    /// <summary>
+    /// 执行一条已取出的消息，异常只影响这一条。
+    ///
+    /// <para>
+    /// 每条消息各自接住异常，而不是让一帧的失败逃到循环外：逃生意味着这一帧和之后
+    /// 排队的所有 Ask 都不会被任何人设结果——等待方耗到超时，还会被误判成「结果未知」，
+    /// 把一次根本没执行的请求钉进去重表。
+    /// </para>
+    /// </summary>
+    private async ValueTask RunItemAsync(WorkItem item, CancellationToken ct)
+    {
+        try
+        {
+            // 定时器走独立钩子而不是塞进 HandleAsync：业务的 switch 分支里
+            // 混进一个框架类型，会让每个 actor 都要写一条自己不该关心的 case，
+            // 而漏写的 symptom 是运行期抛「未知 Actor 消息」。
+            switch (item)
+            {
+                case TellItem { Message: OutboxReplay replay }:
+                    await ApplyReplayedAsync(replay, ct).ConfigureAwait(false);
+                    return;
+                case TellItem { Message: TimerFired fired }:
+                    await OnTimerAsync(fired, ct).ConfigureAwait(false);
+                    return;
+                default:
+                    object? result = await HandleAsync(GetMessage(item), ct).ConfigureAwait(false);
+                    if (item is AskItem ask) ask.Tcs.TrySetResult(result ?? null!);
+                    return;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (item is AskItem failed) failed.Tcs.TrySetException(ex);
+            // Tell 的异常不吞掉业务问题，交给 Error 钩子由宿主记录
+            OnHandlerError(ex);
         }
     }
 
@@ -769,7 +835,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
                 try { await _mailbox.Writer.WriteAsync(new FlushItem(), ct).ConfigureAwait(false); }
-                catch (ChannelClosedException) { break; }
+                catch (Exception ex) when (ex is ChannelClosedException or ObjectDisposedException) { break; }
             }
         }
         catch (OperationCanceledException) { }
@@ -854,10 +920,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     {
         if (_activationError is not null)
             throw new InvalidOperationException($"Actor {Id} 激活失败，已停止", _activationError);
-        if (_commitError is not null)
-            throw new InvalidOperationException(
-                $"Actor {Id} 提交失败，内存与库可能已不一致，已停止服务（等待从库重载）", _commitError);
+        if (_commitError is not null) throw CommitSealedException();
     }
+
+    /// <summary>
+    /// 「这个实例已废」的统一说法。等待方据此知道消息没有执行——不是「结果未知」，
+    /// 可以安全重试（重试会由容器换上的新实例从库重载后处理）。
+    /// </summary>
+    private InvalidOperationException CommitSealedException()
+        => new($"Actor {Id} 提交失败，内存与库可能已不一致，已停止服务（等待从库重载）", _commitError);
 
     public Exception? LastPersistError => _lastPersistError;
 
@@ -982,7 +1053,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             if (item.TryAbandon()) throw;
             // 撤回失败 = 主循环已经取走它。还没做完：可能成功也可能失败，
             // 当成「没发生」去重试就是扣两次款——必须让调用方知道「结果未知」。
-            if (!tcs.Task.IsCompleted) throw new ActorOutcomeUnknownException(Id, message, ex);
+            // 例外是被拒绝的那条（激活失败清空邮箱的空档）：它没有执行，失败是确定的，
+            // 等拒绝的异常落地后原样抛出。
+            if (!item.WasRejected && !tcs.Task.IsCompleted)
+                throw new ActorOutcomeUnknownException(Id, message, ex);
             // 恰好在这一瞬间做完（或 handler 自己抛了超时/取消）：结果是确定的，照常交出去。
             result = await tcs.Task.ConfigureAwait(false);
         }

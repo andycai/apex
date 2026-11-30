@@ -1485,7 +1485,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         UnauthenticatedException unauthenticated => unauthenticated.Message,
         RpcProtocolException protocol => protocol.Message,
         RateLimitedException limited => limited.Message,
-        ActorOutcomeUnknownException => "请求已受理，但没能在时限内确认结果：请刷新后再操作，不要原样重试",
+        ActorOutcomeUnknownException => "请求已受理，但没能确认结果：请刷新后再操作，不要原样重试",
         OperationCanceledException => "服务正在停机",
         _ => "服务端内部错误",
     };

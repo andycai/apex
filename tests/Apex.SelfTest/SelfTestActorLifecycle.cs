@@ -157,7 +157,10 @@ public static partial class SelfTestSuite
             Exception? commitFailure = null;
             try { await zombies.AskAsync<CoinsDto>(zombieKey, new AddCoins(5, "zombie-1")); }
             catch (Exception ex) { commitFailure = ex; }
-            Check("[40] 提交失败穿到调用方", commitFailure is IOException);
+            Check("[40] 提交失败穿到调用方（结果未知，原因是 IOException）",
+                commitFailure is TimeoutException && commitFailure.GetType().Name == "ActorOutcomeUnknownException"
+                && commitFailure.InnerException is IOException,
+                commitFailure?.GetType().Name ?? "没有抛");
 
             var afterFailure = Volatile.Read(ref zombieRepo.Saves);
             await Task.Delay(300);
