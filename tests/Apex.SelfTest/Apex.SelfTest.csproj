@@ -19,6 +19,7 @@
     <ProjectReference Include="../../src/Apex.Protobuf/Apex.Protobuf.csproj" />
     <ProjectReference Include="../../src/Apex.Persistence.Mongo/Apex.Persistence.Mongo.csproj" />
     <ProjectReference Include="../../src/Apex.Persistence.MySql/Apex.Persistence.MySql.csproj" />
+    <ProjectReference Include="../../src/Apex.Persistence.Redis/Apex.Persistence.Redis.csproj" />
     <ProjectReference Include="../../src/Apex.Timers/Apex.Timers.csproj" />
     <ProjectReference Include="../../src/Apex.CrossServer/Apex.CrossServer.csproj" />
     <ProjectReference Include="../../src/NextBattle.Core/NextBattle.Core.csproj" />

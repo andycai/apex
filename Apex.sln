@@ -41,6 +41,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Apex.CrossServer", "src\Ape
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Apex.Persistence.MySql", "src\Apex.Persistence.MySql\Apex.Persistence.MySql.csproj", "{C936E361-EDAC-4B18-B68C-F74B93FF7776}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Apex.Persistence.Redis", "src\Apex.Persistence.Redis\Apex.Persistence.Redis.csproj", "{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -255,6 +257,18 @@ Global
 		{C936E361-EDAC-4B18-B68C-F74B93FF7776}.Release|x64.Build.0 = Release|Any CPU
 		{C936E361-EDAC-4B18-B68C-F74B93FF7776}.Release|x86.ActiveCfg = Release|Any CPU
 		{C936E361-EDAC-4B18-B68C-F74B93FF7776}.Release|x86.Build.0 = Release|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Debug|x64.Build.0 = Debug|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Debug|x86.Build.0 = Debug|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Release|x64.ActiveCfg = Release|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Release|x64.Build.0 = Release|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Release|x86.ActiveCfg = Release|Any CPU
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -277,5 +291,6 @@ Global
 		{7DE4AD65-CEB4-44E7-B31F-3ED232883590} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{DD784B65-BA13-45B3-91F1-2CA6741E6753} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{C936E361-EDAC-4B18-B68C-F74B93FF7776} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{9FEAF25A-8B1B-4766-AE83-EDE94A753D18} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

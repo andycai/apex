@@ -16,6 +16,7 @@ using Apex.Demo.Proto;
 using Apex.Persistence;
 using Apex.Persistence.Mongo;
 using Apex.Persistence.MySql;
+using Apex.Persistence.Redis;
 using Apex.Protocol;
 using Apex.Routing;
 using Apex.Security;
@@ -126,6 +127,8 @@ internal static class Program
             return await OnlyAsync(SelfTestSuite.TransportStopOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--mongo-shape-only") >= 0)
             return await OnlyAsync(SelfTestSuite.MongoShapeOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--cross-node-stores-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.CrossNodeStoresOnlyAsync).ConfigureAwait(false);
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
         // 联调模式：起服务但不跑自测，等服务端与客户端互通装置来连（见 next/tools/ci/interop.sh）
         bool serve = Array.IndexOf(args, "--serve") >= 0;
@@ -159,6 +162,9 @@ internal static class Program
         // 纯开关不能放在按「下一个参数」推进的循环里：落在最后一个位置就永远读不到（读到它时循环已结束）。
         bool leaseDisabled = Array.IndexOf(args, "--no-lease") >= 0;
         string? mysqlProbe = null;
+        // 跨实例状态表：配了它，去重/分布/配额才跨节点共享；不配就还是进程内的老行为。
+        string? redis = null;
+        string? redisProbe = null;
         // 传输由命令行选：默认裸 TCP，--ws 换 WebSocket，--kcp 换 KCP（UDP）。
         // 三者帧格式逐字节相同，换的只是字节怎么搬 —— 这正是 ITransport 想验证的那件事。
         bool ws = Array.IndexOf(args, "--ws") >= 0;
@@ -231,6 +237,8 @@ internal static class Program
             if (args[i] == "--mysql") mysql = args[i + 1];
             // --mysql-state-version 是纯开关，不在成对循环里读（末尾给会被静默忽略，见 --no-lease 那次的教训）。
             if (args[i] == "--mysql-probe") mysqlProbe = args[i + 1];
+            if (args[i] == "--redis") redis = args[i + 1];
+            if (args[i] == "--redis-probe") redisProbe = args[i + 1];
             if (args[i] == "--soak") soakSeconds = Number(name: "--soak", text: args[i + 1]);
             if (args[i] == "--soak-clients") soakClients = Number(name: "--soak-clients", text: args[i + 1]);
             if (args[i] == "--load") loadPort = Number(name: "--load", text: args[i + 1]);
@@ -539,6 +547,15 @@ internal static class Program
             return SelfTestSuite.Failures == 0 ? 0 : 1;
         }
 
+        // 跨节点三张表的契约实测：需要真 redis-server。Lua 脚本的边界（凭据不符不覆盖、
+        // 在途与已完成要分得开）只经过编译是看不出来的。
+        if (redisProbe is not null)
+        {
+            await RedisProbe.RunAsync(redisProbe).ConfigureAwait(false);
+            Console.WriteLine(SelfTestSuite.Failures == 0 ? "== 仓储实测通过 ==" : $"== 仓储实测失败：{SelfTestSuite.Failures} 项 ==");
+            return SelfTestSuite.Failures == 0 ? 0 : 1;
+        }
+
         Console.WriteLine("== Apex v3 自测 ==");
         SelfTestSuite.ContractSelfCheck();
 
@@ -573,6 +590,17 @@ internal static class Program
         }
         string storeName = mongo is not null ? "MongoDB" : mysqlOptions is not null ? "MySQL" : "InMemory";
         Console.WriteLine($"storage = {storeName}");
+
+        // 跨节点共享表是**额外**的一层，不改变上面的存档仓储选型：
+        // 它管的是「这条请求在别的节点上执行过没有」「这个账号现在挂在哪」「这台机器还能不能再收」。
+        RedisCrossNodeStores? redisStores = null;
+        if (redis is not null)
+        {
+            var redisOptions = new RedisOptions { ConnectionString = redis };
+            redisStores = new RedisCrossNodeStores(redisOptions);
+            Console.WriteLine(
+                $"cross-node stores = Redis（{redis}，去重窗口 {redisOptions.DedupeTtl.TotalSeconds:F0}s）");
+        }
 
         TlsServerOptions? tlsOptions = null;
         if (tls && (ws || kcp))
@@ -848,6 +876,11 @@ internal static class Program
             },
             // 按用途配额同样来自契约，不在这里写死数字。
             MessageQuotas = MsgMeta.Quotas,
+            // 三张跨节点共享表：只配了 --redis 才有；不配仍是进程内的老行为
+            // （去重表=本进程、配额=按连接、分布=不记录）。
+            PlayerDedupe = redisStores?.Dedupe,
+            PlayerBindings = redisStores?.Bindings,
+            Quotas = redisStores?.Quotas,
             // 灰度区间：最老的那一版到当前契约版本。比它新的客户端（开发版比服务器先发）
             // 会被挡在登录这一步，而不是在每条新消息上各炸一次。
             Protocol = new ProtocolRange(ProtocolRange.Baseline, MsgIds.ContractVersion),
@@ -1377,6 +1410,8 @@ internal static class Program
             // 先停推（还没人对着一张即将消失的表做决定），再断链，最后关监听：
             // 反过来的话，最后几毫秒里对端会看到「连着但没人应答」，那不是停机信号。
             meshPublisher?.Dispose();
+            // 共享表最后关：停机排空期间队列里的请求还会读它（去重/配额都在请求路径上）。
+            redisStores?.Dispose();
             if (meshClient is not null) await meshClient.DisposeAsync().ConfigureAwait(false);
             if (meshNode is not null) await meshNode.DisposeAsync().ConfigureAwait(false);
             // 租约在排空之后释放：先让在途写入走完，再告诉别人「这个节点名可以接手了」。
