@@ -57,6 +57,8 @@
   两次请求送到同一台机器。跨实例寻址仍是 README「没做到的」清单里的第一条。
 - **Lua 脚本的并发边界靠真 Redis 验**，自测里的 `[111]` 用假存储验的是接线与故障姿态，
   不验脚本本身。两者都在 `verify.sh` 里：第 4 步跑 `[111]`，第 7 步跑 `--redis-probe`。
+- **在途条目不续期**：一次执行如果超过 `DedupeTtl`，键会在执行完成前过期，此时重发会变成
+  新请求（双执行）。窗口是固定的，这一条是它的代价；`DedupeTtl` 必须覆盖最慢 handler 的耗时。
 - **`RedisCrossNodeStores` 只验过单实例 Redis**（本机 8.12.0）；cluster/哨兵下的键分布没测过——
   Lua 脚本都只碰单键，理论上安全，但没有证据。
 - **分布表没有任何内部读者**：`CrossServerForwarder` 的 `targetNode` 仍由外部给出。
@@ -74,8 +76,10 @@
 - `tests/Apex.SelfTest/SelfTestRedisStores.cs`（`[111]`，9 条）：两台宿主共用一份去重表时第二条连接
   拿到重放且不执行第二次、去重表故障拒绝执行并回 503、配额表故障全部放行、分布表随登录写入/断连消失。
   单跑：`dotnet run --project samples/Server.Host -- --cross-node-stores-only`。
-- `tests/Apex.SelfTest/RedisProbe.cs`（18 条）：占位/凭据/执行中无帧/重放字节一致/陌生凭据不能覆盖或释放/
-  窗口过期重新占位/绑定读回与按连接比对解绑/令牌桶突发与补充/非法配额放行/不同 MsgId 各自一个桶。
+- `tests/Apex.SelfTest/RedisProbe.cs`（21 条）：占位/凭据/执行中无帧/重放字节一致/陌生凭据不能覆盖或释放/
+  窗口过期重新占位/绑定读回与按连接比对解绑/令牌桶突发与补充/非法配额放行/不同 MsgId 各自一个桶，
+  外加三条只能看 PTTL 的：绑定写入带 TTL（原子写）、重放不延长窗口、时钟回拨不把桶扣成负数。
   跑法：`./scripts/verify_redis.sh`。
-- 反向：把 `CompleteScript` 的凭据比对删掉 → 「陌生凭据不能覆盖」一条变红；把去重故障分支改成
-  「退回本地」→「去重表故障时请求没有执行」变红。
+- 反向（四条都实跑过，各自只变红对应那一条）：删 `CompleteScript` 的凭据比对 → 「陌生凭据不能覆盖」红；
+  把去重故障分支改成「退回本地」→「去重表故障时请求没有执行」红；删令牌桶的 `if now < ts` 夹紧 →
+  `tokens=-58.09` 红；done 分支加回 `PEXPIRE` → 「重放不延长窗口」红。
