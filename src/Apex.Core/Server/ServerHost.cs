@@ -325,6 +325,10 @@ public sealed class ServerOptions
     /// 落到另一台机器后重发，两台各自执行一次——对经济操作就是双倍发币。连接内去重
     /// （没带 IdemToken 的那些）永远留在本地：它按 <c>ConnectionId</c> 作用域，跨进程共享没有意义。
     /// </para>
+    /// <para>
+    /// 注意：它和本地表共用同一个开关——<c>RequestDeduplicationWindow = Zero</c> 是「去重关闭」，
+    /// 那时这张共享表也不会被查（没有人会想要「本地关、远端开」这种半开状态）。
+    /// </para>
     /// </summary>
     public IPlayerDedupeStore? PlayerDedupe { get; init; }
 

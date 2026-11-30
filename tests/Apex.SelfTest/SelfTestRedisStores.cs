@@ -43,7 +43,9 @@ public static partial class SelfTestSuite
         var handlerA = new CountingHandler();
         var hostA = await StartAsync(new ServerOptions { PlayerDedupe = store }, handlerA).ConfigureAwait(false);
         var handlerB = new CountingHandler();
-        var hostB = await StartAsync(new ServerOptions { PlayerDedupe = store }, handlerB).ConfigureAwait(false);        try
+        var hostB = await StartAsync(new ServerOptions { PlayerDedupe = store }, handlerB).ConfigureAwait(false);
+
+        try
         {
             using var a = new FrameClient(hostA.Port);
             await LoginAsync(a).ConfigureAwait(false);
@@ -63,7 +65,9 @@ public static partial class SelfTestSuite
 
             Check("[111] 第二台没有再执行一次（去重表跨节点共享）", handlerB.Calls == 0,
                 $"(calls={handlerB.Calls})");
-            Check("[111] 重放帧是原文，但 RequestId 换成了这次请求的", replay.RequestId == 6);
+            Check("[111] 重放的 RequestId 是这次的、内容才是上一次的",
+                replay.RequestId != first.RequestId && replay.RequestId == 6,
+                $"(first={first.RequestId}, replay={replay.RequestId})");
             CheckEq("[111] 重放帧的内容与第一次一致",
                 Convert.ToHexString(replay.Payload.Span), Convert.ToHexString(first.Payload.Span));
         }
