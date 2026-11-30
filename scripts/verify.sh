@@ -31,7 +31,10 @@ for transport in "" --ws --kcp; do
     # shellcheck disable=SC2086 # 空串表示默认传输，必须按参数展开而不是引号
     dotnet run --project samples/Server.Host --no-build $transport >"$out" 2>&1 || {
         echo "[$name] 自测失败："
-        tail -40 "$out"
+        # 先列 FAIL 明细：失败行在输出前半，而末尾往往被 KCP 日志的洪水占满，
+        # 只 tail 的话一条 FAIL 都看不到（实测踩过）。
+        grep -E '^  FAIL' "$out" | head -20 || true
+        tail -20 "$out"
         rm -f "$out"
         exit 1
     }
@@ -81,7 +84,9 @@ if [ -n "${APEX_MYSQL_URL:-}" ]; then
     fi
     if ! dotnet run --project samples/Server.Host --no-build -- --mysql "$APEX_MYSQL_URL" --reset-store "$db" >"$out" 2>&1; then
         echo "MySQL 仓储下的自测失败："
-        tail -40 "$out"
+        # 失败明细在文件前半、汇总行在末尾，只 tail 会一条 FAIL 都看不到（实测过）。
+        grep -E '^  FAIL' "$out" | head -20 || true
+        tail -20 "$out"
         rm -f "$out"
         exit 1
     fi
@@ -110,7 +115,7 @@ fi
 # 按凭据 CAS 完成、令牌桶原子扣减），编译期一个错都不暴露，而错的后果是「同一幂等键执行两次」
 # 或「限流失效」——都只能靠真库实测看见。
 step "7/9 共享表实测（Redis）"
-if [ -n "${CY:-}${GITHUB_ACTIONS:-}" ] && [ "${APEX_REDIS_ALLOW_SKIP:-}" != "1" ]; then
+if [ -n "${CI:-}${GITHUB_ACTIONS:-}" ] && [ "${APEX_REDIS_ALLOW_SKIP:-}" != "1" ]; then
     scripts/verify_redis.sh
 else
     scripts/verify_redis.sh --optional

@@ -35,6 +35,10 @@ public static class RedisProbe
         using var stores = new RedisCrossNodeStores(options);
         var ct = CancellationToken.None;
 
+        // 先 PING：不先探一下的话，连不上时第一个抛出的命令是后面的 SCAN，
+        // 报错里会写「Timeout performing SCAN」，看上去像是在怪扫键。
+        await stores.Connection.GetDatabase().PingAsync().ConfigureAwait(false);
+
         await ClearAsync(stores, options).ConfigureAwait(false);
         try
         {

@@ -551,7 +551,18 @@ internal static class Program
         // 在途与已完成要分得开）只经过编译是看不出来的。
         if (redisProbe is not null)
         {
-            await RedisProbe.RunAsync(redisProbe).ConfigureAwait(false);
+            // 连不上是一句话的事，不该让调用者去读 `RedisConnectionException` 的栈：
+            // 这里和其他参数错误一样按「配置/环境问题」处置。
+            try
+            {
+                await RedisProbe.RunAsync(redisProbe).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Console.Error.WriteLine($"--redis-probe {redisProbe} 连不上：{ex.Message}");
+                return 2;
+            }
+
             Console.WriteLine(SelfTestSuite.Failures == 0 ? "== 仓储实测通过 ==" : $"== 仓储实测失败：{SelfTestSuite.Failures} 项 ==");
             return SelfTestSuite.Failures == 0 ? 0 : 1;
         }
