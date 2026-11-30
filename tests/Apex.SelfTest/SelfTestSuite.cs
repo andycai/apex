@@ -581,6 +581,7 @@ public static partial class SelfTestSuite
 
         await SessionTicketIsBoundToSessionAsync().ConfigureAwait(false);
         await ActorLifecycleAsync().ConfigureAwait(false);
+        await FlushConflictSealsInstanceAsync().ConfigureAwait(false);
         await InjectionAsync().ConfigureAwait(false);
         await KcpLifecycleAsync().ConfigureAwait(false);
         await KcpPumpAsync().ConfigureAwait(false);

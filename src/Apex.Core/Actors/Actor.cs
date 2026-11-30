@@ -805,6 +805,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             RecordPersist(startedAt, "conflict");
             _lastPersistError = ex;
             _flushConflict = ex;
+            // 别人已经写下了更新的版本：这份内存状态从此不可信，再写也永远写不进去。
+            // 和行内提交失败同一个处置——封死实例，让容器换掉它、下一次请求从库重载。
+            // 只停掉周期重试而照常服务，等于继续回成功、改动全部在回收时丢掉。
+            _commitError ??= ex;
             PersistError?.Invoke(Id, ex);
         }
         catch (Exception ex)
@@ -1014,6 +1018,12 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 if (_dirty)
                     throw _lastPersistError ?? new IOException($"Actor {Id} 最终落库未完成");
                 await OnDeactivateAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (_flushConflict is { } conflict && _dirty)
+            {
+                // 因版本冲突被封死、手上还有没写下去的改动：它们永远写不进去了（库里是别人更新的版本）。
+                // 封死只是不再服务，不等于这些改动不存在——停机不能报成功（[18]）。
+                throw conflict;
             }
             _deactivated = true;
             _stopCts.Dispose();

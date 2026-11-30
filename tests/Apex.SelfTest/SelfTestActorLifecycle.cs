@@ -227,6 +227,60 @@ public static partial class SelfTestSuite
     /// 与经济类操作的「回包前必须落库」是两个不同契约；用 AddCoins 会把两者搅在一起，
     /// 于是落库一失败就变成「提交失败」而不是「flush 失败」，断言测的就不是它想测的东西了。
     /// </summary>
+    /// <summary>
+    /// 后台落库撞版本冲突：别人已经写下了更新的版本（双主、手工改库），这个实例的内存状态从此不可信。
+    /// 以前只停掉周期重试、实例照常回成功，之后的改动全部写不进去，回收时才一并丢掉。
+    /// 必须和行内提交失败一样封死实例，让下一次请求从库重载。
+    /// </summary>
+    private static async Task FlushConflictSealsInstanceAsync()
+    {
+        var repo = new InMemoryStateRepository<PlayerState>();
+        var system = new ActorSystem((key, clock) => new FlushProbeActor(key, repo, clock, TimeSpan.FromMilliseconds(40)));
+        var id = ActorId.Player(9701);
+        var key = StateKey.Of(id);
+        try
+        {
+            await system.AskAsync<CoinsDto>(id, new Deposit(5)).ConfigureAwait(false);
+            Check("[RConflict] 第一次周期落库写下去了", await VersionReachesAsync(repo, key, 1).ConfigureAwait(false));
+
+            // 另一个写者推进了版本
+            var stored = (await repo.LoadAsync(key, CancellationToken.None).ConfigureAwait(false))!.Value;
+            stored.State.Coins = 100;
+            await repo.SaveAsync(key, stored.State, stored.Version, CancellationToken.None).ConfigureAwait(false);
+
+            // 本实例再改一笔：下一次周期落库必然撞冲突
+            await system.AskAsync<CoinsDto>(id, new Deposit(1)).ConfigureAwait(false);
+            await Task.Delay(300).ConfigureAwait(false);
+
+            long coins;
+            try
+            {
+                coins = (await system.AskAsync<ProfileDto>(id, new GetProfile()).ConfigureAwait(false)).Coins;
+            }
+            catch (InvalidOperationException)
+            {
+                // 封死的实例当场拒绝，并被容器换掉：下一次请求从库重载
+                coins = (await system.AskAsync<ProfileDto>(id, new GetProfile()).ConfigureAwait(false)).Coins;
+            }
+            CheckEq("[RConflict] 版本冲突之后从库重载，不再以过期内存服务（库里是 100，旧内存是 6）", coins, 100L);
+        }
+        finally
+        {
+            // 修复前，旧实例停机时还会再撞一次冲突：那是被测缺陷的症状，不能让它中断整轮自测。
+            try { await system.DisposeAsync().ConfigureAwait(false); } catch (Exception) { }
+        }
+    }
+
+    private static async Task<bool> VersionReachesAsync(InMemoryStateRepository<PlayerState> repo, StateKey key, long version)
+    {
+        for (int i = 0; i < 100; i++)
+        {
+            if ((await repo.LoadAsync(key, CancellationToken.None).ConfigureAwait(false))?.Version >= version) return true;
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+        return false;
+    }
+
     private sealed class FlushProbeActor : ActorBase<PlayerState>
     {
         public FlushProbeActor(ActorId id, IStateRepository<PlayerState> repository, IClock clock,
