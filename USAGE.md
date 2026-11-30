@@ -26,7 +26,7 @@ dotnet run --project samples/Server.Host   # 默认形态：跑一整套自测�
 | 跨进程压测 | `--load <port> --load-tokens <凭据文件>` |
 | 只查契约 | `python3 tools/check_contract.py` |
 | 只查分层边界 | `python3 tools/check_arch.py` |
-| 验真 Mongo / 真 MySQL | `./scripts/verify_mongo.sh` / `./scripts/verify_mysql.sh` |
+| 验真 Mongo / 真 MySQL / 真 Redis | `./scripts/verify_mongo.sh` / `./scripts/verify_mysql.sh` / `./scripts/verify_redis.sh` |
 | 出 NuGet 包 / AOT 发布件 | `./scripts/pack.sh` / `./scripts/aot.sh` |
 
 三条红线（违反即被脚本或审查拦下）：**零反射**、**时间只走 `IClock`**、**协议编号只增不改**。
@@ -43,6 +43,7 @@ dotnet run --project samples/Server.Host   # 默认形态：跑一整套自测�
 | clang / Xcode CLI | 只有 `./scripts/aot.sh` 需要 | 可选 |
 | mongod | `verify_mongo.sh`、Mongo 仓储、录像、审计 | 可选 |
 | mysqld | `verify_mysql.sh`、MySQL 仓储 | 可选 |
+| redis-server | `verify_redis.sh`、跨实例共享表（`--redis`） | 可选 |
 | docker / kubectl | 出镜像、上集群 | 可选 |
 
 本机环境事实（含端口、二进制位置）记在 `docs/mozi/local/MEMORY.md`，与这里冲突时以那里为准。
@@ -182,7 +183,8 @@ curl -s localhost:18080/debug/actors?limit=5
 | `--serve` | 起服务而不是跑自测 |
 | `--mongo <url>` | 用 Mongo 仓储（缺省 InMemory） |
 | `--mysql <conn>` | 用 MySQL 仓储 |
-| `--mongo-probe <url>` / `--mysql-probe <conn>` | 真库探针 |
+| `--mongo-probe <url>` / `--mysql-probe <conn>` / `--redis-probe <url>` | 真库/真 Redis 探针 |
+| `--redis <url>` | 三张跨实例共享表（去重 / 分布 / 配额）改用 Redis（缺省进程内） |
 | `--mongo-cancellation-only` | 只跑取消路径的 Mongo 探针 |
 | `--dump <file>` / `--restore <file>` / `--inspect <file>` | 备份导出 / 导入 / 只读检查 |
 | `--restore-any-db` / `--restore-replace` / `--db <name>` | 允许装进别的库 / 覆盖非空库 / 指定库名 |
@@ -191,7 +193,7 @@ curl -s localhost:18080/debug/actors?limit=5
 | `--node <name>` / `--peers a=host:port,…` / `--master <host:port>` / `--secret <s>` / `--node-port <n>` | 跨服网格（`--node-port 0` = 让系统分配，起监听后补进成员表；多机部署请固定端口） |
 | `--node-listen <ip>` / `--node-allow-plaintext` | 跨服网格的监听地址（默认回环）/ 允许明文绑非回环 |
 | `--mesh-ping <node>` / `--mesh-ping-count <n>` | 节点间点对点探活 |
-| `--actor-lifecycle-only` / `--kcp-lifecycle-only` / `--ask-outcome-only` / `--stop-deadline-only` / `--ws-handshake-only` / `--mongo-shape-only` / `--transport-stop-only` | 只跑某个子集的用例 |
+| `--actor-lifecycle-only` / `--kcp-lifecycle-only` / `--ask-outcome-only` / `--stop-deadline-only` / `--ws-handshake-only` / `--mongo-shape-only` / `--transport-stop-only` / `--cross-node-stores-only` | 只跑某个子集的用例 |
 
 ### 4.2 环境变量
 
@@ -604,8 +606,9 @@ liveness 也打 `/healthz` 的话，正常停机会被判成「进程死了」�
 | 4 | tcp / ws / kcp 三传输自测 | PASS 条数不一致 |
 | 5 | Mongo 探针（`--mongo-probe`） | 连接失败、并发丢写 |
 | 6 | MySQL 探针（`--mysql-probe`） | 同上 |
-| 7 | 战斗基准（`--battle-bench`） | `mismatches != 0` |
-| 8 | 黄金向量 diff | 有任何 diff |
+| 7 | Redis 探针（`--redis-probe`） | 连接失败、Lua 脚本边界（占位/凭据/令牌桶） |
+| 8 | 战斗基准（`--battle-bench`） | `mismatches != 0` |
+| 9 | 黄金向量 diff | 有任何 diff |
 
 ```bash
 ./scripts/verify.sh >/tmp/v.log 2>&1; echo $?      # 不要用管道取退出码，那会变成 grep 的 0
@@ -622,6 +625,7 @@ grep -E '^==|^  FAIL' /tmp/v.log
 | 契约 / 生成器 | `check_contract.py` + build | 生成物不对时先看 `obj/generated` |
 | handler / Actor | verify.sh | 三传输条数必须一致 |
 | 仓储 | `verify_mongo.sh` + `verify_mysql.sh` | 真库才算证据 |
+| 跨实例共享表 | `verify_redis.sh` + `--cross-node-stores-only` | 脚本靠 Lua，编译期看不到错 |
 | 战斗 | `--battle-bench 20000 --battle-units 12` + 黄金向量 | 规则变 = 升 `BattleSetup.Version`，向量只追加 |
 
 其余装置：

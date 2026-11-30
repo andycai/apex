@@ -37,7 +37,9 @@
 | 落库的任期（`fence` 字段） | 该状态所属节点的 `ClusterLeaseKeeper.Term`（单节点部署 = `null`，即不设围栏） | `IStateRepository.SaveAsync(..., long? fence, ct)` 内部的条件写 | 没有其它写入口，且「无任期写入不动这个字段」是硬约束：Mongo 侧必须是 `$set` 而不是整份 `replace`（整份替换会把它写成 0，等于用一次单节点启动把围栏关掉）。读侧按 `long?` 处理（`null`/缺失当 0），严格 `long` 会让一条脏数据让整份状态读不出来。判据是「本任期 ≥ 库里任期」而不是大于——同一任期要能反复写 |
 | 连接身份（`Session.UserId`） | `Session` 实例 | `ServerHost.CompleteLogin` → `Session.MarkAuthenticated` | handler 只读 |
 | uid → 连接绑定 | `PlayerSessionRegistry` | `ServerHost.CompleteLogin` / `Detach` | handler 只读 `TryGet`；`check_arch.py` 禁止其它文件调用 `Bind`/`Unbind` |
-| 重发去重表 | `RequestDeduplicator` | `ServerHost.ProcessAsync`（`TryBegin`/`Complete`） | 不存在其它访问者 |
+| 重发去重表（带幂等键的那一半） | 进程内默认 `RequestDeduplicator`；配了 `--redis` 后是 `RedisCrossNodeStores.Dedupe` | `ServerHost.ProcessAsync`（`IPlayerDedupeStore.TryBeginAsync` / `CompleteAsync` / `ForgetAsync`）；没配共享表时 `LocalPlayerDedupeStore` 把同一组调用转给本地表 | 不存在其它访问者。占了位的人才有权完成/释放（凭据）；共享表不可用时**拒绝执行**，不退回本地 |
+| 玩家分布表（uid → 节点/连接） | `RedisCrossNodeStores.Bindings`（仅配 `--redis` 时存在） | `ServerHost.CompleteLogin` / `Detach` | 只读 `ServerHost.LookupPlayerNodeAsync`。它是**观测**，不是归属权威：归属仍看共享库里的 `LoginClaim` |
+| 消息配额（跨实例共享令牌桶） | 进程内每会话桶；配了 `--redis` 后是 `RedisCrossNodeStores.Quotas` | `ServerHost.QuotaAllowsAsync` | 不存在其它访问者。配额表不可用时**放行**（fail-open）：把限流组件故障升级成全站 429 是更坏的可用性；uid=0 不走共享表 |
 | 落库键（`kind:key`） | `StateKey` 类型本身（构造私有，只能 `StateKey.Of(ActorId)`） | 该类型本身 | 仓储接口收 `StateKey` 而不是 `string`：字面量、插值、`Convert.ToString(...)`、先拼到变量再传，全部编译不过（实测 CS1503）。这里没有正则规则——编译器已经接替了它。`default(StateKey)` 是结构体唯一绕得过私有构造的口子，所以 `Value` 对 default 抛错而不是返回空串（自测 `[27]`） |
 | 时间（墙钟 / 单调间隔） | `IClock`（`ServerOptions.Clock` 一处配置） | `SystemClock` / 测试用 `ManualClock` | `ActorBase` 的 `IClock` 是必填参数，工厂无从丢弃；`check_arch.py` 禁止在 `Time/` 与 `Persistence.Mongo` / `Persistence.MySql` 之外读墙钟/`Stopwatch`/`TimeProvider` |
 

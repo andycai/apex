@@ -50,6 +50,7 @@ src/Apex.Core/                  零 NuGet 依赖
 src/Apex.Protobuf/              唯一引用 Google.Protobuf
 src/Apex.Persistence.Mongo/     唯一引用 MongoDB.Driver
 src/Apex.Persistence.MySql/     唯一引用 MySqlConnector（与 Mongo 适配器同构：状态/分区/outbox/定时器/审计/录像）
+src/Apex.Persistence.Redis/     唯一引用 StackExchange.Redis（跨实例共享表：请求去重 / 玩家分布 / 消息配额）
 src/Apex.Transport.Tcp/         最小 TCP 传输（裸字节流）
 src/Apex.Transport.WebSocket/   最小 WebSocket 传输（HttpListener 握手，不引 ASP.NET）
 src/Apex.Transport.Kcp/         KCP over UDP（kcp2k，浏览器与小游戏之外的弱网链路）
@@ -701,14 +702,20 @@ dotnet run --project samples/Server.Host -- --serve --mongo "mongodb://127.0.0.1
 另有一个边界：租约可能在 `Lost` 订阅之前就已经丢了（拿到→续租失败→才走到订阅那一行），
 事件不补发，所以宿主订阅完立刻对一次账，否则会留下一个「闸门关死但永不退出」的僵尸。
 
-1. **重发去重表在网络里没有副本。** `RequestDeduplicator` 是一张进程内 `Dictionary`，
+1. **重发去重表在网络里没有副本。** `RequestDeduplicator` 默认是一张进程内 `Dictionary`，
    键是 `(Uid, ConnectionId, MsgId, RequestId)`（客户端带幂等键时是 `(Uid, MsgId, IdemToken)`，
    因此能跨重连——但同样只在本进程里）。客户端重发落到另一台机器，那张表不知道，
    于是同一次扣币执行两次。`MongoProbe` 验过的是「同一个幂等账本键在两实例并发下只生效一次」——
    那条路护住的是**落库**，不是**执行**。
+   **现在可以显式换成共享表**：`--redis 127.0.0.1:6379` 后，带幂等键的请求走 Redis
+   （占位 SET NX + 按持有凭据 CAS 完成），跨实例共享；不带幂等键的仍走本地表（它本来就是
+   同一连接的字节拷贝，没有跨机器语义）。去重表不可用时**拒绝执行**并回 503，不默默退回本地。
 2. **同一账号的登录判重跨不了实例。** `Players` 是进程内的 uid → 会话表。
    两个实例各有一张，所以「同一账号在另一条连接上登录，旧连接收通知后断开」
    只在同一实例内成立；跨实例时两个实例都认为自己持有这个玩家。
+   （账号级真权威是共享库里的 `LoginClaim`——见
+   [跨节点顶号](docs/mozi/agent-notes/implemented/architecture/2026-11-27-cross-node-login-claim.md)；
+   配了 `--redis` 后另有一张**分布观测表**（uid → 节点/连接，带 TTL），供运维和后续路由用，但它不是权威。）
 3. **Actor 只在一个进程里存在。** `ActorSystem` 是进程内容器，没有跨进程寻址。
    两个实例各建一份同 `ActorId` 的 Actor，两份状态从此分叉，没有任何机制合并。
 
@@ -722,11 +729,21 @@ dotnet run --project samples/Server.Host -- --serve --mongo "mongodb://127.0.0.1
   （同一账号的登录也就自然落到同一实例），再把去重表换成 Redis 或数据库唯一约束。
   这是结构性改动，不是加一个配置项。
 
+第二条路上「去重表换 Redis」那半步已经现成：`--redis <url>` 会把去重（带幂等键的）、
+玩家分布与消息配额三张表指向共享 Redis（`src/Apex.Persistence.Redis`），默认仍是进程内、零依赖。
+但**按 uid 的一致性哈希路由仍然没有**——没有它，共享去重表只能保证「同一个幂等键不会执行两次」，
+不会把同一个玩家的两次请求发到同一台机器。三张表的故障姿态是相反的：去重表不可用**拒绝**（503），
+配额表不可用**放行**（把限流组件故障升级成全站 429 是更坏的可用性）。
+
 ## 验证
 
 一条命令跑完全部：`./scripts/verify.sh`（契约校验 → 架构边界 → `dotnet build Apex.sln` → 端到端自测 →
-MongoDB 仓储与备份演练 → MySQL 仓储 → **整套自测跑在 MySQL 上**（设 `APEX_MYSQL_URL` 时）→ 战斗确定性 → 黄金向量）。
+MongoDB 仓储与备份演练 → MySQL 仓储 → **整套自测跑在 MySQL 上**（设 `APEX_MYSQL_URL` 时）→
+Redis 跨实例共享表（第 7 步）→ 战斗确定性 → 黄金向量）。
 第 5 步需要一个真 mongod（`APEX_MONGO_URL` 可覆盖，默认 `mongodb://127.0.0.1:27017`），连不上就打印 `skip:` 后继续。
+第 7 步同理要一个真 redis（`APEX_REDIS_URL` 可覆盖，默认 `127.0.0.1:6379`）：共享表的三张表全靠 Lua 脚本
+（占位 / 按凭据 CAS 完成 / 令牌桶），编译期一个错都不暴露，写错的后果是「同一幂等键执行两次」或「限流失效」，
+只能靠真库看见。
 第 6b 步只在设了 `APEX_MYSQL_URL` 时跑；它会把连接串里的库当探针库清空，所以**库名必须带 `probe`**，
 并且清库要复述库名（`--reset-store <库名>`）。CI 里没设 `APEX_MYSQL_URL` 会**直接失败**——否则「整套自测从没在
 MySQL 上跑过」这件事会一直静默为绿；确实要在 CI 里跳过时显式设 `APEX_MYSQL_ALLOW_SKIP=1`。
