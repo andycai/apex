@@ -25,7 +25,7 @@ CORE = "src/Apex.Core/"
 RULES = [
     (
         "依赖方向（Core 不 using 外部实现）",
-        r"^\s*(?:global\s+)?using (?:static\s+)?(MongoDB|Google\.Protobuf)",
+        r"^\s*(?:global\s+)?using (?:static\s+)?(MongoDB|Google\.Protobuf|StackExchange\.Redis)",
         lambda p: p.startswith(CORE),
         "只允许 Core 之外的工程引用具体实现；Core 是零依赖基底。",
     ),
@@ -158,6 +158,8 @@ PACKAGE_WHITELIST = {
         "仓储实现必然依赖驱动；它已在 src/ 最外层，Core 不引用它",
     "src/Apex.Persistence.MySql/Apex.Persistence.MySql.csproj":
         "同上：MySQL 仓储必然依赖 MySqlConnector，Core 不引用它",
+    "src/Apex.Persistence.Redis/Apex.Persistence.Redis.csproj":
+        "同上：跨实例状态表必然依赖 StackExchange.Redis，Core 不引用它",
 }
 
 
