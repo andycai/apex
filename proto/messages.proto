@@ -64,6 +64,11 @@ message C2G_LoginRequest {
   // 省掉一次密码哈希（21 万轮 PBKDF2 约 33ms，500 人同时重连就是 16 秒 CPU），
   // 而这些人几十秒前刚通过过校验。单次有效、绑定账号、有 TTL，用不了就退回密码。
   string ticket = 5;
+
+  // 恢复码：换设备 / 忘记密码时的长期凭据（G2C_LoginResponse.recovery_code 下发的那个）。
+  // 只在 password 为空时参与判定：ticket > password > recovery_code。
+  // 用恢复码登录等同一次完整登录（开新一代会话、旧票作废），但不修改密码。
+  string recovery_code = 6;
 }
 
 message G2C_LoginResponse {
