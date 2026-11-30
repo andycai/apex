@@ -55,7 +55,7 @@ README 的目录树与用例编号会过期（自测用例已落在 `tests/Apex.
 | 边界没越线 | `python3 tools/check_arch.py` | 规则名 + 文件:行 |
 | 全链路 | `./scripts/verify.sh >/tmp/v.log 2>&1; echo $?` | 非 0；tcp / ws / kcp 的 PASS 条数不一致 |
 | 单条传输 | `dotnet run --project samples/Server.Host -- --ws`（或 `--kcp`） | 与 tcp 的 PASS 条数不同 |
-| 战斗确定性 | `samples/Bench.CardSlg/bin/Debug/net8.0/Bench.CardSlg --battle-bench 20000 --battle-units 12` | `mismatches != 0` |
+| 战斗确定性 | `samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-bench 20000 --battle-units 12` | `mismatches != 0` |
 | 黄金向量 | 同一程序 `--battle-vectors` 与 `src/NextBattle.Core/battle-vectors.gold.txt` 逐字节 diff | 有 diff |
 | 真仓储 | `scripts/verify_mongo.sh` / `scripts/verify_mysql.sh` | 连接失败、并发丢写 |
 

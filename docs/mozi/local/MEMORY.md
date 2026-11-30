@@ -12,7 +12,7 @@
 
 ## 记忆
 
-- **.NET SDK：** 本机装了 10.0.300 / 9.0.307 / 8.0.410，项目目标框架是 `net8.0`；用默认 `dotnet`（10.x SDK）构建 net8.0 工程是正常路径，不需要切 SDK。
+- **.NET SDK：** 本机装了 10.0.300 / 9.0.307 / 8.0.410，项目目标框架是 `net10.0`（`global.json` 钉 10.0.100，`rollForward: latestFeature`）；用默认 `dotnet`（10.x SDK）构建是正常路径，不需要切 SDK。`bin/*/net8.0` 是迁移前遗留的旧产物目录，不是当前构建的输出，别从那里取二进制。
 - **macOS 无 `timeout`：** 想把长命令封成限时执行，改用 `(cmd & pid=$!; sleep N; kill $pid)`，或让被测程序自己退出。
 - **LSP 项目图会过期：** 批量重命名项目目录 / csproj 后，pi-lens 的 LSP 会对每个 .cs 报 `CS0518 Predefined type 'System.Object' is not defined`、`CS0246 The type or namespace name 'System' could not be found`。这是引用程序集未重新加载，不是代码错了——用 `dotnet build` 复核；LSP 报满屏时先怀疑它自己的图。
 - **跨项目改名前缀的完整落点：** 改命名空间前缀时要同步 `proto/*.proto` 的 `option csharp_namespace`（DTO 落点，唯一来源）与 `proto/msg_id.json` 的 `constants_namespace`（MsgIds 类落点），以及生成器里的 `HandlerAttribute` 全名字符串——任一处漏改，生成器就静默识别不到任何 handler。号表里**不该**有 `csharp_namespace`，写了会撞 APX018。

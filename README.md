@@ -818,7 +818,7 @@ CAPACITY_CLIENTS="64" CAPACITY_SECONDS=120 ./scripts/capacity.sh
 按 `.mozi/plans/02-state-time-push.md` 的 #5 实施后，同工作量重跑（2000 actor / 500 msg/s / 稳态 60s）：
 
 ```bash
-./samples/Bench.CardSlg/bin/Debug/net8.0/Bench.CardSlg \
+./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg \
   --mongo "mongodb://127.0.0.1:27017" --database bench --partitioned \
   --actors 2000 --rate 500 --seconds 60 --warmup 15
 ```
@@ -928,6 +928,8 @@ SIGTERM 后进程自己退出（退出码 0）、在线连接回落到 0。延�
 | MySQL 仓储实测 | 114 条全绿 | 同上（需 `APEX_MYSQL_URL`，`--optional` 时缺 mysqld 会 skip） |
 | 整套自测跑在 MySQL 上 | `[mysql] PASS 1204` + 3 条 `[skip]` | 同上（`verify.sh` 的 6b 步） |
 | 8 连接浸泡吞吐（早前一轮实测） | 8.6 万 msg/s | 28 万 msg/s |
+
+> 上表是迁到 .NET 10 之前、在 `net8.0` 上的实测数字；现在的目标框架是 `net10.0`，产物大小没有重测，别拿它当当前值。
 
 AOT 下唯一需要代码配合的地方是 **JSON**。Native AOT 会把反射式 `System.Text.Json` 关掉，
 而状态快照（`InMemoryStateRepository` / `MySqlStateRepository` / `MySqlPartitionedStateRepository`）

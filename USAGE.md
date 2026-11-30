@@ -37,7 +37,7 @@ dotnet run --project samples/Server.Host   # 默认形态：跑一整套自测�
 
 | 依赖 | 版本 / 说明 | 必需性 |
 | --- | --- | --- |
-| .NET SDK | 8.0+（全部工程 `net8.0`；`NextBattle.Core` 是 `netstandard2.1`） | 必需 |
+| .NET SDK | 10.0.100+（`global.json` 钉住，`rollForward: latestFeature`；全部工程 `net10.0`；`NextBattle.Core` 双编 `netstandard2.1` 与 `net10.0`） | 必需 |
 | python3 | 契约与边界检查脚本 | 必需 |
 | bash、git | 脚本与版本控制 | 必需 |
 | clang / Xcode CLI | 只有 `./scripts/aot.sh` 需要 | 可选 |
