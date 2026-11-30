@@ -29,6 +29,7 @@ public static partial class SelfTestSuite
         await BatchIsolatesSingleFailureAsync().ConfigureAwait(false);
         await BatchPropagatesWholeFailureAsync().ConfigureAwait(false);
         await BatchSkipsCleanWritesAsync().ConfigureAwait(false);
+        await BatchMixedCleanAndDirtyAsync().ConfigureAwait(false);
         await BatchFlushDrainsWithoutWaitingAsync().ConfigureAwait(false);
         await BatchWaitIsNotCancellableAsync().ConfigureAwait(false);
         await BatchChunksBacklogAsync().ConfigureAwait(false);
@@ -122,6 +123,31 @@ public static partial class SelfTestSuite
         Check("[85] 没有脏分区时也成功（否则 Actor 会把实例换掉）", outcome.Succeeded);
         CheckEq("[85] 没有脏分区时版本不推进", outcome.Version, 5);
         CheckEq("[85] 没有脏分区时没写任何分区", writer.DirtyTotal, 0);
+    }
+
+    /// <summary>
+    /// 同一批里既有空写（没有脏分区）也有真写：真写必须照常拿到结果。
+    /// 以前空写被先剔掉，存储回的条数（只含真写）却拿去和整批比——必不相等，于是整批按失败处理，
+    /// 而失败分支又按整批条数去索引只含真写的数组，越界抛出：真写的等待永远没人完成，
+    /// 它的 Actor 卡在一个不可取消的提交上。
+    /// </summary>
+    private static async Task BatchMixedCleanAndDirtyAsync()
+    {
+        var writer = new FakeBatchWriter();
+        await using var batcher = new StateWriteBatcher<BatchTestState>(writer,
+            new StateWriteBatcherOptions { MaxBatchSize = 16, Window = TimeSpan.FromMilliseconds(50) });
+
+        var clean = batcher.SubmitAsync(new StateWrite<BatchTestState>(
+            StateKey.Of(ActorId.Player(901)), new BatchTestState(), expectedVersion: 3, Array.Empty<StatePartition>()));
+        var dirty = batcher.SubmitAsync(MakeWrite(40));   // 期望版本 47
+
+        var both = Task.WhenAll(clean, dirty);
+        bool done = await Task.WhenAny(both, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) == both;
+        Check("[85] 一批里混着空写与真写时，每条都拿到结果（不挂住）", done);
+        if (!done) return;
+        Check("[85] 混批里的真写照常成功", dirty.Result.Succeeded, dirty.Result.Error?.Message ?? "");
+        CheckEq("[85] 混批里的真写版本推进", dirty.Result.Version, 48L);
+        CheckEq("[85] 混批里的空写版本不动", clean.Result.Version, 3L);
     }
 
     /// <summary>停止路径上的排空：不能等窗口，否则每次停机白等一个窗口。</summary>

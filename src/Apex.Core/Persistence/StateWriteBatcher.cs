@@ -282,18 +282,21 @@ public sealed class StateWriteBatcher<TState>
         try
         {
             outcomes = await _writer.SaveBatchAsync(writes, ct).ConfigureAwait(false);
-            if (outcomes.Length != batch.Length)
+            // 只能和「真正发出去的」比：空写在上面已经剔掉了。以前拿整批长度比，
+            // 一批里只要混进一条空写就必然不等，再按整批长度去索引只含真写的数组——越界，
+            // 真写的等待永远没人完成，它的 Actor 卡在一个不可取消的提交上。
+            if (outcomes.Length != writes.Length)
             {
                 // 长度不匹配时不能猜对应关系：错配会把 A 的新版本号发给 B。
                 throw new InvalidOperationException(
-                    $"批量写返回了 {outcomes.Length} 条结果，而提交了 {batch.Length} 条——无法判断谁对应谁。");
+                    $"批量写返回了 {outcomes.Length} 条结果，而提交了 {writes.Length} 条——无法判断谁对应谁。");
             }
         }
         catch (Exception ex)
         {
             // 只有「整批连不上库」会走到这里；单条失败应当由实现方放进 outcome。
-            outcomes = new StateWriteOutcome[batch.Length];
-            for (int i = 0; i < batch.Length; i++)
+            outcomes = new StateWriteOutcome[writes.Length];
+            for (int i = 0; i < writes.Length; i++)
                 outcomes[i] = StateWriteOutcome.Failure(writes[i].ExpectedVersion, ex);
         }
 
