@@ -1,6 +1,6 @@
 # Apex v3
 
-C# / .NET 8 轻量游戏服务器骨架。**v3 的核心变化：把运行期反射全部搬到编译期。**
+C# / .NET 10 轻量游戏服务器骨架。**v3 的核心变化：把运行期反射全部搬到编译期。**
 
 借鉴 Fantasy 框架的「零反射 + 源生成 + 契约即路由」思路，但不搬它的 ECS / FTask / Roaming / Control Center —— 那套是重型分布式范式，和轻量单进程路线不匹配。
 
@@ -133,7 +133,7 @@ json 管编号与语义（`ids` + `kinds` + `ranges`），`.proto` 只管形状�
 | APX016 | message 名在多个 `.proto` 里重复定义 |
 | APX017 | `csharp_namespace` 不一致（号表与 proto option、或两个 proto 之间） |
 
-只有 Python 的环境先跑契约校验（构建需要 .NET 8+ SDK）：
+只有 Python 的环境先跑契约校验（构建需要 .NET 10+ SDK）：
 
 ```bash
 python3 tools/check_contract.py          # 严格校验 + 号段 + 跨仓登录契约比对
