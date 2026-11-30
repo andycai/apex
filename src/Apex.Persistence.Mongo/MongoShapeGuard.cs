@@ -47,6 +47,14 @@ public static class MongoShapeGuard
     {
         switch (serializer)
         {
+            // 非泛型 IList/IEnumerable 这类接口成员，驱动包的是「隐含实现」序列化器。它同时实现了
+            // IBsonDictionarySerializer，但实现类型不是字典时读 DictionaryRepresentation 会抛
+            // NotSupportedException——先命中字典分支，守卫就在业务仓启动时自己炸掉。
+            // 拆到真正要写的那个实现类型上再判形状。
+            case IImpliedImplementationInterfaceSerializer implied:
+                Walk(implied.ImplementationSerializer, path, problems, visited);
+                return;
+
             case IBsonDictionarySerializer dictionary:
                 if (dictionary.DictionaryRepresentation == DictionaryRepresentation.Document
                     && !SerializesAsString(dictionary.KeySerializer))

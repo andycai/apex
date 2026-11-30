@@ -122,6 +122,12 @@ public static partial class SelfTestSuite
     public static Task KcpLifecycleOnlyAsync() => KcpLifecycleAsync();
     public static Task AskOutcomeOnlyAsync() => AskOutcomeActorOnlyAsync();
     public static Task StopDeadlineOnlyAsync() => StopDeadlineCoversAllWaitsAsync();
+    public static Task MongoShapeOnlyAsync()
+    {
+        MongoShapeChecks();
+        return Task.CompletedTask;
+    }
+
     public static async Task WsHandshakeOnlyAsync()
     {
         await WsHandshakeAsync().ConfigureAwait(false);
