@@ -853,6 +853,7 @@ public static partial class SelfTestSuite
         await HostStopAsync();
         await AskOutcomeAsync();
         await MessageBoundaryAsync();
+        await WsHandshakeAsync();
         return _failures;
     }
 
