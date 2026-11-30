@@ -852,6 +852,7 @@ public static partial class SelfTestSuite
         await DrainAsync().ConfigureAwait(false);
         await HostStopAsync();
         await AskOutcomeAsync();
+        await MessageBoundaryAsync();
         return _failures;
     }
 

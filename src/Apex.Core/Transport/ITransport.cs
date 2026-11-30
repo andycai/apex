@@ -17,6 +17,16 @@ public interface IConnection
     /// </summary>
     int MaxFrameSize { get; }
 
+    /// <summary>
+    /// 对端是否按「一条传输消息 = 一帧」来解（KCP、WebSocket 为 true；TCP 字节流为 false）。
+    /// <para>
+    /// 为 true 时发送方不能把多帧拼进一次 <see cref="SendAsync"/>：字节流靠组帧器切分，拼多少帧都切得开；
+    /// 消息型传输的客户端（Unity 的 KCP、WebGL 的 WebSocket）把整条消息当一帧解，
+    /// 拼进去的第二帧起全部变成「长度不符」被丢掉——服务端看来发送成功，玩家那边推送凭空少了。
+    /// </para>
+    /// </summary>
+    bool PreservesMessageBoundaries => false;
+
     ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct);
     void Close();
 }

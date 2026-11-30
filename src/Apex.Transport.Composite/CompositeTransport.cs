@@ -150,6 +150,8 @@ public sealed class CompositeTransport : ITransport
 
         public int MaxFrameSize => Inner.MaxFrameSize;
 
+        public bool PreservesMessageBoundaries => Inner.PreservesMessageBoundaries;
+
         public ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
             => Inner.SendAsync(data, ct);
 

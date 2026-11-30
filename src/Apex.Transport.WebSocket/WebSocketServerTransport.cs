@@ -162,6 +162,9 @@ public sealed class WebSocketServerTransport : ITransport
 
         public long Id { get; }
 
+        /// <summary>一次 Send 就是一条 WebSocket 消息；WebGL 客户端按一条消息一帧解。</summary>
+        public bool PreservesMessageBoundaries => true;
+
         // WebSocket 的帧边界由底层承载，写侧没有「单条消息上限」；上限仍由会话的 MaxFrameSize 兜底。
         public int MaxFrameSize => int.MaxValue;
 

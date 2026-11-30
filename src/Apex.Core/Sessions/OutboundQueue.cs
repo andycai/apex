@@ -90,11 +90,25 @@ internal sealed class OutboundQueue
     private async Task PumpAsync()
     {
         byte[]? rented = null;
+        // 按消息收发的连接（KCP、WebSocket）不合批：对端把一条消息当一帧解，
+        // 拼进去的第二帧起会被当成长度不符整条丢掉。合批省下的系统调用换不回丢掉的推送。
+        bool batch = !_session.Connection.PreservesMessageBoundaries;
         try
         {
             var reader = _queue.Reader;
             while (await reader.WaitToReadAsync().ConfigureAwait(false))
             {
+                if (!batch)
+                {
+                    while (reader.TryRead(out var single))
+                    {
+                        await _session.SendRawAsync(single, CancellationToken.None).ConfigureAwait(false);
+                        Interlocked.Increment(ref _sent);
+                        Interlocked.Increment(ref _batches);
+                    }
+                    continue;
+                }
+
                 if (rented is null) rented = ArrayPool<byte>.Shared.Rent(_maxBatchBytes);
                 int used = 0;
                 while (reader.TryRead(out var frame))

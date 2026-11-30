@@ -318,6 +318,9 @@ public sealed class KcpServerTransport : ITransport
         private readonly int _kcpId;
         private int _closed;
 
+        /// <summary>一次 Send 就是一条 KCP 消息，客户端按一条消息一帧解。</summary>
+        public bool PreservesMessageBoundaries => true;
+
         public KcpConnection(long id, int kcpId, int maxMessageSize, KcpServerTransport owner, ITransportSink sink)
         {
             Id = id;

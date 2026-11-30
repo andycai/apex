@@ -75,6 +75,13 @@ internal sealed class FrameClient : IDisposable
     public async Task SendAsync(byte[] data, CancellationToken ct = default)
         => await _channel.SendAsync(data, ct).ConfigureAwait(false);
 
+    /// <summary>按消息收发的通道上，一条消息不是正好一帧的次数。真客户端会把这种消息整条丢掉。</summary>
+    public int BoundaryViolations { get; private set; }
+
+    private static bool IsExactlyOneFrame(ReadOnlySpan<byte> message)
+        => message.Length >= FrameCodec.LengthPrefixSize
+           && FrameCodec.LengthPrefixSize + System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(message) == message.Length;
+
     public async Task<Frame> ReadAsync(CancellationToken ct = default)
     {
         while (true)
@@ -83,6 +90,9 @@ internal sealed class FrameClient : IDisposable
                 return new Frame(frame.Flags, frame.MsgId, frame.RequestId, frame.Payload.ToArray());
             int n = await _channel.ReadBytesAsync(_buffer.AsMemory(), ct).ConfigureAwait(false);
             if (n == 0) throw new EndOfStreamException("连接已关闭");
+            // 自测客户端用组帧器能把一条消息里的多帧切开，真客户端不能：Unity 的 KCP 与 WebGL 的
+            // WebSocket 把一条消息当一帧解，多出来的整条丢掉。只计数不抛：让违规以一行 FAIL 出现。
+            if (_channel.MessageOriented && !IsExactlyOneFrame(_buffer.AsSpan(0, n))) BoundaryViolations++;
             _assembler.Append(_buffer.AsSpan(0, n));
         }
     }
@@ -146,6 +156,9 @@ internal interface IFrameChannel : IDisposable
 {
     Task SendAsync(byte[] data, CancellationToken ct);
     Task<int> ReadBytesAsync(Memory<byte> buffer, CancellationToken ct);
+
+    /// <summary>每次读取恰好是一整条传输消息（KCP、WebSocket）：真客户端按一条消息一帧解。</summary>
+    bool MessageOriented => false;
 }
 
 /// <summary>裸 TCP（可选 TLS）。</summary>
@@ -194,6 +207,8 @@ internal sealed class TcpFrameChannel : IFrameChannel
 /// </summary>
 internal sealed class WsFrameChannel : IFrameChannel
 {
+    public bool MessageOriented => true;
+
     private readonly ClientWebSocket _socket = new();
     private readonly byte[] _receive = new byte[8192];
     private byte[] _pending = Array.Empty<byte>();
@@ -270,6 +285,8 @@ internal sealed class WsFrameChannel : IFrameChannel
 /// </summary>
 internal sealed class KcpFrameChannel : IFrameChannel
 {
+    public bool MessageOriented => true;
+
     private readonly KcpClient _client;
     // 有界：收到的东西没人消费时必须明确失败，而不是无声地涨内存
     private readonly Channel<byte[]> _incoming =
