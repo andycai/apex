@@ -39,6 +39,67 @@ public static partial class SelfTestSuite
         await AskTimeoutSemanticsAsync().ConfigureAwait(false);
         await CommitFailureIsUnknownAsync().ConfigureAwait(false);
         await SealedActorRejectsQueuedAsync().ConfigureAwait(false);
+        await LateFailureIsObservedAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 抛「结果未知」之后，那条消息仍会把失败写进它自己的任务；等待方已经走了，没人再读它。
+    /// 任务被回收时就成了「没人观察的异常」，进程级事件里冒出一条谁也不认识的告警。
+    ///
+    /// <para>
+    /// 为什么这条能红绿对照：把 <c>AskAsync</c> 的 <c>tcs.Task.WaitAsync(...)</c> 换成
+    /// <c>Task.WhenAny(tcs.Task, Task.Delay(...))</c> 之后再跑，这条就变红——WhenAny 的观察者
+    /// 只关心谁先到、从不读源任务的异常（实测：WaitAsync 0 次，WhenAny 1 次）。
+    /// </para>
+    /// </summary>
+    private static async Task LateFailureIsObservedAsync()
+    {
+        const string marker = "late-failure-probe";
+        int ours = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> onUnobserved = (_, e) =>
+        {
+            if (!e.Exception.Flatten().InnerExceptions.Any(x => x.Message.Contains(marker, StringComparison.Ordinal)))
+                return;                        // 别的组件的未观察异常不替它吞掉
+            Interlocked.Increment(ref ours);
+            e.SetObserved();
+        };
+        TaskScheduler.UnobservedTaskException += onUnobserved;
+        try
+        {
+            var id = new ActorId("askprobe", "late");
+            var system = new ActorSystem((key, clock) =>
+                new AskProbeActor(key, new InMemoryStateRepository<PlayerState>(), clock));
+            try
+            {
+                var entered = NewSignal();
+                var release = NewSignal();
+                var pending = system.AskAsync<string>(id, new HoldThenThrowProbe(entered, release, marker),
+                    TimeSpan.FromMilliseconds(150));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                var failure = await FailureOf(pending).ConfigureAwait(false);
+                Check("[RAsk] 执行中失败且已超时：报「结果未知」（前置）",
+                    failure?.GetType().Name == OutcomeUnknown, failure?.GetType().Name ?? "没有抛");
+                release.TrySetResult();
+            }
+            finally
+            {
+                await system.DisposeAsync().ConfigureAwait(false);
+            }
+
+            // 让它变成垃圾，再逼一次终结器：只有没人读过的故障任务才会触发进程级事件。
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                await Task.Delay(50).ConfigureAwait(false);
+            }
+            CheckEq("[RAsk] 「结果未知」之后那条消息的失败被观察（不会变成 UnobservedTaskException）",
+                Volatile.Read(ref ours), 0);
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= onUnobserved;
+        }
     }
 
     /// <summary>
@@ -296,6 +357,7 @@ public static partial class SelfTestSuite
     }
 
     private sealed record HoldProbe(TaskCompletionSource Entered, TaskCompletionSource Release);
+    private sealed record HoldThenThrowProbe(TaskCompletionSource Entered, TaskCompletionSource Release, string Message);
     private sealed record BumpProbe;
     private sealed record CommitProbe;
 
@@ -337,6 +399,10 @@ public static partial class SelfTestSuite
                     hold.Entered.TrySetResult();
                     await hold.Release.Task.ConfigureAwait(false);
                     return "held";
+                case HoldThenThrowProbe boom:
+                    boom.Entered.TrySetResult();
+                    await boom.Release.Task.ConfigureAwait(false);
+                    throw new InvalidOperationException(boom.Message);
                 case BumpProbe:
                     return ++_count;
                 case CommitProbe:
