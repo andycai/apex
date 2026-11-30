@@ -15,7 +15,7 @@
     编译能过，运行时在某个泛型实例化上炸，而且只在特定包组合下炸。
     -->
   <PropertyGroup>
-    <ApexVersion>1.0.0</ApexVersion>
+    <ApexVersion>1.1.0</ApexVersion>
   </PropertyGroup>
 
   <PropertyGroup>

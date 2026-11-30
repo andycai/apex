@@ -27,17 +27,29 @@ OUT="$ROOT/artifacts/nuget"
 rm -rf "$OUT"
 
 echo "== 打包（版本 ${VERSION_STR}）=="
+# 打包本身的失败必须让脚本失败：以前是 `| grep ... || true`，打包报错照样往下走。
+PACK_LOG="$(mktemp -t apex-pack)"
 # shellcheck disable=SC2086
-dotnet pack Apex.sln -c Release -o "$OUT" --nologo $VERSION_ARG 2>&1 | grep -E "error|Successfully created" || true
+if ! dotnet pack Apex.sln -c Release -o "$OUT" --nologo $VERSION_ARG >"$PACK_LOG" 2>&1; then
+  grep -E "error" "$PACK_LOG" | sort -u | head -20 >&2
+  echo "== 打包失败（完整日志 $PACK_LOG）==" >&2
+  exit 1
+fi
+grep -E "Successfully created" "$PACK_LOG" | sed 's/^ *//' || true
 
+# 期望的包数 = src/ 下的工程数：写死一个数字，少打一个包也能过（以前是「至少 13」，实际有 14 个）。
+expected=$(find src -mindepth 2 -maxdepth 2 -name '*.csproj' | wc -l | tr -d ' ')
 count=$(find "$OUT" -name '*.nupkg' | wc -l | tr -d ' ')
-echo "  $count 个包"
-if [ "$count" -lt 13 ]; then
-  echo "== 包数量不对：期望至少 13 个（12 个运行时包 + 1 个分析器）==" >&2
+echo "  $count 个包（src/ 下 $expected 个工程）"
+if [ "$count" -ne "$expected" ]; then
+  echo "== 包数量不对：src/ 下有 $expected 个工程，只打出 $count 个包 ==" >&2
   exit 1
 fi
 
-if ! unzip -l "$OUT/Apex.SourceGenerator.$VERSION_STR.nupkg" | grep -q "analyzers/dotnet/cs/Apex.SourceGenerator.dll"; then
+# 先取清单再查：`unzip -l | grep -q` 在 pipefail 下会因为 grep 提前退出、unzip 收到 SIGPIPE
+# 而被判成失败——包是对的，检查却时好时坏地报「布局错了」。
+analyzer_listing=$(unzip -l "$OUT/Apex.SourceGenerator.$VERSION_STR.nupkg")
+if ! grep -q "analyzers/dotnet/cs/Apex.SourceGenerator.dll" <<<"$analyzer_listing"; then
   echo "== 分析器包布局错了：dll 不在 analyzers/dotnet/cs 下，业务仓引用后不会生成任何代码 ==" >&2
   exit 1
 fi
@@ -72,7 +84,7 @@ cat > "$TMP/PackSmoke.csproj" <<EOF
     <PackageReference Include="Apex.Protobuf" Version="$VERSION_STR" />
     <PackageReference Include="Apex.SourceGenerator" Version="$VERSION_STR" />
     <PackageReference Include="NextBattle.Core" Version="$VERSION_STR" />
-    <PackageReference Include="Google.Protobuf" Version="3.29.3" />
+    <PackageReference Include="Google.Protobuf" Version="3.30.2" />
     <PackageReference Include="Grpc.Tools" Version="2.66.0" PrivateAssets="All" />
   </ItemGroup>
   <ItemGroup>
