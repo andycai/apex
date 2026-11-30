@@ -299,6 +299,11 @@ public sealed class ActorSystem : IAsyncDisposable
         // 调用方自己也是一个 Actor 时（handler 里问另一个 Actor），这条边要记下来：
         // 成环时双方会一直等到 Ask 超时，5s 内两边都停摆，而日志里只有两条超时。
         var caller = ActorCallContext.Current;
+        // 自己问自己：要等自己处理完当前这条才轮得到它，必然等到超时（还会把成环检测绕过去）。
+        if (isAsk && caller is { } me && me == id)
+            throw new InvalidOperationException(
+                $"Actor {id} 在处理消息时 Ask 了自己：它要等当前消息处理完才轮得到这一条，必然等到超时。"
+                + "直接调用本类的方法，或改用 TellAsync 排到后面。");
         while (true)
         {
             Slot slot;

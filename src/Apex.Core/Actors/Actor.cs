@@ -104,7 +104,17 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 {
     private abstract record WorkItem;
     private sealed record TellItem(object Message) : WorkItem;
-    private sealed record AskItem(object Message, TaskCompletionSource<object> Tcs) : WorkItem;
+    private sealed record AskItem(object Message, TaskCompletionSource<object> Tcs) : WorkItem
+    {
+        private const int Queued = 0, Started = 1, Abandoned = 2;
+        private int _state;
+
+        /// <summary>主循环取到它时调用；等待方已经放弃（超时/取消）就返回 false，消息不执行。</summary>
+        public bool TryStart() => Interlocked.CompareExchange(ref _state, Started, Queued) == Queued;
+
+        /// <summary>等待方放弃时调用；返回 false 说明消息已经开始执行，结果未知。</summary>
+        public bool TryAbandon() => Interlocked.CompareExchange(ref _state, Abandoned, Queued) == Queued;
+    }
     // 定时落库也排进邮箱：State 的读写全部收敛到单 reader，避免定时器与业务并发
     private sealed record FlushItem : WorkItem;
 
@@ -682,6 +692,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                     if (_flushConflict is null) await FlushAsync(ct).ConfigureAwait(false);
                     continue;
                 }
+                // 等待方已经放弃（超时/取消）的 Ask 不再执行：它的调用方已经拿到失败，
+                // 再执行一遍就是「客户端以为没成、服务端其实做了」，重发会再做一次。
+                if (item is AskItem pending && !pending.TryStart()) continue;
                 LastActiveUtc = _clock.UtcNow.UtcDateTime;
                 Volatile.Write(ref _inFlightSince, MonotonicTimer.GetTimestamp());
                 Volatile.Write(ref _inFlightMessage, Describe(item));
@@ -730,7 +743,8 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             _mailbox.Writer.TryComplete(_activationError);
             // 已经排进邮箱但还没人处理的 Ask 不能留到超时：当场全部失败掉
             while (_mailbox.Reader.TryRead(out var pending))
-                if (pending is AskItem ask)
+                // 已被等待方放弃的不再设结果：没人观察它，设了只会留下一个未观察的异常。
+                if (pending is AskItem ask && ask.TryStart())
                     ask.Tcs.TrySetException(
                         _activationError ?? new ObjectDisposedException($"Actor {Id} 已停止"));
 
@@ -942,20 +956,39 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         EnsureStarted();
         ThrowIfUnavailable();
         var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var item = new AskItem(message, tcs);
         RecordMailboxDepth();
         try
         {
-            await _mailbox.Writer.WriteAsync(new AskItem(message, tcs), ct).ConfigureAwait(false);
+            await _mailbox.Writer.WriteAsync(item, ct).ConfigureAwait(false);
         }
         catch (ChannelClosedException)
         {
             throw new ObjectDisposedException($"Actor {Id} 已停止");
         }
 
-        var result = await tcs.Task
-            .WaitAsync(timeout ?? _askTimeout, ct)
-            .ConfigureAwait(false);
-        return result is TResp typed ? typed : default!;
+        object? result;
+        try
+        {
+            result = await tcs.Task.WaitAsync(timeout ?? _askTimeout, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            // 还在排队：撤回它，消息永远不会执行，调用方可以放心重试。
+            if (item.TryAbandon()) throw;
+            // 撤回失败 = 主循环已经取走它。还没做完：可能成功也可能失败，
+            // 当成「没发生」去重试就是扣两次款——必须让调用方知道「结果未知」。
+            if (!tcs.Task.IsCompleted) throw new ActorOutcomeUnknownException(Id, message, ex);
+            // 恰好在这一瞬间做完（或 handler 自己抛了超时/取消）：结果是确定的，照常交出去。
+            result = await tcs.Task.ConfigureAwait(false);
+        }
+        return result switch
+        {
+            TResp typed => typed,
+            null when default(TResp) is null => default!,
+            _ => throw new InvalidCastException(
+                $"Actor {Id} 对 {message.GetType().Name} 的应答是 {result?.GetType().Name ?? "null"}，调用方期望 {typeof(TResp).Name}"),
+        };
     }
 
     private void EnsureStarted()

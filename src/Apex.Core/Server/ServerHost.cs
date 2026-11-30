@@ -1485,6 +1485,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         UnauthenticatedException unauthenticated => unauthenticated.Message,
         RpcProtocolException protocol => protocol.Message,
         RateLimitedException limited => limited.Message,
+        ActorOutcomeUnknownException => "请求已受理，但没能在时限内确认结果：请刷新后再操作，不要原样重试",
         OperationCanceledException => "服务正在停机",
         _ => "服务端内部错误",
     };
@@ -1755,6 +1756,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             {
                 _metrics.Shed();
                 ApexTelemetry.Shed.Add(1);
+                // 被拒的请求根本没执行：去重键必须放手。留在「执行中」的话，
+                // 客户端照提示退避后原样重发，会被当成「还在处理」静默吞掉，直到去重窗口过期。
+                if (dedupeKey is { } shedKey) _dedupe!.Forget(shedKey);
                 if ((flags & FrameFlags.RpcRequest) != 0)
                     await session.ReplyErrorAsync(inbound.RequestId, ErrorCodes.Unavailable,
                         $"本节点在途请求已达上限 {_options.MaxConcurrentHandlers}，请退避后重试").ConfigureAwait(false);
@@ -1814,10 +1818,27 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 细节只进服务端日志；对端只拿到一个稳定错误码和人话。
             // 原来这里直接回 ex.Message：仓储连接串、驱动类型名、文件路径都会漏给客户端。
             Error?.Invoke(ex);
-            // 必须放手：不放的话这个 (uid, 连接, MsgId, RequestId) 会永远停在「执行中」，
-            // 客户端重发只能等到 RPC 超时——比根本没做去重更糟。
-            if (dedupeKey is { } failedKey) _dedupe!.Forget(failedKey);
             var code = CodeOf(ex);
+            if (dedupeKey is { } failedKey)
+            {
+                if (ex is ActorOutcomeUnknownException)
+                {
+                    // 结果未知（Actor 已经开始执行却没等到它做完）：这一次可能已经生效了。
+                    // 放手的话，同一个 RequestId/幂等键的重发会把同一笔操作再做一遍。
+                    // 把这次的错误当成「这次请求的结果」记下来，重发拿到的是同一句话。
+                    if ((flags & FrameFlags.RpcRequest) != 0)
+                        _dedupe!.Complete(failedKey,
+                            FrameCodec.ToArray(Session.BuildError(inbound.RequestId, code, Describe(ex))));
+                    else
+                        _dedupe!.CompleteWithoutReply(failedKey);
+                }
+                else
+                {
+                    // 其余失败必须放手：不放的话这个 (uid, 连接, MsgId, RequestId) 会永远停在「执行中」，
+                    // 客户端重发只能等到 RPC 超时——比根本没做去重更糟。
+                    _dedupe!.Forget(failedKey);
+                }
+            }
             if (code == ErrorCodes.RateLimited) _metrics.RateLimited();
             if ((flags & FrameFlags.RpcRequest) != 0)
                 await session.ReplyErrorAsync(inbound.RequestId, code, Describe(ex)).ConfigureAwait(false);
