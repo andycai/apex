@@ -89,6 +89,110 @@ public static partial class SelfTestSuite
             && host.Actors.Count == 1 && transport.DisposeCount == 0);
         await host.Actors.DisposeAsync();
         await transport.DisposeAsync();
+
+        await HostStopBoundedAsync();
+        await GameHostRetryAsync();
+    }
+
+    /// <summary>
+    /// 最终落库也必须有界：一次永不返回的写（库挂住、驱动卡死）以前能让停机永远挂着——
+    /// next 的 [S1] 就是这么挂住的（排空因 Ask 超时而「完成」，随后卡在最终落库）。
+    /// 过了时限，没停成的实例留在容器里交给重试；健康的实例不被它挡住。
+    /// </summary>
+    private static async Task HostStopBoundedAsync()
+    {
+        var repo = new HostStopRepository { Hold = true };
+        var transport = new HostStopTransport();
+        var host = HostWithRepository(transport, repo, TimeSpan.FromMilliseconds(300));
+        var stuck = ActorId.Player(9601);
+        var healthy = ActorId.Player(9602);
+        repo.HoldKey = StateKey.Of(stuck);
+        await host.Actors!.AskAsync<CoinsDto>(stuck, new Deposit(5));
+        await host.Actors.AskAsync<CoinsDto>(healthy, new Deposit(7));
+
+        var stopping = host.StopAsync();
+        bool returned = await Task.WhenAny(stopping, Task.Delay(TimeSpan.FromSeconds(10))) == stopping;
+        Check("[RStop] 最终落库挂住时停机在时限内交还控制权（不是永远挂着）", returned);
+        if (!returned)
+        {
+            repo.Release.TrySetResult();
+            await stopping.WaitAsync(TimeSpan.FromSeconds(10));
+            return;
+        }
+        var stopError = await StopFailureAsync(stopping);
+        Check("[RStop] 超时如实报告为失败（AggregateException 里带 TimeoutException）",
+            stopError is AggregateException agg && agg.InnerExceptions.Any(e => e is TimeoutException));
+        var healthySaved = await repo.LoadAsync(StateKey.Of(healthy), CancellationToken.None);
+        CheckEq("[RStop] 健康实例照常落库，不被卡住的实例挡在后面", healthySaved?.State.Coins ?? -1, 7L);
+        CheckEq("[RStop] 只有卡住的实例留在容器里等重试", host.Actors.Count, 1);
+        Check("[RStop] 停机没成功就不释放传输", transport.DisposeCount == 0);
+
+        repo.Release.TrySetResult();
+        await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        var stuckSaved = await repo.LoadAsync(StateKey.Of(stuck), CancellationToken.None);
+        Check("[RStop] 写恢复后 Dispose 重试把卡住的那份落完并释放",
+            stuckSaved?.State.Coins == 5 && host.Actors.Count == 0 && transport.DisposeCount == 1);
+    }
+
+    /// <summary>
+    /// 宿主兑现「停机失败由调用方重试」的契约：有界重试，期间写恢复了就正常退出；
+    /// 次数用尽才报退出码 2。以前 GameHost 只等一次，超时即退出，最近一个落库周期的改动随进程丢掉。
+    /// </summary>
+    private static async Task GameHostRetryAsync()
+    {
+        foreach (bool recovers in new[] { true, false })
+        {
+            var repo = new HostStopRepository { Hold = true };
+            var transport = new HostStopTransport();
+            var host = HostWithRepository(transport, repo, TimeSpan.FromMilliseconds(200));
+            var id = ActorId.Player(recovers ? 9611 : 9612);
+            await host.Actors!.AskAsync<CoinsDto>(id, new Deposit(3));
+            await host.StartAsync();
+
+            var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var firstFailure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gameHost = new Apex.Hosting.GameHost(host, new Apex.Hosting.HostOptions
+            {
+                HandleSignals = false,
+                StopAttempts = 3,
+                Log = line =>
+                {
+                    lines.Enqueue(line);
+                    if (line.Contains("1/3")) firstFailure.TrySetResult();
+                },
+            });
+            gameHost.RequestShutdown("自测：最终落库卡住");
+            var running = gameHost.RunUntilShutdownAsync();
+            if (recovers)
+            {
+                // 不用 WaitAsync 抛超时：那会中断整轮自测、把后面的用例一起带走（且被入口误报成「连不上库」）。
+                var first = await Task.WhenAny(firstFailure.Task, running, Task.Delay(TimeSpan.FromSeconds(10)));
+                Check("[RStop] 第一次停机没完成时宿主进入重试，而不是直接退出", first == firstFailure.Task);
+                repo.Release.TrySetResult();
+            }
+            bool done = await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(20))) == running;
+            Check(recovers
+                    ? "[RStop] 宿主重试期间写恢复：本次停机在重试里完成"
+                    : "[RStop] 宿主重试有界：次数用尽就返回而不是挂着",
+                done);
+            if (!done) { repo.Release.TrySetResult(); await running.WaitAsync(TimeSpan.FromSeconds(20)); continue; }
+            int code = await running;
+            var saved = await repo.LoadAsync(StateKey.Of(id), CancellationToken.None);
+            if (recovers)
+            {
+                CheckEq("[RStop] 重试成功按正常退出（0）", code, Apex.Hosting.HostExitCodes.Ok);
+                CheckEq("[RStop] 重试成功时最终落库确实发生", saved?.State.Coins ?? -1, 3L);
+                await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            else
+            {
+                CheckEq("[RStop] 重试用尽报排空超时（2），不报 0", code, Apex.Hosting.HostExitCodes.DrainTimeout);
+                Check("[RStop] 每一次失败的尝试都留了日志", lines.Count(l => l.Contains("/3")) >= 2);
+                repo.Release.TrySetResult();
+                await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            await host.Actors.DisposeAsync();
+        }
     }
 
     private static ServerHost HostWithRepository(HostStopTransport transport, HostStopRepository repo,
@@ -154,6 +258,8 @@ public static partial class SelfTestSuite
     {
         private readonly InMemoryStateRepository<PlayerState> _inner = new();
         public bool Fail, Hold;
+        /// <summary>非 null 时 <see cref="Hold"/> 只拦这一个键：验「一个卡住的实例不挡住其它实例」。</summary>
+        public StateKey? HoldKey;
         public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
@@ -161,7 +267,7 @@ public static partial class SelfTestSuite
         public async Task<long> SaveAsync(StateKey key, PlayerState state, long version, long? fence, CancellationToken ct)
         {
             if (Fail) throw new IOException("injected host save failure");
-            if (Hold) { Entered.TrySetResult(); await Release.Task; }
+            if (Hold && (HoldKey is null || HoldKey == key)) { Entered.TrySetResult(); await Release.Task; }
             return await _inner.SaveAsync(key, state, version, ct);
         }
         public Task DeleteAsync(StateKey key, CancellationToken ct) => _inner.DeleteAsync(key, ct);

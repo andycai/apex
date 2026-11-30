@@ -81,27 +81,46 @@ public sealed class GameHost
             catch (OperationCanceledException) { } // 观察窗被外部取消 = 立刻停，不是错误
         }
 
-        try
+        // 停机契约（见 ServerHost.StopAsync）：失败如实上抛、保留 Actor 所有权、由调用方重试。
+        // 只等一次就退出，等于把「库抖了几秒」变成「最近一个落库周期的改动全部丢掉」。
+        for (int attempt = 1; ; attempt++)
         {
-            await _server.StopAsync().ConfigureAwait(false);
-            _options.Log("[host] 排空完成");
-            // 排空走完，但「为什么停」决定了这次退出算不算成功：失去归属租约不是重启，
-            // 把一个被接管的进程报成 0 会让编排按正常节奏再拉一次，然后立刻被顶回去。
-            return Volatile.Read(ref _exitCode);
-        }
-        catch (TimeoutException)
-        {
-            // 排空是有界的：超时不是「再等一会儿」，是有在途写入没落库。
-            // 退出码必须让编排看得见，否则滚动重启会在丢数据的同时报成功。
-            // 超时会盖掉「为什么停」的退出码（例如失去归属的 3）：两个信号都重要，
-            // 但「有在途写入没落库」是更需要立刻处理的那个。日志里两个都写出来，别让 3 悄悄消失。
-            Volatile.Write(ref _exitCode, HostExitCodes.DrainTimeout);
-            _options.Log(
-                $"[host] 排空超时：仍有在途写入未完成（在线 {_server.Snapshot().Connections} 条），"
-                + $"退出码按超时算（{HostExitCodes.DrainTimeout}），停机原因是 {Volatile.Read(ref _reason)}");
-            return HostExitCodes.DrainTimeout;
+            try
+            {
+                await _server.StopAsync().ConfigureAwait(false);
+                _options.Log(attempt == 1 ? "[host] 排空完成" : $"[host] 排空完成（第 {attempt} 次尝试）");
+                // 排空走完，但「为什么停」决定了这次退出算不算成功：失去归属租约不是重启，
+                // 把一个被接管的进程报成 0 会让编排按正常节奏再拉一次，然后立刻被顶回去。
+                return Volatile.Read(ref _exitCode);
+            }
+            catch (Exception ex) when (attempt < _options.StopAttempts)
+            {
+                _options.Log($"[host] 第 {attempt}/{_options.StopAttempts} 次停机没有完成（{Describe(ex)}），"
+                    + $"{StopRetryDelay.TotalSeconds:0} 秒后重试");
+                await Task.Delay(StopRetryDelay).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // 次数用尽：还有在途写入或最终落库没完成。退出码必须让编排看得见，
+                // 否则滚动重启会在丢数据的同时报成功。
+                // 这会盖掉「为什么停」的退出码（例如失去归属的 3）：两个信号都重要，
+                // 但「有写入没落库」是更需要立刻处理的那个。日志里两个都写出来，别让 3 悄悄消失。
+                Volatile.Write(ref _exitCode, HostExitCodes.DrainTimeout);
+                _options.Log(
+                    $"[host] 排空超时：仍有在途写入未完成（在线 {_server.Snapshot().Connections} 条，"
+                    + $"尝试 {attempt} 次，最后一次 {Describe(ex)}），"
+                    + $"退出码按超时算（{HostExitCodes.DrainTimeout}），停机原因是 {Volatile.Read(ref _reason)}");
+                return HostExitCodes.DrainTimeout;
+            }
         }
     }
+
+    /// <summary>两次停机尝试之间等多久：给依赖（库、网络）一点恢复时间，又不至于拖住编排的 kill 宽限期。</summary>
+    private static readonly TimeSpan StopRetryDelay = TimeSpan.FromSeconds(1);
+
+    private static string Describe(Exception ex) => ex is AggregateException { InnerExceptions.Count: > 0 } agg
+        ? $"{agg.InnerExceptions.Count} 个实例未落定，首个原因 {agg.InnerExceptions[0].GetType().Name}: {agg.InnerExceptions[0].Message}"
+        : $"{ex.GetType().Name}: {ex.Message}";
 
     private IDisposable RegisterSignals()
     {

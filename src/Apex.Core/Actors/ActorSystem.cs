@@ -19,6 +19,18 @@ public sealed class ActorSystem : IAsyncDisposable
 
     private readonly Func<ActorId, IClock, IActor> _factory;
     private readonly Func<long?>? _fence;
+
+    /// <summary>
+    /// <see cref="StopAllAsync"/> 不带参数时整轮停机的时限；null = 不限（容器单独使用时的旧语义）。
+    /// 宿主把排空时限传进来：最终落库与排空是同一个「停机要多久」的预算。
+    /// </summary>
+    private readonly TimeSpan? _stopTimeout;
+
+    /// <summary>
+    /// 停机时同时在停的实例上限。串行停的话，一个卡住的实例会挡住排在它后面的全部落库；
+    /// 不设上限的话，几千个实例同时落库会把连接池一次挤满（Plan 02 基准里见过 12748 条池溢出）。
+    /// </summary>
+    private const int StopParallelism = 32;
     private readonly ConcurrentDictionary<ActorId, Slot> _actors = new();
     private readonly TimeSpan _idleTimeout;
     private readonly int _maxActors;
@@ -181,9 +193,13 @@ public sealed class ActorSystem : IAsyncDisposable
         IClock? clock = null,
         int maxActors = 0,
         TimeSpan? stuckThreshold = null,
-        Func<long?>? fence = null)
+        Func<long?>? fence = null,
+        TimeSpan? stopTimeout = null)
     {
         _fence = fence;
+        _stopTimeout = stopTimeout is { } budget && budget <= TimeSpan.Zero
+            ? throw new ArgumentOutOfRangeException(nameof(stopTimeout), "停机时限必须为正（不限请传 null）")
+            : stopTimeout;
         _factory = factory;
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(10);
         _clock = clock ?? SystemClock.Instance;
@@ -458,42 +474,93 @@ public sealed class ActorSystem : IAsyncDisposable
             : null;
     }
 
-    public async Task StopAllAsync()
+    /// <summary>
+    /// 停掉全部实例并完成最终落库。失败（含超时）的实例留在容器里，调用方修好依赖后再调一次即可重试。
+    ///
+    /// <para>
+    /// <paramref name="timeout"/> 是整轮的时限（不给就用构造时的 <c>stopTimeout</c>，两者都没有则不限）。
+    /// 以前没有时限：一次永不返回的写（库挂住、驱动卡死）会让停机永远挂着，宿主连「排空超时」都报不出来。
+    /// 过了时限的实例记一条 <see cref="TimeoutException"/>，它后台那次停止照常跑完——
+    /// 下一轮重试会接着等它（<c>ActorBase.StopAsync</c> 对并发调用是串行的），而不是再起一份。
+    /// </para>
+    /// </summary>
+    public async Task StopAllAsync(TimeSpan? timeout = null)
     {
         await _stopGate.WaitAsync().ConfigureAwait(false);
         try
         {
             lock (_admission) _stopping = true;
-            var errors = new List<Exception>();
-            foreach (var kv in _actors)
-            {
-                var slot = kv.Value;
-                await slot.Gate.WaitAsync().ConfigureAwait(false);
-                try
+            var budget = timeout ?? _stopTimeout;
+            if (budget is { } positive && positive <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "停机时限必须为正（不限请传 null）");
+            long deadline = budget is { } b ? _clock.TimestampMs + (long)b.TotalMilliseconds : long.MaxValue;
+
+            var failures = new ConcurrentQueue<(ActorId Id, Exception Error)>();
+            await Parallel.ForEachAsync(
+                _actors.ToArray(),
+                new ParallelOptions { MaxDegreeOfParallelism = StopParallelism },
+                async (kv, _) =>
                 {
-                    // 等这个槽上在途的调用退出。以前靠一只 TaskCompletionSource 在 0→1 时重建来通知，
-                    // 代价是每个请求都 new 一只 TaskCompletionSource（实测 72B/次）。
-                    // 停机路径上轮询 5ms 没人介意，热路径上能一个字节都不付。
-                    long deadline = _clock.TimestampMs + 10_000;
-                    while (Volatile.Read(ref slot.Users) != 0)
-                    {
-                        if (_clock.TimestampMs > deadline)
-                            throw new TimeoutException($"Actor {kv.Key} 的在途调用 10s 内没有退出，不写一份可能过期的状态");
-                        await Task.Delay(5).ConfigureAwait(false);
-                    }
-                    if (slot.Actor.IsValueCreated) await slot.Actor.Value.StopAsync().ConfigureAwait(false);
-                    _actors.TryRemove(new KeyValuePair<ActorId, Slot>(kv.Key, slot));
-                }
-                catch (Exception ex) { errors.Add(ex); ActorError?.Invoke(kv.Key, ex); }
-                finally { slot.Gate.Release(); }
-            }
-            if (errors.Count != 0) throw new AggregateException("Actor 最终落库失败，保留实例以便重试", errors);
+                    try { await StopSlotAsync(kv.Key, kv.Value, deadline).ConfigureAwait(false); }
+                    catch (Exception ex) { failures.Enqueue((kv.Key, ex)); }
+                }).ConfigureAwait(false);
+
+            // 事件放在并发段之外按顺序发：订阅方（宿主日志、自测）不必为停机路径做线程安全。
+            foreach (var (id, error) in failures) ActorError?.Invoke(id, error);
+            if (!failures.IsEmpty)
+                throw new AggregateException("Actor 最终落库失败，保留实例以便重试", failures.Select(f => f.Error));
         }
         finally
         {
             lock (_admission) _stopping = false;
             _stopGate.Release();
         }
+    }
+
+    private async Task StopSlotAsync(ActorId id, Slot slot, long deadline)
+    {
+        await slot.Gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            // 等这个槽上在途的调用退出。以前靠一只 TaskCompletionSource 在 0→1 时重建来通知，
+            // 代价是每个请求都 new 一只 TaskCompletionSource（实测 72B/次）。
+            // 停机路径上轮询 5ms 没人介意，热路径上能一个字节都不付。
+            long usersDeadline = Math.Min(_clock.TimestampMs + 10_000, deadline);
+            while (Volatile.Read(ref slot.Users) != 0)
+            {
+                if (_clock.TimestampMs > usersDeadline)
+                    throw new TimeoutException($"Actor {id} 的在途调用在停机时限内没有退出，不写一份可能过期的状态");
+                await Task.Delay(5).ConfigureAwait(false);
+            }
+            if (slot.Actor.IsValueCreated)
+            {
+                var stopping = slot.Actor.Value.StopAsync();
+                if (deadline == long.MaxValue)
+                {
+                    await stopping.ConfigureAwait(false);
+                }
+                else
+                {
+                    long remaining = deadline - _clock.TimestampMs;
+                    try
+                    {
+                        if (remaining <= 0) throw new TimeoutException();
+                        await stopping.WaitAsync(TimeSpan.FromMilliseconds(remaining)).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        // 不等它，但也不能让它的失败变成没人观察的异常：下一轮重试会再等同一次停止。
+                        _ = stopping.ContinueWith(
+                            static t => _ = t.Exception, CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                        throw new TimeoutException($"Actor {id} 的最终落库在停机时限内没有完成，保留实例以便重试");
+                    }
+                }
+            }
+            _actors.TryRemove(new KeyValuePair<ActorId, Slot>(id, slot));
+        }
+        finally { slot.Gate.Release(); }
     }
 
     public async ValueTask DisposeAsync()

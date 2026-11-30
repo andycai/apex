@@ -28,6 +28,27 @@ public sealed class HostOptions
     /// 结构化管道由部署决定；框架只保证「该说的都说了」。
     /// </summary>
     public Action<string> Log { get; init; } = Console.WriteLine;
+
+    /// <summary>
+    /// 停机最多尝试几次（含第一次）。默认 3。
+    ///
+    /// <para>
+    /// 框架的停机契约是「失败如实上抛、保留 Actor 所有权、由调用方在依赖恢复后重试」：
+    /// 排空超时或最终落库失败时，<c>ServerHost.StopAsync</c> 不会把没写完的状态报成成功。
+    /// 宿主只等一次就退出，等于把「库抖了几秒」变成「最近一个落库周期的改动全部丢掉」。
+    /// 有界重试兑现这份契约；次数用尽仍按 <see cref="HostExitCodes.DrainTimeout"/> 退出，
+    /// 编排照样能看见这次停机没有干净完成。
+    /// </para>
+    /// </summary>
+    public int StopAttempts
+    {
+        get => _stopAttempts;
+        init => _stopAttempts = value >= 1
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(StopAttempts), value, "停机至少要尝试 1 次");
+    }
+
+    private readonly int _stopAttempts = 3;
 }
 
 /// <summary>

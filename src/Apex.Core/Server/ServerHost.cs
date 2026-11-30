@@ -838,7 +838,9 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 _options.ActorStuckThreshold,
                 // 围栏只在配了租约时挂：单节点没有「任期」这回事，编一个 0 会让库记下 0
                 // 并让之后启用的多节点部署永远写不进去（0 不大于任何已经记下的任期）。
-                _options.OwnershipGuard is { } ownershipGuard ? () => ownershipGuard.Term : null);
+                _options.OwnershipGuard is { } ownershipGuard ? () => ownershipGuard.Term : null,
+                // 最终落库与排空共用一个预算：一次永不返回的写不能让停机永远挂着（next 的 [S1] 就挂在这里）。
+                stopTimeout: _options.ShutdownDrainTimeout);
         if (Actors is not null)
         {
             // 围栏拒绝必须是「立刻停机」，不能像普通落库失败那样重试：任期已经被别人抬高了，
