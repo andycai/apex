@@ -27,8 +27,11 @@ namespace Apex.Transport.WebSocket;
 /// </summary>
 public sealed class WebSocketServerTransport : ITransport
 {
-    /// <summary>升级请求头的上限。浏览器与 Unity 的升级请求通常几百字节；超了按畸形请求关掉。</summary>
-    private const int MaxHandshakeBytes = 8 * 1024;
+    /// <summary>
+    /// 升级请求头的上限。浏览器与 Unity 的升级请求通常几百字节；超了回 431。
+    /// 静默关连接的话，客户端只看到「连上又断了」，而运维看不到任何提示。
+    /// </summary>
+    private const int MaxHandshakeBytes = 16 * 1024;
 
     /// <summary>同时在握手的连接上限：超了直接关，免得「只连不说话」的连接把握手名额占满。</summary>
     private const int MaxPendingHandshakes = 256;
@@ -96,8 +99,11 @@ public sealed class WebSocketServerTransport : ITransport
         foreach (var conn in _connections.Values) conn.Close();
         if (_acceptLoop is not null)
         {
+            // 接入循环的任何失败都不能让停止失败：宿主只在传输停成功后才置「输入已关」，
+            // 这里一抛，每次停机重试都会再 await 同一个已失败的任务，永远走不到 Actor 的最终落库。
+            // 出错这件事交给 AcceptError 报（订阅方自己记日志）。
             try { await _acceptLoop.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
+            catch (Exception ex) { AcceptError?.Invoke(ex); }
         }
     }
 
@@ -118,6 +124,8 @@ public sealed class WebSocketServerTransport : ITransport
             }
             catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
+            // 监听器已停但取消信号还没到（StopAsync 先 Stop 再等循环）：正常停机，不是故障。
+            catch (InvalidOperationException) when (ct.IsCancellationRequested) { return; }
             catch (SocketException) when (ct.IsCancellationRequested) { return; }
             catch (SocketException ex)
             {
@@ -149,7 +157,13 @@ public sealed class WebSocketServerTransport : ITransport
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(HandshakeTimeout);
 
-            string? head = await ReadRequestHeadAsync(stream, timeout.Token).ConfigureAwait(false);
+            var (head, tooLarge) = await ReadRequestHeadAsync(stream, timeout.Token).ConfigureAwait(false);
+            if (tooLarge)
+            {
+                await WriteStatusAsync(stream, 431, timeout.Token).ConfigureAwait(false);
+                client.Dispose();
+                return;
+            }
             if (head is null)
             {
                 client.Dispose();
@@ -178,7 +192,18 @@ public sealed class WebSocketServerTransport : ITransport
             long id = Interlocked.Increment(ref _nextId);
             var conn = new WsConnection(id, socket, client, _sink!, OnClosed);
             _connections[id] = conn;
-            _sink!.OnConnected(conn);
+            try
+            {
+                _sink!.OnConnected(conn);
+            }
+            catch (Exception)
+            {
+                // 订阅方拒收这条连接：把它从在线表摘掉再关。留着的话它已经算「在线」，
+                // 而读循环还没启动、没人会消费它——下一次广播就往一个黑洞里写。
+                _connections.TryRemove(id, out _);
+                conn.Close();
+                throw;
+            }
             conn.Start();
         }
         catch (OperationCanceledException)
@@ -201,20 +226,22 @@ public sealed class WebSocketServerTransport : ITransport
     /// 读升级请求头（到空行为止）。超长、提前断开、或者在收到 101 之前就跟着发了数据，都返回 null：
     /// 合规的客户端在握手完成之前不会发任何 WebSocket 帧。
     /// </summary>
-    private static async Task<string?> ReadRequestHeadAsync(NetworkStream stream, CancellationToken ct)
+    private static async Task<(string? Head, bool TooLarge)> ReadRequestHeadAsync(
+        NetworkStream stream, CancellationToken ct)
     {
         byte[] buffer = new byte[MaxHandshakeBytes];
         int length = 0;
         while (length < buffer.Length)
         {
             int read = await stream.ReadAsync(buffer.AsMemory(length), ct).ConfigureAwait(false);
-            if (read == 0) return null;
+            if (read == 0) return (null, false);
             length += read;
             int end = buffer.AsSpan(0, length).IndexOf("\r\n\r\n"u8);
             if (end < 0) continue;
-            return end + 4 == length ? Encoding.ASCII.GetString(buffer, 0, end) : null;
+            return (end + 4 == length ? Encoding.ASCII.GetString(buffer, 0, end) : null, false);
         }
-        return null;
+        // 填满了还没看到空行：光靠请求头就超限了。
+        return (null, true);
     }
 
     /// <summary>按 RFC 6455 第 4.2.1 节核对升级请求：返回状态码（101 = 可以升级）与客户端给的 Key。</summary>
@@ -245,7 +272,10 @@ public sealed class WebSocketServerTransport : ITransport
 
         bool isUpgrade = upgrade is not null && upgrade.Contains("websocket", StringComparison.OrdinalIgnoreCase)
             && connection is not null && connection.Contains("upgrade", StringComparison.OrdinalIgnoreCase);
-        if (!isUpgrade || version != "13" || !IsValidKey(key)) return (400, "");
+        if (!isUpgrade) return (400, "");
+        // RFC 6455 §4.2.2：版本不支持回 426，并带上服务器支持的版本，客户端才知道该降/升级到哪个。
+        if (version != "13") return (426, "");
+        if (!IsValidKey(key)) return (400, "");
         return (101, key!);
     }
 
@@ -259,9 +289,16 @@ public sealed class WebSocketServerTransport : ITransport
 
     private static async Task WriteStatusAsync(NetworkStream stream, int status, CancellationToken ct)
     {
-        string reason = status == 404 ? "Not Found" : "Bad Request";
+        string reason = status switch
+        {
+            404 => "Not Found",
+            426 => "Upgrade Required",
+            431 => "Request Header Fields Too Large",
+            _ => "Bad Request",
+        };
+        string advertise = status == 426 ? "Sec-WebSocket-Version: 13\r\n" : "";
         byte[] bytes = Encoding.ASCII.GetBytes(
-            $"HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            $"HTTP/1.1 {status} {reason}\r\n{advertise}Content-Length: 0\r\nConnection: close\r\n\r\n");
         try { await stream.WriteAsync(bytes, ct).ConfigureAwait(false); }
         catch (Exception) { }
     }

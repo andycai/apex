@@ -30,13 +30,74 @@ public static partial class SelfTestSuite
                 await StatusAsync(port, Upgrade("/nope/", "x", version: "13")).ConfigureAwait(false), 404);
             CheckEq("[RWs] 不是升级请求回 400",
                 await StatusAsync(port, "GET /ws/ HTTP/1.1\r\nHost: x\r\n\r\n").ConfigureAwait(false), 400);
-            CheckEq("[RWs] 协议版本不是 13 回 400",
-                await StatusAsync(port, Upgrade("/ws/", "x", version: "8")).ConfigureAwait(false), 400);
+
+            // RFC 6455 §4.2.2：版本不支持是 426，并告诉客户端我们说的是 13——只回一句 400 的话，
+            // 客户端不知道该改成哪个版本，只会原样重试。
+            var (versionStatus, versionHead) = await HeadAsync(port, Upgrade("/ws/", "x", version: "8"))
+                .ConfigureAwait(false);
+            CheckEq("[RWs] 协议版本不是 13 回 426（Upgrade Required）", versionStatus, 426);
+            Check("[RWs] 426 响应带上服务器支持的版本（Sec-WebSocket-Version: 13）",
+                versionHead.Contains("Sec-WebSocket-Version: 13", StringComparison.OrdinalIgnoreCase),
+                versionHead.Split("\r\n").FirstOrDefault() ?? "没有响应");
+
+            // 请求头超限：明确回 431，而不是「连上又被静默关掉」。
+            string oversized = "GET /ws/ HTTP/1.1\r\nHost: x\r\nX-Big: " + new string('a', 17 * 1024) + "\r\n\r\n";
+            CheckEq("[RWs] 请求头超过上限回 431", await StatusAsync(port, oversized).ConfigureAwait(false), 431);
         }
         finally
         {
             await host.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>订阅方在 OnConnected 里拒收：连接必须被摘掉并关掉，接入循环要继续接下一个。</summary>
+    private static async Task WsRejectedConnectionIsCleanedUpAsync()
+    {
+        var sink = new RejectingSink();
+        var transport = new WebSocketServerTransport(IPAddress.Loopback, 0);
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        transport.Attach(sink);
+        transport.AcceptError += errors.Enqueue;
+        await transport.StartAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            CheckEq("[RWs] 订阅方拒收时不再给客户端 101 之外的承诺（握手照常回包，随后断开）",
+                await StatusAsync(transport.BoundPort, Upgrade("/ws/", "x", version: "13")).ConfigureAwait(false), 101);
+            await sink.Rejected.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            Check("[RWs] 订阅方拒收被报成错误（不是静默丢弃）", errors.Count == 1,
+                $"AcceptError 次数={errors.Count}");
+
+            // 拒收之后接入循环仍在工作：把拒收关掉，下一条连接必须被正常接收。
+            sink.Throw = false;
+            await StatusAsync(transport.BoundPort, Upgrade("/ws/", "x", version: "13")).ConfigureAwait(false);
+            Check("[RWs] 拒收一条连接不影响后续接入",
+                await Task.WhenAny(sink.Accepted.Task, Task.Delay(TimeSpan.FromSeconds(3))) == sink.Accepted.Task);
+        }
+        finally
+        {
+            await transport.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private sealed class RejectingSink : Apex.Transport.ITransportSink
+    {
+        public volatile bool Throw = true;
+        public readonly TaskCompletionSource Rejected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Accepted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void OnConnected(Apex.Transport.IConnection connection)
+        {
+            if (Throw)
+            {
+                Rejected.TrySetResult();
+                throw new InvalidOperationException("订阅方拒收这条连接");
+            }
+            Accepted.TrySetResult();
+        }
+
+        public void OnDisconnected(Apex.Transport.IConnection connection) { }
+
+        public void OnData(Apex.Transport.IConnection connection, ReadOnlyMemory<byte> data) { }
     }
 
     private static string Upgrade(string path, string hostHeader, string version) =>
@@ -45,13 +106,17 @@ public static partial class SelfTestSuite
 
     /// <summary>发一段原始请求，读回状态行里的状态码；连接被直接关掉返回 -1。</summary>
     private static async Task<int> StatusAsync(int port, string request)
+        => (await HeadAsync(port, request).ConfigureAwait(false)).Status;
+
+    /// <summary>同 <see cref="StatusAsync"/>，但把响应头也带回来（426 要核对它带的版本）。</summary>
+    private static async Task<(int Status, string Head)> HeadAsync(int port, string request)
     {
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, port).ConfigureAwait(false);
         var stream = client.GetStream();
         await stream.WriteAsync(Encoding.ASCII.GetBytes(request)).ConfigureAwait(false);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-        var buffer = new byte[256];
+        var buffer = new byte[512];
         int length = 0;
         try
         {
@@ -60,12 +125,12 @@ public static partial class SelfTestSuite
                 int read = await stream.ReadAsync(buffer.AsMemory(length), timeout.Token).ConfigureAwait(false);
                 if (read == 0) break;
                 length += read;
-                if (Encoding.ASCII.GetString(buffer, 0, length).Contains("\r\n")) break;
+                if (Encoding.ASCII.GetString(buffer, 0, length).Contains("\r\n\r\n")) break;
             }
         }
         catch (Exception) { }
-        string line = Encoding.ASCII.GetString(buffer, 0, length);
-        string[] parts = line.Split(' ');
-        return parts.Length >= 2 && int.TryParse(parts[1], out int status) ? status : -1;
+        string head = Encoding.ASCII.GetString(buffer, 0, length);
+        string[] parts = head.Split(' ');
+        return (parts.Length >= 2 && int.TryParse(parts[1], out int status) ? status : -1, head);
     }
 }

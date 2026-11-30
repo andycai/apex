@@ -116,6 +116,8 @@ internal static class Program
             return await OnlyAsync(SelfTestSuite.AskOutcomeOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--stop-deadline-only") >= 0)
             return await OnlyAsync(SelfTestSuite.StopDeadlineOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--ws-handshake-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.WsHandshakeOnlyAsync).ConfigureAwait(false);
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
         // 联调模式：起服务但不跑自测，等服务端与客户端互通装置来连（见 next/tools/ci/interop.sh）
         bool serve = Array.IndexOf(args, "--serve") >= 0;
@@ -275,7 +277,8 @@ internal static class Program
                           || Array.IndexOf(args, "--actor-lifecycle-only") >= 0
                           || Array.IndexOf(args, "--kcp-lifecycle-only") >= 0
                           || Array.IndexOf(args, "--ask-outcome-only") >= 0
-                          || Array.IndexOf(args, "--stop-deadline-only") >= 0))
+                          || Array.IndexOf(args, "--stop-deadline-only") >= 0
+                          || Array.IndexOf(args, "--ws-handshake-only") >= 0))
             throw new ArgumentException(
                 "--schema-rollback-to 只在整套自测或服务启动这条路径上生效；和 --*-probe、--dump、--restore、--inspect、"
                 + "--backup-cluster、--soak、--load、--mesh-ping、--serve、--*-only 一起用等于没回滚"

@@ -122,6 +122,11 @@ public static partial class SelfTestSuite
     public static Task KcpLifecycleOnlyAsync() => KcpLifecycleAsync();
     public static Task AskOutcomeOnlyAsync() => AskOutcomeActorOnlyAsync();
     public static Task StopDeadlineOnlyAsync() => StopDeadlineCoversAllWaitsAsync();
+    public static async Task WsHandshakeOnlyAsync()
+    {
+        await WsHandshakeAsync().ConfigureAwait(false);
+        await WsRejectedConnectionIsCleanedUpAsync().ConfigureAwait(false);
+    }
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
         IStateRepository<PlayerState> repository, bool usingDurableStore)
