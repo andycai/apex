@@ -63,7 +63,6 @@ internal sealed class RedisPlayerDedupeStore : IPlayerDedupeStore
           return {1, ''}
         end
         if redis.call('HGET', KEYS[1], 'state') == 'done' then
-          redis.call('PEXPIRE', KEYS[1], ttl)
           return {2, redis.call('HGET', KEYS[1], 'frame')}
         end
         return {0, ''}
@@ -130,6 +129,13 @@ internal sealed class RedisPlayerDedupeStore : IPlayerDedupeStore
 /// </summary>
 internal sealed class RedisPlayerBindingStore : IPlayerBindingStore
 {
+    private const string BindScript = """
+        redis.call('HSET', KEYS[1],
+          'node', ARGV[1], 'connection', ARGV[2], 'expires', ARGV[3])
+        redis.call('PEXPIREAT', KEYS[1], ARGV[4])
+        return 1
+        """;
+
     private const string UnbindScript = """
         if redis.call('HGET', KEYS[1], 'connection') == ARGV[1] then
           redis.call('DEL', KEYS[1])
@@ -149,18 +155,19 @@ internal sealed class RedisPlayerBindingStore : IPlayerBindingStore
 
     public async ValueTask BindAsync(PlayerBinding binding, CancellationToken ct)
     {
-        var key = Key(binding.Uid);
         var expireAt = binding.ExpiresAt.ToUnixTimeMilliseconds();
-        await _db.HashSetAsync(key, [
-            new HashEntry("node", binding.NodeId),
-            new HashEntry("connection",
-                binding.ConnectionId.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-            new HashEntry("expires",
-                binding.ExpiresAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture)),
-        ]).ConfigureAwait(false);
-        // PEXPIREAT 而不是 PEXPIRE：过期时间由调用方给的绝对时间决定，
+        // 一个脚本写完：HSET 与 PEXPIREAT 两步之间抛异常的话，这条 hash 就永远没有 TTL，
+        // 之后 LookupAsync 会一直指着一个早已断开的节点。
+        // 用 PEXPIREAT 而不是 PEXPIRE：过期时间由调用方给的绝对时间决定，
         // 这里再读一次「现在几点」只会引入第二个时钟。
-        await _db.KeyExpireAsync(key, DateTimeOffset.FromUnixTimeMilliseconds(expireAt).UtcDateTime)
+        await _db.ScriptEvaluateAsync(
+                BindScript, [Key(binding.Uid)],
+                [
+                    binding.NodeId,
+                    binding.ConnectionId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    binding.ExpiresAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                    expireAt,
+                ])
             .ConfigureAwait(false);
     }
 
@@ -210,6 +217,8 @@ internal sealed class RedisQuotaStore : IQuotaStore
           ts = now
         end
 
+        -- 时钟回拨（NTP step / 虚机迁移）时 now < ts，差额变负会让桶变负、超额拒绝到追平为止。
+        if now < ts then ts = now end
         tokens = math.min(burst, tokens + (now - ts) * rate / 1000.0)
         local allowed = 0
         if tokens >= 1 then

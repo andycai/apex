@@ -16,12 +16,15 @@ public sealed class RedisOptions
     public string KeyPrefix { get; set; } = "apex";
 
     /// <summary>
-    /// 单次命令的超时。它同时是「租约时长必须大于单次操作超时」那条校验的输入，
-    /// 所以别把它调得比租约还大——那等于允许一次续租拖到租约过期之后才返回。
+    /// 单次命令的超时。所有命令（含 Lua）都受它约束：超时就是抛异常，由调用方按各自的故障姿态处置
+    /// （去重表拒绝执行、配额表放行、分布表按「不知道」处理）。
     /// </summary>
     public TimeSpan OperationTimeout { get; set; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>去重条目存活多久。等于重放窗口：过了这个点的重发会被当成新请求执行。</summary>
+    /// <summary>
+    /// 去重条目存活多久。这是**固定窗口**：从占位那一刻算起，过了这个点的重发会被当成新请求执行；
+    /// 重放不续期（续期会让一个持续重试的幂等键永远不过期，等于没有窗口）。
+    /// </summary>
     public TimeSpan DedupeTtl { get; set; } = TimeSpan.FromMinutes(2);
 
     public void Validate()
