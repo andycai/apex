@@ -1045,6 +1045,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         object? result;
         try
         {
+            // 必须用 WaitAsync，不要换成 WhenAny(tcs.Task, Delay)：WaitAsync 的续体会读取源任务的结果，
+            // 所以超时之后那条消息才失败，也不会变成没人观察的异常（实测 .NET 10：WaitAsync 超时后任务再失败，
+            // UnobservedTaskException 0 次；没人等过的失败任务则是 1 次）。WhenAny 不读异常，换了就会冒出来。
             result = await tcs.Task.WaitAsync(timeout ?? _askTimeout, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
