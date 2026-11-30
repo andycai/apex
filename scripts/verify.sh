@@ -35,7 +35,7 @@ for transport in "" --ws --kcp; do
         rm -f "$out"
         exit 1
     }
-    pass=$(grep -cE '^  PASS' "$out")
+    pass=$( { grep -oE '  PASS ' "$out" || true; } | wc -l | tr -d ' ')
     echo "[$name] PASS $pass"
     if [ -z "$baseline" ]; then
         baseline=$pass
@@ -86,7 +86,7 @@ if [ -n "${APEX_MYSQL_URL:-}" ]; then
         exit 1
     fi
     skip=$(grep -cE '^  \[skip\]' "$out")
-    pass=$(grep -cE '^  PASS' "$out")
+    pass=$( { grep -oE '  PASS ' "$out" || true; } | wc -l | tr -d ' ')
     echo "[mysql] PASS ${pass}（另有 ${skip} 条 [skip]：真库模式下由第 6 步的仓储实测覆盖）"
     # 与 tcp 的条数对不上时要说得出来差在哪：真库模式会跳过 3 条内存快照断言，
     # 只印一个 PASS 数字的话「少了 3 条」会被当成噪音忽略——那正是之前的形态。

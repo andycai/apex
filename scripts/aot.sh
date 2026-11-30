@@ -39,7 +39,7 @@ if ! "${BIN}" >"$out" 2>&1; then
     rm -f "$out"
     exit 1
 fi
-pass=$(grep -cE '^  PASS' "$out")
+pass=$( { grep -oE '  PASS ' "$out" || true; } | wc -l | tr -d ' ')
 echo "[aot] PASS ${pass}（应与 JIT 自测的条数一致；不等说明发布件少了什么）"
 rm -f "$out"
 if [ "$pass" -lt 300 ]; then
@@ -92,7 +92,7 @@ if [ -n "${APEX_MYSQL_URL:-}" ]; then
         rm -f "$mysql_out"
         exit 1
     fi
-    mysql_pass=$(grep -cE '^  PASS' "$mysql_out")
+    mysql_pass=$( { grep -oE '  PASS ' "$mysql_out" || true; } | wc -l | tr -d ' ')
     echo "[aot] PASS MySQL 在 AOT 下可用（${mysql_pass} 条）"
     rm -f "$mysql_out"
 else
