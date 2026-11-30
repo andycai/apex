@@ -85,7 +85,14 @@ internal sealed class OutboundQueue
 
     internal void Complete() => _queue.Writer.TryComplete();
 
-    private void Start() => _pump ??= Task.Run(PumpAsync);
+    private readonly object _startGate = new();
+
+    private void Start()
+    {
+        // 两个广播方并发首次入队时都可能看到 null：起两个抽水循环会让同一条连接的推送乱序。
+        if (Volatile.Read(ref _pump) is not null) return;
+        lock (_startGate) _pump ??= Task.Run(PumpAsync);
+    }
 
     private async Task PumpAsync()
     {
