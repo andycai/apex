@@ -141,6 +141,8 @@ internal static class Program
             return await OnlyAsync(SelfTestSuite.DeadlinesOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--notice-only") >= 0)
             return await OnlyAsync(SelfTestSuite.NoticeOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--write-failures-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.WriteFailuresOnlyAsync).ConfigureAwait(false);
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
         // 联调模式：起服务但不跑自测，等服务端与客户端互通装置来连（见 next/tools/ci/interop.sh）
         bool serve = Array.IndexOf(args, "--serve") >= 0;
