@@ -100,7 +100,13 @@ shed 是唯一「从未执行过也可能被要求换键」的情形，所以它
 
 单机的容量淘汰也只挑**真过期**（`now >= ExpiresAtTicks + retain`）的条目；一个都挑不出来就放弃登记
 （`Unregistered` + `ShardDropped` + 每分片一条 stderr），绝不挤掉未过 retain 的墓碑或活条目。
-所以单机与 Redis 在「窗口 + retain」这条界上现在是同一个保证；差别只剩存储介质，不是语义。
+
+两边的**默认值相同**：`RequestDeduplicator.DefaultExpiryRetention`（10 分钟），所以默认配置下单机与 Redis
+在「窗口 + retain」这条界上给出同一个保证，**各自都满足 D1（窗口外既不重放也不重新执行）**。
+差别在可配置性：Redis 侧 `RedisOptions.DedupeExpiryRetention` 可以调大，单机侧目前没有配置入口
+（`src/Apex.Core/Server/ServerHost.cs:854-857` 构造 `RequestDeduplicator` 时不传 `expiryRetention`，生产恒用默认值），
+于是配大之后两边「窗口外被拒」的时长会不同——那是**配置差异，不是语义差异**。要改就两处一起改
+（见上段 `RequestDeduplicator.cs:77` 与 `RedisOptions.cs:48` 那半句）。本轮不加新旋钮。
 
 **完成发生在窗口过期之后**（`RedisCrossNodeStores.cs:95-99` 的 `CompleteScript`）：
 

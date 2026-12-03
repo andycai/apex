@@ -275,7 +275,9 @@ public static partial class SelfTestSuite
     /// ② 过窗口后迟到 Complete：Expired，且读不到旧帧；
     /// ③ 过窗口后 Forget：Expired；
     /// ④ 旧代号写不进新条目：B 写完 FRAME-B，A 用旧代号写 FRAME-A-LATE 必须 no-op；
-    /// ⑤ 分片塞满「未过 retain 的墓碑」：新请求 Unregistered，墓碑仍在，同键仍 Expired。
+    /// ⑤ 分片塞满「未过 retain 的墓碑」：新请求 Unregistered，墓碑仍在，同键仍 Expired；
+    /// ⑥ 旧代号 CompleteWithoutReply 不得把重登记后的在飞条目改成「无事可回」；
+    /// ⑦ 旧代号 Forget 不得删掉重登记后的新条目。
     /// </summary>
     private static Task DedupeExpiryAndGenerationAsync()
     {
@@ -359,6 +361,53 @@ public static partial class SelfTestSuite
             Check("[G1-B3] ⑤ 放弃登记后墓碑仍在：同键仍是 Expired",
                 !replayed && tombstone == DedupeOutcome.Expired,
                 $"(replayed={replayed}, outcome={tombstone})");
+        }
+
+        // ⑥ CompleteWithoutReply 也带代号：旧执行迟到的「无事可回」不许覆盖重登记后的新条目。
+        //    B 还在执行（Frame is null）时 A 用旧代号写空帧——没有代号比对的话，条目会从
+        //    InFlight 变成「已完成、空帧」并续期，紧接着的重发就成了 Replay(空帧)：
+        //    客户端拿不到结果只能一直重试。判别点是 A 迟到写之后、B 完成之前的这一次 TryBegin。
+        {
+            var d = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
+            var key = KeyOf(108);
+            d.TryBegin(key, out _, out _, out var leaseA);
+            clock.Advance(TimeSpan.FromSeconds(31) + RequestDeduplicator.DefaultExpiryRetention);
+            bool bStarted = d.TryBegin(key, out _, out var bOutcome, out var leaseB);   // B 成为新执行者
+            d.CompleteWithoutReply(key, leaseA);                 // 旧代号迟到 → 必须 no-op
+            bool replayed = d.TryBegin(key, out var early, out var outcome, out _);
+            byte[] frameB = "FRAME-B"u8.ToArray();
+            if (bStarted && bOutcome == DedupeOutcome.First) d.Complete(key, leaseB, frameB);
+            bool replayAfterB = d.TryBegin(key, out var frame, out var afterB, out _);
+            Check("[G1-B3] ⑥ 旧代号 CompleteWithoutReply 不改在飞条目、也挡不住 B 的帧（先 InFlight，B 写完是 FRAME-B）",
+                bStarted && bOutcome == DedupeOutcome.First
+                && !replayed && outcome == DedupeOutcome.InFlight && early is null
+                && !replayAfterB && afterB == DedupeOutcome.Replay
+                && frame is not null && frame.AsSpan().SequenceEqual(frameB),
+                $"(bStarted={bStarted}, bOutcome={bOutcome}, afterLate={outcome}, "
+                + $"early={(early is null ? "null" : $"{early.Length} 字节")}, replay={afterB}, "
+                + $"frame={(frame is null ? "null" : System.Text.Encoding.ASCII.GetString(frame))})");
+        }
+
+        // ⑦ Forget 也带代号：旧执行的迟到释放不许删掉重登记后的新条目。
+        //    没有代号比对的话 A 的 Forget 会把 B 的条目整条删掉，同键重发立刻变回 First（再执行一次）。
+        {
+            var d = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
+            var key = KeyOf(109);
+            d.TryBegin(key, out _, out _, out var leaseA);
+            clock.Advance(TimeSpan.FromSeconds(31) + RequestDeduplicator.DefaultExpiryRetention);
+            bool bStarted = d.TryBegin(key, out _, out var bOutcome, out var leaseB);   // 同键重新登记 B
+            d.Forget(key, leaseA);                                // 旧代号迟到 → 必须 no-op
+            bool replayed = d.TryBegin(key, out _, out var outcome, out _);
+            byte[] frameB = "FRAME-B"u8.ToArray();
+            if (bStarted && bOutcome == DedupeOutcome.First) d.Complete(key, leaseB, frameB);   // B 的代号仍有效
+            bool replayAfterB = d.TryBegin(key, out var frame, out var afterB, out _);
+            Check("[G1-B3] ⑦ 旧代号 Forget 不删重登记后的新条目（同键仍是 InFlight，B 的代号仍能写帧）",
+                bStarted && bOutcome == DedupeOutcome.First
+                && !replayed && outcome == DedupeOutcome.InFlight && d.Count == 1
+                && !replayAfterB && afterB == DedupeOutcome.Replay
+                && frame is not null && frame.AsSpan().SequenceEqual(frameB),
+                $"(bStarted={bStarted}, bOutcome={bOutcome}, afterLate={outcome}, count={d.Count}, replay={afterB}, "
+                + $"frame={(frame is null ? "null" : System.Text.Encoding.ASCII.GetString(frame))})");
         }
 
         return Task.CompletedTask;
