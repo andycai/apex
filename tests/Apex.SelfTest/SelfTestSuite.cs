@@ -134,6 +134,7 @@ public static partial class SelfTestSuite
     // 而这里只需要那几条断言，红/绿都得能在一次分钟级的运行里看见。
     public static Task ChaosOnlyAsync() => ChaosAsync();
     public static Task EconomyOnlyAsync() => CommitFailureIsNotSuccessAsync();
+    public static Task FrameOwnershipOnlyAsync() => CrossServerEnqueueCopiesPayloadAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
         IStateRepository<PlayerState> repository, bool usingDurableStore)
@@ -570,6 +571,7 @@ public static partial class SelfTestSuite
         await ReconnectResetsRequestIdsAsync().ConfigureAwait(false);
 
         await InboundByteBudgetAsync().ConfigureAwait(false);
+        await CrossServerEnqueueCopiesPayloadAsync().ConfigureAwait(false);
         await ConnectionDeadlinesAsync().ConfigureAwait(false);
         await LoginStormAsync().ConfigureAwait(false);
 

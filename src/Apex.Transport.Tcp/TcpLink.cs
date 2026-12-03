@@ -152,8 +152,10 @@ public sealed class TcpLink : IAsyncDisposable
                 if (read == 0) break;
 
                 _assembler.Append(buffer.AsSpan(0, read));
+                // 入队前拷贝：ReadAsync 的调用方可能晚很久才取，而 _assembler 的缓冲
+                // 下一轮就被追加/压缩写回去。不拷贝就是把「读到的字节」交给下一个 append 覆盖。
                 while (_assembler.TryRead(out var frame))
-                    await _inbound.Writer.WriteAsync(frame, _lifetime.Token).ConfigureAwait(false);
+                    await _inbound.Writer.WriteAsync(frame.CopyOwned(), _lifetime.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { /* 主动关闭 */ }

@@ -421,7 +421,10 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
                 state.Assembler.Append(data.Span);
                 while (state.Assembler.TryRead(out var frame))
                 {
-                    if (!state.Inbox.Writer.TryWrite(frame))
+                    // 入队的帧必须是「自己的内存」：拆包器的缓冲下一次 Append 就被复写，
+                    // 而入队到 Pump 处理完之间隔着一段队列等待。不拷贝的话，忙的时候
+                    // 对端连发的下一帧会把上一帧的载荷盖掉，验签失败/参数乱跳，偶发且难查。
+                    if (!state.Inbox.Writer.TryWrite(frame.CopyOwned()))
                     {
                         // TryWrite 失败有两种原因：已关闭，或满了。两种都必须断链——
                         // 静默丢一帧会让「这个 RequestId 永远等不到应答」，而调用方只能等到超时。

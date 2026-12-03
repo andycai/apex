@@ -54,6 +54,23 @@ public readonly struct Frame
     public bool IsHeartbeat   => (Flags & FrameFlags.Heartbeat) != 0;
     public bool IsError       => (Flags & FrameFlags.Error) != 0;
     public bool HasIdemToken  => (Flags & FrameFlags.HasIdemToken) != 0;
+
+    /// <summary>
+    /// 把载荷抄成这一帧自己的内存。
+    ///
+    /// <para>
+    /// 拆包器（<see cref="FrameAssembler"/>）交给你的 <see cref="Payload"/> 指向它的复用缓冲：
+    /// 下一次 <c>Append</c> 就会把那块缓冲写回去。所以只要这一帧要跨出「当前这次 TryRead」，
+    /// 比如入队、交给另一个线程、先攒着晚点再处理，就必须先 <c>CopyOwned()</c>——
+    /// 不然消费者读到的就是生产者后来写进去的字节（同一条请求被当成另一条，或者验签时发现
+    /// 载荷对不上，而这两种症状都只在忙的时候出现）。
+    /// </para>
+    /// <para>
+    /// 用普通数组而不是池子：这些帧的生命周期由队列长度封顶（入站队列都是有界的），
+    /// 而池子需要每一帧都保证 <c>Release</c>——漏一处就变成了漏块，比多一次 gen0 贵得多。
+    /// </para>
+    /// </summary>
+    public Frame CopyOwned() => new(Flags, MsgId, RequestId, Payload.ToArray(), IdemToken);
 }
 
 /// <summary>
