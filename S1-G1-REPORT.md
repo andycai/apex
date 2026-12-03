@@ -84,6 +84,20 @@
 「最旧的已完成条目」淘汰。所以单机的拒绝期是**容量界**（分片满就淘汰最旧），不是时间界。
 两者不写成同一个保证。
 
+**完成发生在窗口过期之后**（`RedisCrossNodeStores.cs:95-99` 的 `CompleteScript`）：
+
+```lua
+if redis.call('HGET', KEYS[1], 'lease') ~= ARGV[1] then return 0 end
+local expires = tonumber(redis.call('HGET', KEYS[1], 'expires'))
+if expires and now >= expires then return 0 end      -- 迟到完成：只读不写
+```
+
+新行为 = **返回 0、不写 `state/frame`、不续 `PEXPIRE`**（`CompleteAsync` 本来就丢弃返回值）。
+为什么这是对的：这个键早在窗口到点时就变成墓碑，客户端那一次**已经被 503 告知「换新幂等键」**。
+如果现在把旧帧写回去，墓碑就复活成「可重放」——下一个人在下一个窗口里拿同一个令牌，会收到
+一个属于别人、且可能早已被后续请求改过语义的响应帧。`expires` 是窗口的终点，不是「可以再续一段」
+的软提示；越过它的写入只能产生幻觉，所以只许读。
+
 #### 2.1.2 最坏键量（[估算]，未实测容量）
 
 `key lifetime = DedupeTtl + DedupeExpiryRetention = 12min = 720s`（默认值）。稳态键数 ≈ 带幂等令牌的请求速率 × 720。
@@ -146,6 +160,9 @@ Prometheus / 统计行**全部恒为 0**，而构建、既有用例全绿——�
 | 满表日志块 | 同上，`SelfTestDedupeShards.cs:150-198` | stderr 恰好 1 行、原文含分片号与在飞条数、`ShardDropped==2`、`FullShardCount==1`。 |
 | `SharedDedupeExpiredRejectsAsync` | `tests/Apex.SelfTest/SelfTestRedisStores.cs` | 跨节点：两个宿主共享去重表，第二个宿主拿同令牌 → 错误帧 503、`handlerB.Calls == 0`、`Notice` 含「已出窗口」。 |
 | Redis 实测 5 条 | `tests/Apex.SelfTest/RedisProbe.cs:36-140` | 墓碑仍在、窗口外是 `Expired`、反复重发一直拒、换新键照常执行、墓碑也过期后才可重新登记。 |
+| `DedupeLateCompletionAsync`（红过，见 §3.6） | `tests/Apex.SelfTest/RedisProbe.cs:146-195` | 迟到 `Complete` 不复活墓碑：`Begin A→First`、过窗口 `Begin B→Expired`、原 lease `Complete`、`Begin C` 仍 `Expired` 且读不到旧帧标记串；迟到 `Forget` 同链（脏 lease 释放后仍 `Expired`，若被删则变 `First`）。 |
+| `[111]` 计数断言 | `tests/Apex.SelfTest/SelfTestRedisStores.cs:127-129` | 跨节点路径 `Expired` 后，**读数出口** `MetricsCollector.Snapshot().DedupeExpired == 1`（不读内部字段、不读 Redis）。 |
+| 本地表 Forget 对称 2 条 | `tests/Apex.SelfTest/SelfTestDedupeShards.cs:85-99` | 窗口外迟到 `Forget` 不删墓碑（再发仍 `Expired`）；窗口内 `Forget` 照旧释放（只拦窗口外那一段）。 |
 
 错误码沿用基线已有的 `ErrorCodes.Unavailable`（503），**没有新增错误码，没有改公开 API 签名**。
 
@@ -275,6 +292,74 @@ $ dotnet run … -- --redis-probe 127.0.0.1:6379 → 25 PASS, 0 FAIL, "== 仓储
 $ git status --short   → （空）
 ```
 
+### 3.6 第二轮红证据：迟到完成 / 迟到释放 / 跨节点计数
+
+三条都是把守卫本身删掉，用同一个 build 跑用例（因此红的就是那条用例，不是别的东西）。
+
+**① 迟到 `Complete` 复活墓碑**（删 `RedisCrossNodeStores.cs:96-97` 的 `expires` 守卫）
+
+```text
+$ dotnet run --project samples/Server.Host -c Release --no-build -- --redis-probe 127.0.0.1:6379
+  PASS 迟到完成：窗口内 Begin A 是 First
+  PASS 迟到完成：过窗口后 Begin B 是 Expired
+  FAIL 迟到完成不复活墓碑：再 Begin 仍是 Expired，不是 Replay (first=False, expired=False)
+  FAIL 迟到完成没有把旧帧写回去（读不到旧帧的标记串） (frame=47312D5354414C45)
+→ 30 PASS, 2 FAIL
+```
+
+`frame=47312D5354414C45` 就是用例埋的标记串 `G1-STALE`：旧帧不但被写回，还变成可重放的——泄漏出去的东西看得见。
+
+**② 迟到 `Forget` 删墓碑**（删 `RedisCrossNodeStores.cs:110-111` 的 `expires` 守卫）
+
+```text
+$ dotnet run … -- --redis-probe 127.0.0.1:6379
+  PASS 迟到释放：窗口内 Begin A 是 First
+  PASS 迟到释放：过窗口后 Begin B 是 Expired
+  FAIL 迟到的 Forget 不删墓碑：再 Begin 仍是 Expired，不是 First (first=True, expired=False)
+→ 31 PASS, 1 FAIL
+```
+
+`first=True` 就是双扣通道重新打开：墓碑被 `DEL` 掉，同一个令牌又变回「第一次见」。触发它的不是想象中的路径——
+`ServerHost.cs:2023/:2076/:2104` 三处 `ForgetDedupeAsync` 带的都是**原 lease**，lease 守卫拦不住它们。
+
+**③ 跨节点 `Expired` 不入账**（删 `ServerHost.cs:1959-1960` 的计数）
+
+```text
+$ dotnet run … -- --cross-node-stores-only
+  FAIL [111] 跨节点窗口外拒绝在读数出口 dedupeExpired 记了 1 次 (预期 1，实际 0)
+→ 13 PASS, 1 FAIL
+```
+
+#### 还原 → 绿
+
+```text
+$ git checkout src/Apex.Persistence.Redis/RedisCrossNodeStores.cs   → Updated 1 path from the index
+$ git checkout src/Apex.Core/Server/ServerHost.cs                   → Updated 1 path from the index
+$ dotnet build Apex.sln -c Release → Build succeeded. 0 Warning(s) 0 Error(s)
+$ dotnet run … -- --dedupe-shards-only        → 33 PASS, 0 FAIL, exit=0
+$ dotnet run … -- --cross-node-stores-only    → 14 PASS, 0 FAIL, exit=0
+$ dotnet run … -- --redis-probe 127.0.0.1:6379 → 32 PASS, 0 FAIL, "== 仓储实测通过 ==", exit=0
+$ dotnet run … -- --tcp                       → 1451 PASS, 0 FAIL, exit=0
+$ git status --short → （空）
+```
+
+#### 3.6.1 一处与窄审给法不同的地方（请复核这一点）
+
+窄审建议把计数加在 `ServerHost` 的 Expired 分支。照做会给**进程内表那条路记两遍**：
+`LocalPlayerDedupeStore` 只是包了 `RequestDeduplicator`，而它在 `TryBegin` 的过期分支里已经 `Emit(expired:true)`；
+宿主拿到的 `DedupeSlot` 又分不出背后是哪种存储。所以落点是「共享表那条路才记」：
+
+```csharp
+if (slot.ExpiredOutcome)
+{
+    if (_playerDedupe is not LocalPlayerDedupeStore)
+        ApexTelemetry.DedupeExpired.Add(1);
+```
+
+单次、可验证：`[111]`（`FakeDedupe`，走共享表路径）读到 1；`ExpiredIdemTokenIsRejectedAsync`（进程内路径）
+仍只由 `RequestDeduplicator` 记一次。没有新增接口成员、没有改公开 API。若宁可给 `IPlayerDedupeStore`
+加一个 `CountsExpiredInternally` 之类的标志，那是更干净但更大的改动——本刀不做。
+
 ---
 
 ## 4. 真副本集上的三次故障（原文）
@@ -385,19 +470,22 @@ $ git status --short   → （空）
 ### 门禁
 
 ```text
-$ bash scripts/verify.sh
+$ APEX_WAIT_MS=60000 bash scripts/verify.sh
 === 契约校验通过 ===
 === 架构检查通过（10 项 / 271 个源文件） ===
-[tcp] 断言 expected=1448 actual=1448（失败 0 条）
-[ws]  断言 expected=1448 actual=1448（失败 0 条）
-[kcp] 断言 expected=1448 actual=1448（失败 0 条）
+[tcp] 断言 expected=1451 actual=1451（失败 0 条）
+[ws]  断言 expected=1451 actual=1451（失败 0 条）
+[kcp] 断言 expected=1451 actual=1451（失败 0 条）
 == 全部通过 ==   （exit=0）
 
 $ dotnet run --project samples/Server.Host -- --ask-outcome-only   → 16 PASS
+$ dotnet run … -- --dedupe-shards-only        → 33 PASS
+$ dotnet run … -- --cross-node-stores-only    → 14 PASS
+$ dotnet run … -- --redis-probe 127.0.0.1:6379 → 32 PASS
 $ dotnet build Apex.sln -c Release                                  → 0 Warning(s) 0 Error(s)
 ```
 
-`expected-assertions.txt` 三条传输 1432 → 1445（+13，G1 的过线证据/满表读数/Redis 墓碑）→ 1448（+3，G1-4 的 dedupeExpired 三出口），原因写在行尾与 commit message 里。
+`expected-assertions.txt` 三条传输 1432 → 1445（+13，G1 的过线证据/满表读数/Redis 墓碑）→ 1448（+3，G1-4 的 dedupeExpired 三出口）→ 1451（+3，G1-6 的迟到完成/迟到释放与跨节点入账）；1395 初值口径标成历史并写明每一刀的增量，原因写在行尾与 commit message 里。
 
 > 本机实测时 load average 在 118–167（多 agent 并行）。默认 3000ms 等待会假红（`FAIL [56] 8 条连接同时登录全部成功 (7/8)`，甚至首条登录就 `等待「G2C_LoginResponse」超时（3000ms）`），所以门禁用 `APEX_WAIT_MS=60000 bash scripts/verify.sh` 跑；这是机器负载，不是代码。
 
@@ -487,3 +575,17 @@ dotnet run --project samples/Server.Host -- --redis-probe 127.0.0.1:6379   # 需
 1. `ErrorCodes` 定义处（新增一个码，并确认 `msg_id`/契约校验不因此变红）；
 2. `src/Apex.Core/Server/ServerHost.cs:1952`（玩家级）与 `:1980`（连接级）两处 `ReplyErrorAsync` 的码；
 3. 客户端错误分支（把「窗口外」与「暂时不可用」分开：前者要先对账，后者退避重试）。
+
+### 7.4 滚动升级窗口（发布说明用，原文照抄）
+
+> **升级期内的窗口外拒绝不成立。** 本版之前的节点（`1f24b356` 及更早）的 `CompleteScript` 不写 `expires`
+> 字段，`ForgetScript` 也没有过期守卫；本版的 Lua 只对「有 `expires` 的键」判过期（`if expires and now >= expires`），
+> 因此**「窗口外的同键重发一定被拒」这条硬保证，要等全部节点升级完、再过一个 `DedupeTtl` 之后才成立**。
+> 升级过程中：① 旧节点写下的条目没有 `expires`，新节点不会把它判成墓碑，同键重发仍可能被重新执行；
+> ② 旧节点可以把新节点写的墓碑 `DEL` 掉（`Forget` 无守卫）。
+> 需要「升级期也不双扣」的部署，请先做**一个 `DedupeTtl`（默认 2min）的排空/静默**，或按节点分批并确保
+> 每一批之间至少隔一个 `DedupeTtl`，再开始把带幂等令牌的流量切过去。
+
+为什么不等价成「新版本已经安全」：`expires` 是**新写入才有的字段**，Lua 读不到它就只能退回旧语义（按 `state` 判），
+这不是保守不保守的问题，而是旧键里根本没有这个信息。所以保证的起点是「全部节点已升级 + 一个窗口」，
+而不是「第一台升级完成」。
