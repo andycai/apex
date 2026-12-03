@@ -135,6 +135,7 @@ public static partial class SelfTestSuite
     public static Task ChaosOnlyAsync() => ChaosAsync();
     public static Task EconomyOnlyAsync() => CommitFailureIsNotSuccessAsync();
     public static Task FrameOwnershipOnlyAsync() => CrossServerEnqueueCopiesPayloadAsync();
+    public static Task RpcResponseBudgetOnlyAsync() => RpcResponseCountsAgainstByteBudgetAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
         IStateRepository<PlayerState> repository, bool usingDurableStore)
@@ -572,6 +573,7 @@ public static partial class SelfTestSuite
 
         await InboundByteBudgetAsync().ConfigureAwait(false);
         await CrossServerEnqueueCopiesPayloadAsync().ConfigureAwait(false);
+        await RpcResponseCountsAgainstByteBudgetAsync().ConfigureAwait(false);
         await ConnectionDeadlinesAsync().ConfigureAwait(false);
         await LoginStormAsync().ConfigureAwait(false);
 

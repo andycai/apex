@@ -423,8 +423,24 @@ public sealed class Session
             // 只完成等待，不执行 handler：否则 handler await CallAsync 会阻塞自己的应答。
             if ((frame.Flags & FrameFlags.RpcResponse) != 0)
             {
+                // 响应不进队列，但必须过同一道字节闸：跳过去等于「对端可以无限灌响应帧」，
+                // 每一帧都反序列化 + 派发，而 QueuedBytes 恒为 0、字节超限告警永远不响。
+                // 口径与队列那条路径一致：单帧超过预算就断（响应是同步处理的，没积压可计）。
+                if (Interlocked.Add(ref _queuedBytes, inbound.PayloadLength) > _maxInboundBytes)
+                {
+                    Interlocked.Add(ref _queuedBytes, -inbound.PayloadLength);
+                    inbound.Release();
+                    Overflow?.Invoke(this, SessionOverflowReason.Bytes);
+                    _connection.Close();
+                    return;
+                }
                 try { Server.ProcessRpcResponse(this, inbound); }
-                finally { inbound.Release(); }
+                finally
+                {
+                    // 处理完立刻把额度还回去：响应不攒在队列里，占着不放会让后续正常帧白撞闸。
+                    Interlocked.Add(ref _queuedBytes, -inbound.PayloadLength);
+                    inbound.Release();
+                }
                 continue;
             }
             // 字节闸在入队之前：先入队再判超限，那一帧已经躺在队列里，RunAsync 仍会把它
@@ -488,8 +504,8 @@ public sealed class Session
             _rpc.TryFail(inbound.RequestId, new RpcRemoteException(error.Code, error.Message));
         }
         // 先确认有人在等这次应答，再反序列化：无人等待的响应帧不需要被解析。
-        // 顺序反了的话，一条连接只要不断发「伪造的响应帧」就能让服务端为它解析任意载荷，
-        // 而这条路径不经过入站队列的字节闸。
+        // 顺序反了的话，一条连接只要不断发「伪造的响应帧」就能让服务端为它解析任意载荷。
+        // （字节闸现在也盖到响应帧了，在 OnData 里；这里仍是最后一道「不解析无用载荷」。）
         if (!_rpc.HasPending(inbound.RequestId))
         {
             ReportOrphanResponse(inbound.RequestId);
