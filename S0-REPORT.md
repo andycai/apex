@@ -339,7 +339,110 @@ Time Elapsed 00:01:23.94
 3. **S0-4**：选的是「改实现对齐注释」，判据本身的语义歧义（半包停留 vs 拆包总时长）没裁，留给孔子。
 4. **S0-6 的 D1**：只在「表里还记得」时拒绝；容量淘汰后的同键重发仍会执行（旧行为），
    这条边界无法在本批消除。
-5. **`[RAsk]` 这条既有 flake**：两次完整 verify 各红一条传输、单用例连跑一次红一次绿；
-   它背后可能真的有一个「超时后那条消息的失败没人观察」的竞态，本批按范围没查，建议单开一项。
+5. **`[RAsk]` 这条既有 flake**：已在 §8 查清并修掉（超时后那条消息的失败确实没人观察）。
 6. **门禁本身**：账本机制能抓「条数漂移」和「变红」，但抓不到「断言还在、判据变弱」
    （例如把 `Check(x, cond)` 改成 `Check(x, true)`）——这一层需要评审，不是门禁能解决的。
+
+## 8. `[RAsk]` flake 根因与修法
+
+### 8.1 根因
+
+`src/Apex.Core/Actors/Actor.cs:1065` 的 `tcs.Task.WaitAsync(timeout, ct)` 超时之后，**这条**
+`TaskCompletionSource.Task` 就再没有任何读者了，而 `RunItemAsync` 的 catch（同一文件 `:815-822`）
+稍后仍会往它身上 `TrySetException`：
+
+1. 超时时 `.NET` 的 `CancellationPromise<TResult>.TimerCallback` 先让 promise 失败（调用方由此拿到
+   `TimeoutException`），**再由同一个回调** 调 `Cleanup()` → `_task.RemoveContinuation(this)`
+   （`Task.cs:2934-2939`，release/10.0：`Cleanup()` 在 `:2934`、`_task.RemoveContinuation(this)` 在 `:2938`）。
+   摘钩之后源任务上不留任何观察者。
+2. `ActorBase.AskAsync` 的 catch 分支里 `item.TryAbandon()` 已失败（消息在跑），于是抛
+   `ActorOutcomeUnknownException`（`:1059-1062`）——调用方走了，那条 `tcs.Task` 成了没人等的任务。
+3. 消息随后失败，`RunItemAsync` 的 catch（`:815-824`）把异常写进那条任务并在 `:824` 调
+   `OnHandlerError(ex)`。异常**写进去了却没有读者**：**[实测]** `TaskExceptionHolder.m_isHandled`
+   保持 false。
+4. **[推断]** 这条没人观察的故障任务被回收时，终结器会把它报成进程级 `UnobservedTaskException`
+   （`TaskExceptionHolder.cs:44-70`：`if (m_faultExceptions != null && !m_isHandled)`）。
+   **本套自测宿主里没有观测到该进程级事件**（同一进程内随手丢掉一条故障任务，16 跑 0 次事件），
+   所以这一条是源码阅读 + 判据等价推出来的，不是实测；用例因此不监听那个事件，而是直接读 holder
+   的 `m_isHandled`（见 8.2）。
+
+为什么偶尔不红：超时回调是「先完成 promise、再 `RemoveContinuation`」两步，**调用方可能在这两步之间
+就拿到超时异常、消息也已经失败**。此时 promise 还挂在源任务上，它的 `Invoke` 会把异常读走
+（`TrySetException` 失败无副作用），holder 被标成已观察——于是这一跑就绿了。实测这个竞态的窗口
+在 `--ask-outcome-only` 里约 1/10（见 8.2 的 18/20）。
+
+**旧注释（`:1048-1050`）是错的，而且错得有害**：它写「WaitAsync 的续体会读取源任务的结果，所以超时
+之后那条消息才失败，也不会变成没人观察的异常（实测 .NET 10：0 次）」。前半句只在「故障早于超时」
+时成立；后半句那个「0 次」是 GC 时机凑巧（同一个探针改装成必读 holder 状态后，超时后失败的
+`m_isHandled` 恒为 false）。这段注释会诱导下一个人把 `WaitAsync` 换回 `WhenAny`（一样红），
+或者删掉 `:821` 那行标记。
+
+### 8.2 确定性复现形态（不靠压负载）
+
+用例里加两道确定性的闸，红绿就不再取决于 GC 或线程调度：
+
+- **屏障**：`WaitUntilNoObserverAsync`（`tests/Apex.SelfTest/SelfTestAskOutcome.cs`）在释放 handler
+  之前，等那条任务上的观察者真的摘干净（读 `Task.m_continuationObject`：单个观察者 / 带 null 位置的
+  列表 / 空列表 / sentinel）。它等价于「等待方已经彻底走了」，正好是根因场景；没有它，上面那个
+  1/10 的竞态会让旧代码偶然变绿——那是**竞态的绿**，不是被测代码的正确。
+- **闸门**：`OnHandlerError` 被调用的那一刻（`RunLateFailureProbeAsync` 里的 `handed`）才判定，
+  保证「故障已落地」；同时把上报次数计入断言（失败不是被谁吞了）。
+- **判据**：不再等 `UnobservedTaskException` 事件（这条通道在本套自测宿主里不可靠：同一进程里
+  随手丢掉的一条故障任务，16 跑 0 次事件），而是直接读终结器的判据 `m_isHandled`——为 true 就是
+  「已观察」。读之前先经 holder 的 `m_faultExceptions` 认异常身份，避免 `Task.Exception` 把任务
+  顺手标成已观察。
+
+实测 20 跑（每跑 `dotnet run --project samples/Server.Host --no-build -- --ask-outcome-only`，16 条断言）：
+
+| 形态 | 结果 |
+| --- | --- |
+| 旧代码 + 旧断言（GC 逼终结器） | 18 红 2 绿（碰运气） |
+| 旧代码 + 屏障 + `m_isHandled` 断言 | **20 红** |
+| 修后 + 屏障 + `m_isHandled` 断言 | **20 绿** |
+
+### 8.3 改动点（一个 commit）
+
+1. `src/Apex.Core/Actors/Actor.cs:815-822`：`TrySetException` 之后 `_ = failed.Tcs.Task.Exception;`
+   当场标记已观察（`OnHandlerError(ex)` 在 `:824` 照旧无条件调用，失败没有因此被吞）。
+2. `src/Apex.Core/Actors/Actor.cs:1054-1064`：注释改成两段式（故障早于超时 / 故障晚于超时），
+   并写明「别把第二段当成 WaitAsync 都会读异常」。
+3. `tests/Apex.SelfTest/SelfTestAskOutcome.cs`：`LateFailureIsObservedAsync` 换成上面三道闸；
+   `AskProbeActor` 加一个可选的 `OnHandlerError` 回调；`PendingAskTask` 从挂起的 Ask 上取下那条任务。
+4. 账本：断言条数不变（改造既有用例，不新增条目），`expected-assertions.txt` 未改。
+
+### 8.4 原始输出
+
+修复前（`src` 回滚到 4ec707f，测试为新版）：
+
+```text
+  PASS [RAsk] 执行中失败且已超时：报「结果未知」（前置）
+  FAIL [RAsk] 「结果未知」之后那条消息的失败被观察（不会变成 UnobservedTaskException） m_isHandled=False、无观察者=True、失败「InvalidOperationException: late-failure-probe」、OnHandlerError 1 次
+```
+
+修复后：
+
+```text
+  PASS [RAsk] 执行中失败且已超时：报「结果未知」（前置）
+  PASS [RAsk] 「结果未知」之后那条消息的失败被观察（不会变成 UnobservedTaskException）
+```
+
+`bash scripts/verify.sh` 第 4 步（整跑 rc=0，输出照抄）：
+
+```text
+== 4/9 端到端自测（tcp / ws / kcp） ==
+[tcp] 断言 expected=1432 actual=1432（失败 0 条）
+[ws] 断言 expected=1432 actual=1432（失败 0 条）
+[kcp] 断言 expected=1432 actual=1432（失败 0 条）
+```
+
+### 8.5 仍未覆盖项
+
+- **[实测]** 同一台机器上还撞到两条与 [RAsk] 无关的既有 flake：`FAIL [88] 邮箱满时 TryTell
+  立刻返回而不是等空位（实测 112ms）`（kcp 一次）与 `FAIL [42] 只连不发的连接被服务端断开`
+  （ws 一次）；本批未动这两处，重跑即绿。
+- **[推断]** `PendingAskTask` 靠反射走状态机 box（`ValueTask._obj` → box 字段 →`AskItem`→`Tcs`）。
+  运行时改字段名时会红并打印「自测装置取不到 Ask 内部的任务」，不会静默通过；换 SDK 大版本时
+  要跟着看一眼。
+- **[未验证]** 同一条泄漏在 `ActorSystem.AskAsync` 的准入/退休路径（`ActivationError`/`CommitError`）
+  上没有单独用例；那条路径的 AskItem 由 `Reject` 结束，语义不同，本批没有覆盖。
+

@@ -812,7 +812,14 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         }
         catch (Exception ex)
         {
-            if (item is AskItem failed) failed.Tcs.TrySetException(ex);
+            if (item is AskItem failed)
+            {
+                failed.Tcs.TrySetException(ex);
+                // 等的人可能已经走了：AskAsync 超时以后，WaitAsync 的 completion action 已经从这条任务上摘掉
+                // （见 AskAsync 里那两段注释），此后再没有任何读者来读它的异常。当场标记成已观察，
+                // 否则它会在终结时冒成进程级的 UnobservedTaskException；失败本身照旧交给下面的 OnHandlerError。
+                _ = failed.Tcs.Task.Exception;
+            }
             // Tell 的异常不吞掉业务问题，交给 Error 钩子由宿主记录
             OnHandlerError(ex);
         }
@@ -1045,9 +1052,16 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         object? result;
         try
         {
-            // 必须用 WaitAsync，不要换成 WhenAny(tcs.Task, Delay)：WaitAsync 的续体会读取源任务的结果，
-            // 所以超时之后那条消息才失败，也不会变成没人观察的异常（实测 .NET 10：WaitAsync 超时后任务再失败，
-            // UnobservedTaskException 0 次；没人等过的失败任务则是 1 次）。WhenAny 不读异常，换了就会冒出来。
+            // 必须用 WaitAsync，不要换成 WhenAny(tcs.Task, Delay)：WhenAny 只给出「谁先完成」，从不读源任务的异常，
+            // 换出去等于把「失败已落地」这件事丢掉。
+            //
+            // WaitAsync 分两段，异常是否被观察跟着时间点走（.NET 10，Task.cs 的 CancellationPromise）：
+            //   · 故障早于超时：promise 的 completion action 还挂在源任务上，它读取并提交源任务的异常，
+            //     已观察；这条路径不需要额外动作。
+            //   · 故障晚于超时：超时回调 Cleanup() 会把 completion action 从源任务上 RemoveContinuation 摘掉，
+            //     源任务此后再失败就一个读者也没有了。所以 RunItemAsync 的 catch 必须自己
+            //     `_ = tcs.Task.Exception;` 标成已观察——这是本方法的契约，不是可选优化。
+            // 别把上面第二段当成「WaitAsync 都会读异常」：那样会有人把 WaitAsync 换回 WhenAny，也会有人删掉那行标记。
             result = await tcs.Task.WaitAsync(timeout ?? _askTimeout, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
