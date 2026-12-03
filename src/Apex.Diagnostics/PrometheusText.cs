@@ -91,6 +91,8 @@ public static class PrometheusText
             "去重表因容量满而丢弃的条目（非 0 = 有请求失去重放保护，缺陷信号）", report.DedupeDropped);
         Counter(sb, "apex_dedupe_evicted_total",
             "去重表为腾空间淘汰的条目（非 0 只说明窗口被压缩）", report.DedupeEvicted);
+        Counter(sb, "apex_dedupe_expired_total",
+            "窗口外同键重发被拒的次数（已回可重试错误；非 0 该查客户端重试节奏）", report.DedupeExpired);
         Gauge(sb, "apex_dedupe_entries_max", "去重表条目峰值（对着容量看余量）", report.MaxDedupeEntries);
 
         // 延迟指标：每个消息号一组 p50/p99/max。顺序沿用快照（p99 降序），第一个就是最慢的那个。

@@ -28,6 +28,19 @@ public sealed class RedisOptions
     /// </summary>
     public TimeSpan DedupeTtl { get; set; } = TimeSpan.FromMinutes(2);
 
+    /// <summary>
+    /// 窗口过后条目还留多久当「墓碑」。窗口外的同键重发必须被拒（D1），但 Redis 的键
+    /// 有 TTL，键一消失同键就被当成第一次再执行——那不是「窗口外拒绝」，是「窗口外双扣」。
+    ///
+    /// <para>
+    /// 所以过期条目改成先标墓碑、再留一段时间：<c>窗口内 = 重放</c>、
+    /// <c>窗口外且墓碑还在 = Expired（可重试错误）</c>、<c>墓碑也没了 = 只能重新执行</c>。
+    /// 第三段是存储有界的必然，默认 10 分钟覆盖客户端对账 + 换键重提的典型时长。
+    /// 墓碑只留 <c>expires</c> 字段（响应帧在判定过期时删掉），成本是一个小 hash。
+    /// </para>
+    /// </summary>
+    public TimeSpan DedupeExpiryRetention { get; set; } = TimeSpan.FromMinutes(10);
+
     public void Validate()
     {
         if (string.IsNullOrWhiteSpace(ConnectionString))
@@ -38,5 +51,8 @@ public sealed class RedisOptions
             throw new ArgumentOutOfRangeException(nameof(OperationTimeout), "OperationTimeout 必须为正数");
         if (DedupeTtl <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(DedupeTtl), "DedupeTtl 必须为正数");
+        if (DedupeExpiryRetention <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(DedupeExpiryRetention),
+                "DedupeExpiryRetention 必须为正数：0 等于「窗口一过就允许重新执行」，那是 D1 明确拒绝的");
     }
 }

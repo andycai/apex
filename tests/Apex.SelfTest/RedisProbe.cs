@@ -30,8 +30,11 @@ public static class RedisProbe
             KeyPrefix = $"apexprobe{Environment.ProcessId}",
             // 1s 超时：探针的意义之一是证明连不上会快速失败，而不是挂死。
             OperationTimeout = TimeSpan.FromSeconds(1),
-            // 短窗口：过期后重新开始这条判据不能真的等两分钟。
+            // 短窗口：过期后的 D1 拒绝判据不能真的等两分钟。
             DedupeTtl = TimeSpan.FromMilliseconds(600),
+            // 墓碑也只留一小会儿：窗口外拒绝必须在「窗口 + 保留期」内成立，
+            // 保留期之后的重新执行是「存储有界」的代价，这里把它也钉成可见的边界。
+            DedupeExpiryRetention = TimeSpan.FromMilliseconds(1500),
         };
         using var stores = new RedisCrossNodeStores(options);
         var ct = CancellationToken.None;
@@ -109,11 +112,34 @@ public static class RedisProbe
             ttlBefore is not null && ttlAfter is not null && ttlAfter <= ttlBefore - TimeSpan.FromMilliseconds(150),
             $"(before={ttlBefore?.TotalMilliseconds:F0}ms, after={ttlAfter?.TotalMilliseconds:F0}ms)");
 
-        // 窗口过期：键自己消失，重发变回 First（代价是这一段时间外的重试会再执行一次，
-        // 所以 DedupeTtl 必须覆盖客户端重试的窗口，而不是随便设）。
+        // ── D1：窗口外同键重发 = 拒绝，不是重新执行 ──
+        // 这一段的旧断言是「过期后重新登记为 First」。那是 D1 之前的语义，也正是双扣通道：
+        // 客户端拿旧幂等键重试，服务端又执行一次。现在窗口过后键变成墓碑（仍在、但已过期）。
         await Task.Delay(options.DedupeTtl + TimeSpan.FromMilliseconds(400), ct).ConfigureAwait(false);
+        var tombstoneTtl = await db.KeyTimeToLiveAsync(DedupeKey(options, key)).ConfigureAwait(false);
+        SelfTestSuite.Check("窗口过后条目还在（墓碑），不是被 TTL 直接丢掉",
+            tombstoneTtl is not null && tombstoneTtl > TimeSpan.Zero, $"(ttl={tombstoneTtl?.TotalMilliseconds:F0}ms)");
+
         var expired = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
-        SelfTestSuite.Check("去重窗口过期后重新登记为 First", expired.IsFirst);
+        SelfTestSuite.Check("窗口外的同键重发是 Expired（既不重放、也不重新执行）",
+            !expired.IsFirst && expired.ExpiredOutcome && expired.Frame is null,
+            $"(first={expired.IsFirst}, expired={expired.ExpiredOutcome}, frame={expired.Frame?.Length})");
+
+        var again = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("墓碑期间反复重发一直被拒（不会退化成重新执行）",
+            again.ExpiredOutcome && !again.IsFirst);
+
+        var rotated = new PlayerDedupeKey(key.Uid, key.MsgId, key.IdemToken + 1);
+        var rotatedSlot = await stores.Dedupe.TryBeginAsync(rotated, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("换个新幂等键就照常执行（拒绝是可重试的，不是把玩家挡住）", rotatedSlot.IsFirst);
+        await stores.Dedupe.CompleteAsync(rotated, rotatedSlot.Lease!, Array.Empty<byte>(), ct).ConfigureAwait(false);
+
+        // 墓碑过期后旧键才会重新被当成第一次。这是有界存储的边界，不是「窗口外会执行」：
+        // 窗口外拒绝的硬保证是 DedupeTtl + DedupeExpiryRetention。
+        await Task.Delay(options.DedupeExpiryRetention + TimeSpan.FromMilliseconds(300), ct).ConfigureAwait(false);
+        var gone = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("墓碑也过期后才允许重新登记（边界=窗口+保留期）", gone.IsFirst,
+            $"(retention={options.DedupeExpiryRetention.TotalMilliseconds:F0}ms)");
     }
 
     private static async Task BindingsAsync(RedisCrossNodeStores stores, RedisOptions options, CancellationToken ct)

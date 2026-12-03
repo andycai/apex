@@ -52,15 +52,31 @@ public sealed class RedisCrossNodeStores : IDisposable
 /// <c>lease</c> 是必需的：原持有者若在 TTL 过后才完成，此时键可能已被另一个节点抢占，
 /// 无条件写回会把新持有者的条目改写成旧结果。这与 Mongo 仓储的围栏杆是同一个问题。
 /// </para>
+/// <para>
+/// D1（窗口外重复 = 拒绝）：条目在 <c>DedupeTtl</c> 内是「活条目」，之后进入墓碑期
+/// （再保留 <see cref="RedisOptions.DedupeExpiryRetention"/>），墓碑期间同键重发一律返回
+/// <see cref="DedupeSlot.Expired"/>——既不重放旧帧（结果可能已被后续请求改变），也不重新执行
+/// （那正是双扣）。只有墓碑也过期（键被 TTL 丢掉）才允许重新登记。
+/// 纯 TTL 方案做不到这一点：键一消失，同一个令牌就变回「第一次见」，于是被再执行一次。
+/// </para>
 /// </summary>
 internal sealed class RedisPlayerDedupeStore : IPlayerDedupeStore
 {
     private const string BeginScript = """
+        local nowParts = redis.call('TIME')
+        local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
         local lease = ARGV[1]
-        local ttl = ARGV[2]
+        local ttl = tonumber(ARGV[2])
+        local retain = tonumber(ARGV[3])
         if redis.call('HSETNX', KEYS[1], 'lease', lease) == 1 then
-          redis.call('PEXPIRE', KEYS[1], ttl)
+          redis.call('HSET', KEYS[1], 'expires', now + ttl)
+          redis.call('PEXPIRE', KEYS[1], ttl + retain)
           return {1, ''}
+        end
+        local expires = tonumber(redis.call('HGET', KEYS[1], 'expires'))
+        if expires and now >= expires then
+          redis.call('HDEL', KEYS[1], 'frame')
+          return {3, ''}
         end
         if redis.call('HGET', KEYS[1], 'state') == 'done' then
           return {2, redis.call('HGET', KEYS[1], 'frame')}
@@ -69,9 +85,13 @@ internal sealed class RedisPlayerDedupeStore : IPlayerDedupeStore
         """;
 
     private const string CompleteScript = """
+        local nowParts = redis.call('TIME')
+        local now = tonumber(nowParts[1]) * 1000 + math.floor(tonumber(nowParts[2]) / 1000)
+        local ttl = tonumber(ARGV[3])
+        local retain = tonumber(ARGV[4])
         if redis.call('HGET', KEYS[1], 'lease') ~= ARGV[1] then return 0 end
-        redis.call('HSET', KEYS[1], 'state', 'done', 'frame', ARGV[2])
-        redis.call('PEXPIRE', KEYS[1], ARGV[3])
+        redis.call('HSET', KEYS[1], 'state', 'done', 'frame', ARGV[2], 'expires', now + ttl)
+        redis.call('PEXPIRE', KEYS[1], ttl + retain)
         return 1
         """;
 
@@ -84,25 +104,28 @@ internal sealed class RedisPlayerDedupeStore : IPlayerDedupeStore
     private readonly IDatabase _db;
     private readonly string _prefix;
     private readonly long _ttlMs;
+    private readonly long _retainMs;
 
     public RedisPlayerDedupeStore(IConnectionMultiplexer connection, RedisOptions options)
     {
         _db = connection.GetDatabase();
         _prefix = options.KeyPrefix;
         _ttlMs = (long)options.DedupeTtl.TotalMilliseconds;
+        _retainMs = (long)options.DedupeExpiryRetention.TotalMilliseconds;
     }
 
     public async ValueTask<DedupeSlot> TryBeginAsync(PlayerDedupeKey key, CancellationToken ct)
     {
         var lease = Guid.NewGuid().ToString("N");
         var result = await _db.ScriptEvaluateAsync(
-            BeginScript, [Key(key)], [lease, _ttlMs]).ConfigureAwait(false);
+            BeginScript, [Key(key)], [lease, _ttlMs, _retainMs]).ConfigureAwait(false);
 
         int status = (int)result[0];
         return status switch
         {
             1 => DedupeSlot.First(lease),
             2 => DedupeSlot.Replay((byte[]?)result[1] ?? Array.Empty<byte>()),
+            3 => DedupeSlot.Expired,
             _ => DedupeSlot.InFlight,
         };
     }
@@ -111,7 +134,8 @@ internal sealed class RedisPlayerDedupeStore : IPlayerDedupeStore
         PlayerDedupeKey key, string lease, ReadOnlyMemory<byte> frame, CancellationToken ct)
     {
         await _db.ScriptEvaluateAsync(
-                CompleteScript, [Key(key)], [lease, frame.ToArray(), _ttlMs]).ConfigureAwait(false);
+                CompleteScript, [Key(key)], [lease, frame.ToArray(), _ttlMs, _retainMs])
+            .ConfigureAwait(false);
     }
 
     public async ValueTask ForgetAsync(PlayerDedupeKey key, string lease, CancellationToken ct)
