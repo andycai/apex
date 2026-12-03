@@ -56,6 +56,62 @@
 `RedisOptions.DedupeExpiryRetention`（`src/Apex.Persistence.Redis/RedisOptions.cs:37-57`）在 `Validate()`
 里拒绝 ≤0：0 等于「窗口一过就允许重新执行」，正是 D1 明确拒绝的。
 
+#### 2.1.1 两个时间的关系（按代码实际写，不按设想）
+
+读 `BeginScript`（`RedisCrossNodeStores.cs:66-86`）与 `CompleteScript`（`:88-96`）：
+
+- 注册（`HSETNX` 成功）：`HSET expires = now + ttl`，`PEXPIRE ttl + retain`。
+- 完成（`CompleteScript`，只认持有 lease 的那次）：**重设** `expires = now + ttl`，**重设** `PEXPIRE ttl + retain`。
+- 判定：`HGET expires`，`now >= expires` → `HDEL frame` 并返回 `{3}`（`Expired`）。
+
+所以对**已完成**的键，两个时间从**完成时刻**起算：
+
+| 距完成的时间 | 同键重发的结果 | 机制 |
+| --- | --- | --- |
+| `[0, DedupeTtl)` | 重放已完成帧（`Replay`）；若仍执行中则 `InFlight` | `state=done` + `frame` |
+| `[DedupeTtl, DedupeTtl + DedupeExpiryRetention)` | `Expired`，回可重试错误 | `expires` 已过，键还在（墓碑） |
+| `>= DedupeTtl + DedupeExpiryRetention` | 重新登记为 `First`，允许执行 | Redis TTL 把键删掉 |
+
+硬保证：**同一个幂等键在「完成 + `DedupeTtl` + `DedupeExpiryRetention`」之内绝不会被重新执行**——
+要么重放，要么被拒。超过这个界才允许重新登记（有界存储的代价；这条边界由 `RedisProbe.cs:136-144` 的用例钉住）。
+
+键留存公式（按实现）：`key lifetime = DedupeTtl + DedupeExpiryRetention`（从完成/注册那一刻起算；
+对一次执行耗时 `d` 的请求，从**首次登记**算则是 `d + DedupeTtl + DedupeExpiryRetention`）。
+实现方式是「活期到点不删键，只 `HDEL frame`，键的 TTL 走到 `ttl + retain`」，**不是**「到期删键再补一个墓碑键」。
+
+单机那条路（`RequestDeduplicator`）**没有**这个时间界：已完成且过期的条目过期后仍留在分片里当证据
+（`src/Apex.Core/Sessions/RequestDeduplicator.cs:381-393` 的 `Sweep` 明确「留着」），直到分片满、被
+「最旧的已完成条目」淘汰。所以单机的拒绝期是**容量界**（分片满就淘汰最旧），不是时间界。
+两者不写成同一个保证。
+
+#### 2.1.2 最坏键量（[估算]，未实测容量）
+
+`key lifetime = DedupeTtl + DedupeExpiryRetention = 12min = 720s`（默认值）。稳态键数 ≈ 带幂等令牌的请求速率 × 720。
+
+| 带令牌请求 qps | 稳态键数 | 内存量级（250–450 B/键） |
+| --- | --- | --- |
+| 100 | 72,000 | 18–32 MB |
+| 1,000 | 720,000 | 180–324 MB |
+| 3,000 | 2,160,000 | 540–972 MB |
+
+每键一条 Redis key（一个 hash：`lease`/`state`/`frame`/`expires`）。250–450 B 是估算：键名
+`{prefix}:dedupe:{uid}:{msgId}:{token}` 40–60 B + hash/listpack 与 dict 开销 100–150 B + frame
+（`AddCoinsRes` 这种十几字节；错误帧 ~80 B 另算）。只算**带幂等令牌**的请求——连接级去重是进程内的，不占 Redis。
+**[估算]**，未做真实容量压测；真机上还要加上 AOF/RDB 的写放大（12 分钟内的每次写入都会进 AOF）。
+
+#### 2.1.3 三处 `redis.call('TIME')` 的分工（逐处核过）
+
+| 位置 | 干什么 | 用的是谁的钟 |
+| --- | --- | --- |
+| `RedisCrossNodeStores.cs:66-68`（`BeginScript` 开头） | 取一次 `now`，同脚本内两用：注册时写 `expires = now + ttl`；判定时比较 `now >= expires` | Redis 服务器 |
+| `RedisCrossNodeStores.cs:88-90`（`CompleteScript` 开头） | 取 `now` 重设 `expires = now + ttl`（完成即重新起算窗口），随后 `PEXPIRE ttl + retain` | Redis 服务器 |
+| `RedisCrossNodeStores.cs:233`（`ConsumeScript`，额度桶） | 取 `now` 算令牌补充，并做时钟回拨保护（`if now < ts then ts = now`），与 D1 无关 | Redis 服务器 |
+
+C# 侧只往脚本里传 `ttl` / `retain`（`RedisCrossNodeStores.cs:120-137`），**没有一处把 `DateTimeOffset.UtcNow`
+传进去做去重判定**——所以节点间钟差只影响日志时间戳，不影响「窗口 / 墓碑」的判定。
+唯一的例外是绑定表 `RedisPlayerBindingStore`（`:183-186`）：它用调用方给的**绝对**过期时间 `PEXPIREAT`，
+那是「这个 uid 现在挂在哪个节点」的观测数据，与 D1 无关；这里如实标出来，免得读成「全仓没有一个本地钟」。
+
 ### 2.2 读数：`Expired` 三个只读出口
 
 - `src/Apex.Diagnostics/MetricsCollector.cs:107`：监听 `ApexTelemetry.DedupeExpired` 聚合成
@@ -63,11 +119,20 @@
 - `src/Apex.Diagnostics/PrometheusText.cs:93-95`：`apex_dedupe_expired_total`。
 - `src/Apex.Hosting/ProbeEndpoints.cs:385,500`：JSON `"dedupeExpired"` 与健康行 ` dedupeExpired=…`。
 
+**本次修掉的一个真 bug（新用例抓出来的）**：G1-1 给 `MetricsReport` 加了 `DedupeExpired` 并让三个出口都读它，
+但 `MetricsCollector.Snapshot()` 构造 report 时**漏传** `_dedupeExpired`（字段有默认值 `0`），于是快照 / JSON /
+Prometheus / 统计行**全部恒为 0**，而构建、既有用例全绿——「接线了 ≠ 验过了」的活标本。
+现已补上（`src/Apex.Diagnostics/MetricsCollector.cs:146`），由 §3.2 的红证明这三条断言真的会咬住接线。
+
+三条断言（`tests/Apex.SelfTest/SelfTestDedupeShards.cs:226-238`，真 TCP，连接级窗口外拒绝）都读**读数出口**：
+`metrics.Snapshot().DedupeExpired`、`HealthProbe.MetricsJson(...)`、`PrometheusText.Write(...)`，不碰内部字段名；
+断言值是绝对值 `1`（一次窗口外拒绝只记一次），不是「与谁相等」的同义反复。
+
 满表那条路的读数基线已有（`Dropped`/`ShardDropped`/`FullShardCount` + 每分片一行 stderr），本次只补用例。
 
 **真实日志原文**（`SelfTestDedupeShardsAsync` 捕获 stderr 得到，分片号随哈希而定）：
 
-```
+```text
 [dedupe] 分片 13/16 已满（在飞 64 条 ≥ 64），新请求放弃登记：这些请求没有重放保护，重发会再执行一次
 ```
 
@@ -86,14 +151,16 @@
 
 ---
 
-## 3. 失败先红（红 → 还原 → 绿，三段原文）
+## 3. 失败先红（红 → 还原 → 绿）
+
+三次红都是「把语义或接线改回旧样子，跑同一批用例」，原文如下。红点落在被改的那一行，不是落在断言写法上。
 
 ### 3.1 红：把 `RequestDeduplicator.TryBegin` 的过期分支改回「照旧执行」
 
-改动只有那一个分支（`src/Apex.Core/Sessions/RequestDeduplicator.cs:223-227` 的拒绝三行换成
+改动只有那一个分支（`src/Apex.Core/Sessions/RequestDeduplicator.cs:222-233` 的拒绝三行换成
 「删条目 + 重新登记为 First」），其余不动。
 
-```
+```text
 $ dotnet run --project samples/Server.Host -c Release --no-build -- --dedupe-shards-only
   FAIL [S0-6] 窗口外的同键重发被拒（不重放、也不重新执行） (started=True, outcome=First)
   FAIL [S0-6] 窗口外拒绝有独立计数 (预期 1，实际 0)
@@ -102,28 +169,108 @@ $ dotnet run --project samples/Server.Host -c Release --no-build -- --dedupe-sha
   FAIL [S0-6] 被拒的那次没有加币（账目没变） (预期 1，实际 2)
   FAIL [S0-6] 连接级：窗口外的同号重发回错误帧（不重新执行） (msg=18005, flags=RpcResponse)
   FAIL [S0-6] 连接级：错误码同样是可重试的 503 (预期 503，实际 500)
+  FAIL [S0-6] 窗口外被拒让 dedupeExpired 计数 +1（由读数出口读到，不看内部字段） (预期 1，实际 0)
+  FAIL [S0-6] /metrics 的 JSON 里 dedupeExpired 是 1（一次窗口外拒绝只记一次，编码也通了） (读数=0, {"maxMailboxDepth":0,"avgMailboxDepth":0.0,"inFlightRpc":0,"rateLimited":0,"kicked":0,"slowConsumerDropped":0,"dedupeDropped":0,"dedupeEvicted":0,"dedupeExpired":0,"maxDedupeEntries":1,"handlers":[{"msgId":11001,"count":1,"p50ms":211.64,"p99ms":211.64,"maxMs":211.64,"errors":0},{"msgId":18004,"count":2,"p50ms":0.59,"p99ms":0.73,"maxMs":0.73,"errors":0}],"persists":[{"kind":"PlayerState","count":2,"p50ms":0.08,"p99ms":0.21,"conflicts":0}]})
+  FAIL [S0-6] Prometheus 文本里的 apex_dedupe_expired_total 是 1 (读数=0, apex_dedupe_expired_total 0)
   FAIL [S0-6] 连接级：换个新键重提成功（只成功这一次） (预期 2，实际 3)
   FAIL [S0-6] 连接级：被拒的那次没有加币（1 + 新键的 1） (预期 2，实际 3)
 ```
 
-注意 `预期 1，实际 2`：这就是双扣本身——红不是「用例写得脆」，是钱真的多了一笔。
-老用例（`[S0-6]` 前 5 条）与新用例（「连接级」4 条）**同时**变红，说明红点落在语义那一行。
+注意 `预期 1，实际 2` / `预期 2，实际 3`：这就是双扣本身——红不是「用例写得脆」，是钱真的多了一笔。
+老用例（前 5 条）、连接级新用例（4 条）、以及 §2.2 的 dedupeExpired 三条**同时**变红，说明红点落在语义那一行。
 
-### 3.2 红：把 Redis 墓碑判断删掉（等价于基线行为）
+### 3.2 红：把 `dedupeExpired` 的接线断开（`Snapshot()` 不传 `_dedupeExpired`）
 
+只删 `src/Apex.Diagnostics/MetricsCollector.cs:146` 那一个实参：拒绝、503、余额全对，读数却全为 0——
+这正是本次修复前仓库里的**真实状态**。
+
+```text
+  FAIL [S0-6] 窗口外被拒让 dedupeExpired 计数 +1（由读数出口读到，不看内部字段） (预期 1，实际 0)
+  FAIL [S0-6] /metrics 的 JSON 里 dedupeExpired 是 1（一次窗口外拒绝只记一次，编码也通了） (读数=0, {"maxMailboxDepth":0,"avgMailboxDepth":0.0,"inFlightRpc":0,"rateLimited":0,"kicked":0,"slowConsumerDropped":0,"dedupeDropped":0,"dedupeEvicted":0,"dedupeExpired":0,"maxDedupeEntries":1,"handlers":[{"msgId":11001,"count":1,"p50ms":183.12,"p99ms":183.12,"maxMs":183.12,"errors":0},{"msgId":18004,"count":1,"p50ms":0.45,"p99ms":0.45,"maxMs":0.45,"errors":0}],"persists":[{"kind":"PlayerState","count":1,"p50ms":0.20,"p99ms":0.20,"conflicts":0}]})
+  FAIL [S0-6] Prometheus 文本里的 apex_dedupe_expired_total 是 1 (读数=0, apex_dedupe_expired_total 0)
 ```
+
+`maxDedupeEntries:1` 说明 `MeterListener` 本身在收数据（同一次 `Emit` 里的 `Record` 到了），
+只有 `dedupeExpired` 是 0：坏的确实只是那一个实参，不是整条指标线没接上。
+
+### 3.3 红：把 Redis 墓碑判断删掉（等价于基线行为）
+
+```text
 $ dotnet run --project samples/Server.Host -c Release --no-build -- --redis-probe 127.0.0.1:6379
   FAIL 窗口外的同键重发是 Expired（既不重放、也不重新执行） (first=False, expired=False, frame=)
   FAIL 墓碑期间反复重发一直被拒（不会退化成重新执行）
 ```
 
-### 3.3 还原 → 绿
+（`first=False, expired=False, frame=` 是「还在窗口内、照旧重放」——正是基线那个「过期后重新执行」的通道。）
 
+### 3.4 老断言「原文对照」：为什么改它不是顺手改绿
+
+改前（基线 `1f24b35`，`tests/Apex.SelfTest/RedisProbe.cs`）：
+
+```csharp
+        // 窗口过期：键自己消失，重发变回 First（代价是这一段时间外的重试会再执行一次，
+        // 所以 DedupeTtl 必须覆盖客户端重试的窗口，而不是随便设）。
+        await Task.Delay(options.DedupeTtl + TimeSpan.FromMilliseconds(400), ct).ConfigureAwait(false);
+        var expired = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("去重窗口过期后重新登记为 First", expired.IsFirst);
 ```
+
+那段注释里的「代价是这一段时间外的重试会再执行一次」，就是 D1 要消掉的通道——旧用例把**代价写成了判据**。
+
+改后（现在，`tests/Apex.SelfTest/RedisProbe.cs:115-144`）：
+
+```csharp
+        // ── D1：窗口外同键重发 = 拒绝，不是重新执行 ──
+        // 这一段的旧断言是「过期后重新登记为 First」。那是 D1 之前的语义，也正是双扣通道：
+        // 客户端拿旧幂等键重试，服务端又执行一次。现在窗口过后键变成墓碑（仍在、但已过期）。
+        await Task.Delay(options.DedupeTtl + TimeSpan.FromMilliseconds(400), ct).ConfigureAwait(false);
+        var tombstoneTtl = await db.KeyTimeToLiveAsync(DedupeKey(options, key)).ConfigureAwait(false);
+        SelfTestSuite.Check("窗口过后条目还在（墓碑），不是被 TTL 直接丢掉",
+            tombstoneTtl is not null && tombstoneTtl > TimeSpan.Zero, $"(ttl={tombstoneTtl?.TotalMilliseconds:F0}ms)");
+
+        var expired = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("窗口外的同键重发是 Expired（既不重放、也不重新执行）",
+            !expired.IsFirst && expired.ExpiredOutcome && expired.Frame is null,
+            $"(first={expired.IsFirst}, expired={expired.ExpiredOutcome}, frame={expired.Frame?.Length})");
+
+        var again = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("墓碑期间反复重发一直被拒（不会退化成重新执行）",
+            again.ExpiredOutcome && !again.IsFirst);
+
+        var rotated = new PlayerDedupeKey(key.Uid, key.MsgId, key.IdemToken + 1);
+        var rotatedSlot = await stores.Dedupe.TryBeginAsync(rotated, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("换个新幂等键就照常执行（拒绝是可重试的，不是把玩家挡住）", rotatedSlot.IsFirst);
+        await stores.Dedupe.CompleteAsync(rotated, rotatedSlot.Lease!, Array.Empty<byte>(), ct).ConfigureAwait(false);
+
+        // 墓碑过期后旧键才会重新被当成第一次。这是有界存储的边界，不是「窗口外会执行」：
+        // 窗口外拒绝的硬保证是 DedupeTtl + DedupeExpiryRetention。
+        await Task.Delay(options.DedupeExpiryRetention + TimeSpan.FromMilliseconds(300), ct).ConfigureAwait(false);
+        var gone = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("墓碑也过期后才允许重新登记（边界=窗口+保留期）", gone.IsFirst,
+            $"(retention={options.DedupeExpiryRetention.TotalMilliseconds:F0}ms)");
+```
+
+逐维对照（可逐条核）：
+
+| 维度 | 改前 | 改后 | 结论 |
+| --- | --- | --- | --- |
+| 被断言的谓词 | `expired.IsFirst` 为真（要求「重新登记」） | `!IsFirst && ExpiredOutcome && Frame is null` | **更强**：改前瞻的是正题（重新执行），改后是三合取，第一项就是「不重新登记」；旧断言在新代码上必然红 |
+| 被断言的层 | 去重表返回值 | 同（`IPlayerDedupeStore.TryBeginAsync`） | 至少不更弱（另有一条真 TCP 的 503 用例在 `SelfTestDedupeShards.cs:174`） |
+| 墓碑存在性 | 隐含要求「键已消失」（`First` 需要重新 `HSETNX`） | 新增 `PTTL > 0`（窗口过后条目仍在） | 新维度；旧维度依赖的「键消失」正是被 D1 否定的 |
+| 窗口内语义（重放 / 执行中 / 重放不续期 / 空帧重放） | 4 条（`RedisProbe.cs:104-113`） | 原样保留，一字未改 | 不更弱 |
+| 反复重发 | 无 | 墓碑期内连续两次都是 `Expired` | 新维度 |
+| 拒绝是否可重试 | 无 | 换 `IdemToken + 1` → `IsFirst` 且能 `Complete` | 新维度（防「把玩家挡死」式假修复） |
+| 有界存储的边界 | 无（旧语义「过期即执行」没有边界可言） | 墓碑过期后旧键才 `First`，断言 `retention` 边界 | 新维度 |
+| 旧断言覆盖、被删掉的性质 | — | — | **无**。唯一被删的是「窗口外会重新执行」这条错判据本身（D1 已否决），其余原有断言没有任何一条被删或放宽 |
+
+### 3.5 还原 → 绿
+
+```text
 $ git checkout src/Apex.Core/Sessions/RequestDeduplicator.cs      → Updated 1 path from the index
 $ git checkout src/Apex.Persistence.Redis/RedisCrossNodeStores.cs  → Updated 1 path from the index
+$ git checkout src/Apex.Diagnostics/MetricsCollector.cs            → Updated 1 path from the index
 $ dotnet build Apex.sln -c Release    → Build succeeded. 0 Warning(s) 0 Error(s)
-$ dotnet run … -- --dedupe-shards-only   → 28 PASS, 0 FAIL, exit=0
+$ dotnet run … -- --dedupe-shards-only   → 31 PASS, 0 FAIL, exit=0
 $ dotnet run … -- --redis-probe 127.0.0.1:6379 → 25 PASS, 0 FAIL, "== 仓储实测通过 ==", exit=0
 $ git status --short   → （空）
 ```
@@ -142,7 +289,7 @@ $ git status --short   → （空）
 
 ### A. 切主（stepdown）
 
-```
+```text
   PASS failpoint 已布好（下一次 update/insert 卡 4s，故障才能落在写在途时）
   [server.Error] ActorOutcomeUnknownException: Actor player:78796 的 CommitAsync 没能确认结果：可能已经生效，结果未知
   [故障 A] db.adminCommand({replSetStepDown:20, secondaryCatchUpPeriodSecs:5, force:true}) → {   ok: 1, … }
@@ -157,7 +304,7 @@ $ git status --short   → （空）
 
 ### B. 写关注不足（`w:2`）
 
-```
+```text
   [server.Error] ActorOutcomeUnknownException: Actor player:78797 的 CommitAsync 没能确认结果：可能已经生效，结果未知
   [故障 B] 不注入：写关注本身是 w:2（单节点副本集上不可满足）
   [应答] isError=True code=500 …
@@ -170,7 +317,7 @@ $ git status --short   → （空）
 
 ### C. 网络分区（`docker pause`）
 
-```
+```text
   [故障 C] docker pause apex-rs0 → apex-rs0
   [server.Error] ActorOutcomeUnknownException: Actor player:78798 的 CommitAsync 没能确认结果：可能已经生效，结果未知
   [应答] isError=True code=500 …
@@ -182,7 +329,7 @@ $ git status --short   → （空）
 
 ### 三次故障共用的重试/对账段（以 A 为例，B/C 同形）
 
-```
+```text
   [重试前库状态] coins=0 applied=0 旧令牌已应用=False
   PASS ① 窗口内同令牌两次重发是同一个结果（重放，不是又执行一次） (isError=False/False, payload相同=True)
   PASS ① 同令牌重试没有二次扣/二次发（余额只可能因那一笔变化一次） 实际=1 期望=1
@@ -214,7 +361,7 @@ $ git status --short   → （空）
 
 `verify` 段打印的库原文（A；B/C 同形，只是 uid/时间戳不同）：
 
-```
+```text
 { "_id" : "player:78796", "state" : { … "Coins" : 2, … "AppliedOps" : { "770001" : { "Result" : 1, … },
   "770002" : { "Result" : 2, … } } }, "version" : 3, … }
   PASS ① 每个玩家只有一份状态文档（幂等账本不会被写成多份） 实际=1 期望=1
@@ -237,20 +384,22 @@ $ git status --short   → （空）
 
 ### 门禁
 
-```
+```text
 $ bash scripts/verify.sh
 === 契约校验通过 ===
 === 架构检查通过（10 项 / 271 个源文件） ===
-[tcp] 断言 expected=1445 actual=1445（失败 0 条）
-[ws]  断言 expected=1445 actual=1445（失败 0 条）
-[kcp] 断言 expected=1445 actual=1445（失败 0 条）
+[tcp] 断言 expected=1448 actual=1448（失败 0 条）
+[ws]  断言 expected=1448 actual=1448（失败 0 条）
+[kcp] 断言 expected=1448 actual=1448（失败 0 条）
 == 全部通过 ==   （exit=0）
 
 $ dotnet run --project samples/Server.Host -- --ask-outcome-only   → 16 PASS
 $ dotnet build Apex.sln -c Release                                  → 0 Warning(s) 0 Error(s)
 ```
 
-`expected-assertions.txt` 三条传输 1432 → 1445（+13），原因写在行尾与 commit message 里。
+`expected-assertions.txt` 三条传输 1432 → 1445（+13，G1 的过线证据/满表读数/Redis 墓碑）→ 1448（+3，G1-4 的 dedupeExpired 三出口），原因写在行尾与 commit message 里。
+
+> 本机实测时 load average 在 118–167（多 agent 并行）。默认 3000ms 等待会假红（`FAIL [56] 8 条连接同时登录全部成功 (7/8)`，甚至首条登录就 `等待「G2C_LoginResponse」超时（3000ms）`），所以门禁用 `APEX_WAIT_MS=60000 bash scripts/verify.sh` 跑；这是机器负载，不是代码。
 
 ---
 
@@ -311,8 +460,9 @@ dotnet run --project samples/Server.Host -- --redis-probe 127.0.0.1:6379   # 需
 - **C 用 `pause` 而不是 `docker network disconnect`**：`pause` 连 TCP 连接一起冻住，驱动侧表现为超时/未知；
   `disconnect` 会走到连接重置，错误分类可能不同（走 `ActorOutcomeUnknownException` 还是 `Unavailable`）。
 - **故障矩阵只在单进程、单连接上跑**：多客户端并发、同一 uid 两个连接同时重发没有覆盖。
-- **`DedupeExpiryRetention` 默认 10min 是拍的**：它决定了「墓碑期」的内存/键空间上限（键留存 = ttl + retain），
-  1000 QPS × 12min 量级的键数量级没有实测过容量。
+- **`DedupeExpiryRetention` 默认 10min = §2.1.2 估算下的取舍，实测容量未做**：默认值把「窗口外拒绝」的硬保证抬到
+  `ttl + retain = 12min`（键留存同值），代价是键空间按「带令牌请求速率 × 720s」增长；§2.1.2 给的是 **[估算]**，
+  没有在真实 Redis 上做过容量压测，也没有评估 AOF 写放大。
 - **满表放弃登记这条路的语义**（请求照常执行、只是没有重放保护）本次没动，也没在故障场景里测。
   它和 D1 是两件事：`Dropped` 意味着「重发会再执行」，这本质上是一个已知的、可观测的让步。
 - **`Expired` 计数与非 0 的告警**：读数有了，但没有接告警阈值（多少算异常需要线上数据）。
