@@ -142,7 +142,8 @@ public sealed class MetricsCollector : IDisposable
                 Interlocked.Read(ref _slowConsumer),
                 Interlocked.Read(ref _dedupeDropped),
                 Interlocked.Read(ref _dedupeEvicted),
-                _maxDedupeEntries);
+                _maxDedupeEntries,
+                Interlocked.Read(ref _dedupeExpired));
         }
     }
 

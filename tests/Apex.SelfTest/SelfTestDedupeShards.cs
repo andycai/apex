@@ -6,6 +6,8 @@ using System.Net;
 using Apex.Actors;
 using Apex.Demo.Generated;
 using Apex.Demo.Proto;
+using Apex.Diagnostics;
+using Apex.Hosting;
 using Apex.Persistence;
 using Apex.Protocol;
 using Apex.Server;
@@ -176,6 +178,9 @@ public static partial class SelfTestSuite
         var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var transport = new TcpServerTransport(IPAddress.Loopback, 0);
         var repo = new InMemoryStateRepository<PlayerState>();
+        // 读数出口：与探针/统计行走的是同一个 MeterListener。既然报告里拿 dedupeExpired
+        // 当「有多少客户端在拿窗口外的键重试」的唯一信号，就得有人证明这条线是通的。
+        using var metrics = new MetricsCollector();
         var server = new ServerHost(transport, new ServerOptions
         {
             Clock = clock,
@@ -205,6 +210,7 @@ public static partial class SelfTestSuite
                 AddCoinsRes.Parser.ParseFrom(first.Payload.ToArray()).Coins, 1L);
 
             // 出窗口后同一个 RequestId 重发：键还是同一个，必须被拒。
+            long expiredBaseline = metrics.Snapshot().DedupeExpired;
             clock.Advance(TimeSpan.FromSeconds(31));
             await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq { Delta = 1 }))
                 .ConfigureAwait(false);
@@ -214,6 +220,21 @@ public static partial class SelfTestSuite
                 $"(msg={rejected.MsgId}, flags={rejected.Flags})");
             CheckEq("[S0-6] 连接级：错误码同样是可重试的 503",
                 ErrorPayload.Decode(rejected.Payload.Span).Code, ErrorCodes.Unavailable);
+
+            // 接线了 ≠ 验过了：拒绝动作必须真的落到读数出口上，运维才看得见「客户端在窗口外重试」。
+            long expiredCount = metrics.Snapshot().DedupeExpired;
+            CheckEq("[S0-6] 窗口外被拒让 dedupeExpired 计数 +1（由读数出口读到，不看内部字段）",
+                expiredCount - expiredBaseline, 1L);
+            string metricsJson = HealthProbe.MetricsJson(metrics.Snapshot());
+            Check("[S0-6] /metrics 的 JSON 里 dedupeExpired 是 1（一次窗口外拒绝只记一次，编码也通了）",
+                metricsJson.Contains("\"dedupeExpired\":1", StringComparison.Ordinal),
+                $"(读数={expiredCount}, {metricsJson})");
+            // 三个出口都读 report.DedupeExpired：快照、JSON、Prometheus。少接一个，
+            // 「客户端在窗口外重试」这件事就会在某个出口上恒为 0（这次真的接漏了一处）。
+            string prometheus = PrometheusText.Write(metrics.Snapshot());
+            Check("[S0-6] Prometheus 文本里的 apex_dedupe_expired_total 是 1",
+                prometheus.Contains("apex_dedupe_expired_total 1", StringComparison.Ordinal),
+                $"(读数={expiredCount}, {prometheus.Split('\n').FirstOrDefault(l => l.StartsWith("apex_dedupe_expired_total", StringComparison.Ordinal))})");
 
             // 新请求号 = 新幂等键（本连接上）= 照常执行，这证明「拒绝」不是把整条连接关死。
             await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 3, new AddCoinsReq { Delta = 1 }))
