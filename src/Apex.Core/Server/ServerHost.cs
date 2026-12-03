@@ -499,7 +499,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         ArgumentNullException.ThrowIfNull(nodes);
         if (Ownership is not { } router)
         {
-            Notice?.Invoke("[placement] 单节点部署没有环，忽略换环请求");
+            Notify("[placement] 单节点部署没有环，忽略换环请求");
             return false;
         }
 
@@ -521,7 +521,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         // Ownership 非空 ⟹ 构造期已经要求 self 可判定（见 ctor 的两条守卫），所以这里不写
         // 「self 为空就当拥有」——那种兜底正是这道闸门被悄悄打开时的形状。
         var owns = self is not null && router.Nodes.Contains(self, StringComparer.Ordinal);
-        Notice?.Invoke(
+        Notify(
             $"[placement] 环已更新：{string.Join(",", router.Nodes)}；本机「{self ?? "?"}」在环里：{(owns ? "是" : "否——本节点不再拥有任何玩家，请求会全部回 421")}");
         return changed;
     }
@@ -565,7 +565,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             if (_disposed && next is not null)
             {
                 // 静默忽略会让调用方以为装上了；说一句才有机会发现装配顺序错了。
-                Notice?.Invoke("[mesh] 宿主已释放，不再接受观测源（这次设置被忽略）");
+                Notify("[mesh] 宿主已释放，不再接受观测源（这次设置被忽略）");
                 return;
             }
             if (previous is not null) previous.LinkClosed -= OnMeshLinkClosed;
@@ -599,21 +599,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             }
         }
 
-        // 日志也是一条观测通道：同样逐个订阅者兜底，一个坏订阅者不该让别人的日志消失。
-        void Say(string line)
-        {
-            if (Notice is not { } sinks) return;
-            foreach (var one in sinks.GetInvocationList())
-            {
-                try { ((Action<string>)one)(line); }
-                catch (Exception ex)
-                {
-                    // 日志管道坏了不改变断连语义，但也不能一点痕迹不留：Error 是唯一比它更上游的出口
-                    // （同本文件里「订阅者抛出异常」那条的处理）。
-                    Error?.Invoke(new IOException($"Notice 订阅者写日志时抛出异常：{ex.Message}", ex));
-                }
-            }
-        }
+        // 日志也是一条观测通道：走同一个出口，兜底与计数都不重复实现。
+        void Say(string line) => Notify(line);
     }
 
     /// <summary>宿主自己的跨服断连处理（框架已经记过日志与计数，这里只做业务反应）。</summary>
@@ -678,8 +665,51 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// <summary>
     /// 预期内的拒绝（连接超限、慢消费者被踢）。它们不是程序缺陷，但运维必须看得见。
     /// 和 <see cref="Error"/> 分开：混在一起时，告警要么被正常拒绝刷爆，要么把真异常一起降级。
+    /// <para>
+    /// 没订阅方时不再静默丢：框架会把这条写到 stderr 并计入 <see cref="NoticesUnsubscribed"/>。
+    /// 线上最常见的形态恰恰是「订阅忘了接上」——那时所有拒绝都安静地发生，只有计数能揭出来。
+    /// </para>
     /// </summary>
     public event Action<string>? Notice;
+
+    private long _noticesRaised;
+    private long _noticesUnsubscribed;
+    private long _noticeSinkFailures;
+
+    /// <summary>框架抛出的 Notice 条数，不论有没有人订阅。</summary>
+    public long NoticesRaised => Interlocked.Read(ref _noticesRaised);
+
+    /// <summary>抛出去时没有任何订阅方的 Notice 条数（改造前这些是静默丢的）。</summary>
+    public long NoticesUnsubscribed => Interlocked.Read(ref _noticesUnsubscribed);
+
+    /// <summary>订阅方自己抛异常的次数。异常被隔离在单个订阅者内，不影响其他订阅者收到这条。</summary>
+    public long NoticeSinkFailures => Interlocked.Read(ref _noticeSinkFailures);
+
+    /// <summary>
+    /// 抛一条 Notice。所有出口都必须走这里：直接对事件取 <c>?.Invoke</c> 会绕过计数与兜底日志，
+    /// 于是「没人订阅」就又变回静默丢（这是 S0-3 的根因）。
+    /// </summary>
+    private void Notify(string text)
+    {
+        Interlocked.Increment(ref _noticesRaised);
+        if (Notice is not { } sinks)
+        {
+            // 静默丢是这里唯一不能接受的选项：拒绝发生了，总得在某个地方留下痕迹。
+            Interlocked.Increment(ref _noticesUnsubscribed);
+            Console.Error.WriteLine($"[notice] {text}");
+            return;
+        }
+        // 逐个订阅者兜底：一个坏订阅者不该让别人的告警消失，也不该让业务路径抛出。
+        foreach (var one in sinks.GetInvocationList())
+        {
+            try { ((Action<string>)one)(text); }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref _noticeSinkFailures);
+                Console.Error.WriteLine($"[notice] 订阅方抛出异常（其余订阅方照常收到）：{ex.GetType().Name}: {ex.Message}（{text}）");
+            }
+        }
+    }
 
     /// <summary>
     /// 某次落库被围栏拒绝（库里那份状态的任期比本节点新）。
@@ -738,7 +768,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     .ConfigureAwait(false);
                 if (raised)
                 {
-                    Notice?.Invoke(
+                    Notify(
                         $"[fence] 已把租约任期抬到 {fenced.StoredFence + 1} 并继续服务（库里那份状态的任期是 {fenced.StoredFence}）：" +
                         "被拒的那一笔没有落库；Ask 路径当场失败，后台落库路径会在新任期下重试");
                     return;
@@ -750,7 +780,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         catch (Exception ex)
         {
             // 自愈路径自己抛出去就成了「静默不停机」：宿主要么停机，要么明确继续，不能什么都不做。
-            Notice?.Invoke($"[fence] 抬任期失败：{ex.Message}；按失去归属处理");
+            Notify($"[fence] 抬任期失败：{ex.Message}；按失去归属处理");
             RaiseFencedWrite(id, fenced);
         }
     }
@@ -769,7 +799,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         {
             // 只发 Notice 不够：Notice 是「给人看的一行」，唯一宿主的实现里根本没订阅它；
             // 订阅者抛异常时进程既没停机也没继续，必须同时走 Error（默认打到 stderr）才有人发现。
-            Notice?.Invoke($"[fence] FencedWrite 订阅者抛出异常：{ex.Message}（按失去归属处理）");
+            Notify($"[fence] FencedWrite 订阅者抛出异常：{ex.Message}（按失去归属处理）");
             Error?.Invoke(new InvalidOperationException(
                 $"FencedWrite 订阅者抛出异常：{ex.Message}（围栏拒绝的处置没生效）", ex));
         }
@@ -787,7 +817,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 节点名与环同源规范化：这里 Trim 一次，占位记录里的节点名才不会和环里的名字分叉。
             : new LoginClaimRegistry(_options.LoginClaims,
                 string.IsNullOrWhiteSpace(_options.NodeId) ? "unknown" : _options.NodeId.Trim(),
-                _options.Clock, message => Notice?.Invoke(message));
+                _options.Clock, message => Notify(message));
         Push = new PushGroups();
         BattleTickets = new BattleTicketStore(_options.Clock, _options.BattleTicketCapacity);
         Audit = new AuditLog(_options.AuditSink, _options.Clock);
@@ -883,7 +913,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             {
                 if (error is not StateFencedException fenced) return;
                 Interlocked.Increment(ref _fencedWrites);
-                Notice?.Invoke($"[fence] 写入被围栏拒绝：{id}（{error.Message}）");
+                Notify($"[fence] 写入被围栏拒绝：{id}（{error.Message}）");
                 // 先尝试自愈，再决定要不要停机：见 OnFencedWriteAsync 的注释。
                 // 任务要留个引用：自愈里可能调 RaiseTermAsync 写库，停机路径必须等它落定，
                 // 否则「抬任期还在飞」与「进程已经退出」会同时发生，退出码还可能被算成 Ok。
@@ -981,7 +1011,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             }
             if (reason is null) continue;
             // 先发信号再关：否则观察者看到连接消失时还看不到原因（这是唯一可观测的出口）。
-            Notice?.Invoke(reason);
+            Notify(reason);
             // 再 Detach 后关：Detach 幂等（TryRemove），传输层随后报的 OnDisconnected 不会二次扣名额。
             Detach(session);
             session.Connection.Close();
@@ -1082,7 +1112,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             if (!_metrics.TryOpen(_options.MaxConnections))
             {
                 _metrics.RejectedOverflow();
-                Notice?.Invoke($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
+                Notify($"连接数已达上限 {_options.MaxConnections}，拒绝连接 {connection.Id}");
                 connection.Close();
                 return;
             }
@@ -1096,7 +1126,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 {
                     _metrics.ConnectionClosed();
                     _metrics.RejectedUnauthenticated();
-                    Notice?.Invoke(
+                    Notify(
                         $"未认证连接已达 {budget} 个（MaxConnections={_options.MaxConnections} 的未认证名额），拒绝连接 {connection.Id}");
                     connection.Close();
                     return;
@@ -1121,16 +1151,16 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 _metrics.SlowConsumerDropped();
                 ApexTelemetry.SlowConsumerDropped.Add(1);
                 Detach(s);
-                Notice?.Invoke(reason switch
+                Notify(reason switch
                 {
                     SessionOverflowReason.Frames
                         => $"连接 {s.Id} 入站队列已满（{s.InboundCapacity} 帧），判定为慢消费者并断开",
                     _ => $"连接 {s.Id} 入站队列字节超限（{s.QueuedBytes}/{s.InboundByteLimit}），判定为慢消费者并断开",
                 });
             };
-            session.OrphanResponse += (s, requestId) => Notice?.Invoke(
+            session.OrphanResponse += (s, requestId) => Notify(
                 $"连接 {s.Id} 的 uid={s.UserId} 发来无人等待的响应帧（请求号 {requestId}），已忽略");
-            session.MalformedFrame += (s, inbound) => Notice?.Invoke(
+            session.MalformedFrame += (s, inbound) => Notify(
                 $"连接 {s.Id} 的 uid={s.UserId} 发来带请求号 {inbound.RequestId} 却没有 RpcRequest 标志的帧（msg={inbound.MsgId}），已丢弃");
             _sessions[connection.Id] = session;
             _consumptions.Add(session.Consumption);
@@ -1375,7 +1405,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
     /// </summary>
     private Task KickSessionAsync(Session session, long uid, string reason)
     {
-        Notice?.Invoke($"uid={uid} {reason}，连接 {session.Id} 已断开");
+        Notify($"uid={uid} {reason}，连接 {session.Id} 已断开");
         ApexTelemetry.Kicked.Add(1);
         Detach(session);
         session.Connection.Close();
@@ -1410,7 +1440,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 客户端连 421 都收不到。这两处都没有调用方的 ct 需要向上传播。
             // Notice 的订阅者（日志）自己抛也不能改写拒绝语义：这条 421 是客户端唯一能据此
             // 重连的信号，而日志失败只是日志失败。
-            try { Notice?.Invoke($"解析节点「{name}」的地址失败：{ex.Message}（退回只报节点名）"); }
+            try { Notify($"解析节点「{name}」的地址失败：{ex.Message}（退回只报节点名）"); }
             catch { /* 观测失败不影响拒绝 */ }
             return new RedirectTarget(name);
         }
@@ -1438,13 +1468,13 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 接着的 421 会写进同一条流，被客户端的 FrameAssembler 当成截断帧的剩余载荷，
             // 于是「421 照发」在服务端成立、在客户端读不出来。已取消的写不可续用：
             // 关掉这条连接，让客户端重连（收不到拒绝，好过收一条解析不了的拒绝）。
-            try { Notice?.Invoke($"连接 {session.Id} 的重定向通知在 2 秒内没写完，已断开该连接（421 不再发）"); }
+            try { Notify($"连接 {session.Id} 的重定向通知在 2 秒内没写完，已断开该连接（421 不再发）"); }
             catch { /* 观测失败不影响断开 */ }
             session.Connection.Close();
         }
         catch (Exception ex)
         {
-            try { Notice?.Invoke($"连接 {session.Id} 的重定向通知没发出去：{ex.Message}（421 照发）"); }
+            try { Notify($"连接 {session.Id} 的重定向通知没发出去：{ex.Message}（421 照发）"); }
             catch { /* 观测失败不影响拒绝 */ }
         }
     }
@@ -1637,7 +1667,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Notice?.Invoke($"配额表不可用，已放行 uid={session.UserId} msg={msgId}：{ex.Message}");
+            Notify($"配额表不可用，已放行 uid={session.UserId} msg={msgId}：{ex.Message}");
             return true;
         }
     }
@@ -1653,7 +1683,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         }
         catch (Exception ex)
         {
-            Notice?.Invoke($"绑定表写入失败 uid={uid}：{ex.Message}");
+            Notify($"绑定表写入失败 uid={uid}：{ex.Message}");
         }
     }
 
@@ -1665,7 +1695,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         }
         catch (Exception ex)
         {
-            Notice?.Invoke($"绑定表删除失败 uid={uid}：{ex.Message}");
+            Notify($"绑定表删除失败 uid={uid}：{ex.Message}");
         }
     }
 
@@ -1683,7 +1713,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Notice?.Invoke($"绑定表读取失败 uid={uid}：{ex.Message}");
+            Notify($"绑定表读取失败 uid={uid}：{ex.Message}");
             return null;
         }
     }
@@ -1749,7 +1779,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             // 放在心跳分支之前：否则一条带 token 的心跳会在下面被当成正常心跳吃掉。
             if (inbound.IdemToken != 0 && (flags & (FrameFlags.RpcRequest | FrameFlags.Notify)) == 0)
             {
-                Notice?.Invoke(
+                Notify(
                     $"连接 {session.Id} 的 uid={session.UserId} 在 flags={flags} 的帧上带了幂等键 {inbound.IdemToken}，已丢弃");
                 return;
             }
@@ -1781,7 +1811,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                         inbound.RequestId, ErrorCodes.Unavailable,
                         "本节点已失去归属租约，请重连到其它节点").ConfigureAwait(false);
                 else
-                    Notice?.Invoke(
+                    Notify(
                         $"连接 {session.Id} 的消息被拒：本节点已失去归属租约（{leaseGuard.LostReason ?? "原因未知"}）");
                 return;
             }
@@ -1850,7 +1880,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     // 单向帧不推：它本来就没有应答通道，客户端不会因此换节点；而一条
                     // 停在错误节点上的连接每发一条单向帧就多收一帧推送，出站缓冲区会
                     // 被自己的错误放大。要拿到目标，它得发一条 RPC。
-                    Notice?.Invoke(
+                    Notify(
                         $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：该玩家归节点 {owner}");
                 }
                 return;
@@ -1878,7 +1908,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                         "无权限：该操作需要「" + requiredPermission + "」").ConfigureAwait(false);
                 else
                     // 单向消息回不了包（没有请求号可配），只能靠 Notice 让运维看见
-                    Notice?.Invoke(
+                    Notify(
                         $"连接 {session.Id} 的 uid={session.UserId} 发送 msg={inbound.MsgId} 被拒：需要权限「{requiredPermission}」");
                 return;
             }
@@ -1905,7 +1935,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     {
                         // 去重表不可用：不执行。退回本地等于把跨节点保护关掉，
                         // 而它的症状只在「重连 + 重发」时出现——双倍发币，且没有日志。
-                        Notice?.Invoke(
+                        Notify(
                             $"去重表不可用，已拒绝 uid={session.UserId} msg={inbound.MsgId}：{ex.Message}");
                         if ((flags & FrameFlags.RpcRequest) != 0)
                             await session.ReplyErrorAsync(
