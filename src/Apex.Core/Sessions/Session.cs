@@ -198,6 +198,14 @@ public sealed class Session
     public DateTime CreatedUtc => _createdUtc;
 
     /// <summary>
+    /// 拆包器缓冲里还没凑成一帧的字节数（半包大小）。
+    /// 与 <see cref="QueuedBytes"/> 是两回事：后者是「已入队的完整帧」的载荷字节，
+    /// 半包时它恒为 0——把两者搞混，告警行会写成「缓冲区 0 字节」，
+    /// 看日志的人就分不清是半包还是空闲（S0-4）。
+    /// </summary>
+    public int BufferedBytes => _assembler.Buffered;
+
+    /// <summary>
     /// 正在处理的请求是从什么时候开始的；null = 此刻没有在飞的帧。
     ///
     /// 存在的理由：未认证截止时间原本只看连接年龄，于是「登录首包正在算哈希」与

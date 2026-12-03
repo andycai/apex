@@ -136,6 +136,7 @@ public static partial class SelfTestSuite
     public static Task EconomyOnlyAsync() => CommitFailureIsNotSuccessAsync();
     public static Task FrameOwnershipOnlyAsync() => CrossServerEnqueueCopiesPayloadAsync();
     public static Task RpcResponseBudgetOnlyAsync() => RpcResponseCountsAgainstByteBudgetAsync();
+    public static Task DeadlinesOnlyAsync() => ConnectionDeadlinesAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
         IStateRepository<PlayerState> repository, bool usingDurableStore)

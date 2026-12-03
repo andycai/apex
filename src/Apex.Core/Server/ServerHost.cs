@@ -966,7 +966,12 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             else if (_options.PartialFrameTimeout > TimeSpan.Zero && session.StalledSinceUtc is { } stalled
                 && now.UtcDateTime - stalled >= _options.PartialFrameTimeout)
             {
-                reason = $"连接 {session.Id} 的半包停留超过 {_options.PartialFrameTimeout.TotalSeconds:0.#}s（缓冲区 {session.QueuedBytes} 字节），断开";
+                // 判据是「最近一次收到字节之后停了多久」，不是「半包存在了多久」：
+                // 一路推进的慢发送（每片几十毫秒）不算半包停住，否则移动网络下的慢客户端
+                // 会被集体误杀（SelfTestConnectionDeadlines.SlowSenderAsync 锁的就是这条）。
+                // 告警里的字节数必须取拆包器缓冲（session.BufferedBytes = assembler.Buffered），
+                // 不能取 session.QueuedBytes——那是「已入队的完整帧」，半包时恒为 0（S0-4）。
+                reason = $"连接 {session.Id} 的半包停留超过 {_options.PartialFrameTimeout.TotalSeconds:0.#}s（已收到 {session.BufferedBytes} 字节、还没凑成一帧），断开";
             }
             else if (_options.IdleTimeout > TimeSpan.Zero && session.IsAuthenticated
                 && now.UtcDateTime - session.LastActiveUtc >= _options.IdleTimeout)

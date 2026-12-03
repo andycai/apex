@@ -201,6 +201,14 @@ public static partial class SelfTestSuite
                 bool noticed;
                 lock (notices) noticed = notices.Any(n => n.Contains("半包停留超过"));
                 Check("[42] 半包断开原因对运维可见", noticed, $"({string.Join(" | ", notices)})");
+
+                // 告警里的字节数必须是真的半包大小（这里有 6 字节进了拆包器缓冲）。
+                // 旧代码印的是 session.QueuedBytes（已入队的完整帧），半包时恒为 0——
+                // 运维看到「缓冲区 0 字节」就分不清是半包还是空闲（S0-4 的注释/口径不一致）。
+                bool counted;
+                lock (notices) counted = notices.Any(n => n.Contains("已收到 6 字节"));
+                Check("[42] 半包告警带上了真实半包字节数（不是已入队的队列字节）", counted,
+                    $"({string.Join(" | ", notices)})");
             }
 
         }
