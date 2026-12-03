@@ -143,6 +143,7 @@ public static partial class SelfTestSuite
     {
         await DedupeShardsAsync();
         await ExpiredIdemTokenIsRejectedAsync();
+        await ExpiredRequestIdIsRejectedAsync();
     }
     public static Task WriteFailuresOnlyAsync() => WriteFailuresAreCountedAsync();
 
@@ -737,6 +738,7 @@ public static partial class SelfTestSuite
         await TopologyIsCompileTimeAsync().ConfigureAwait(false);
         await DedupeShardsAsync().ConfigureAwait(false);
         await ExpiredIdemTokenIsRejectedAsync().ConfigureAwait(false);
+        await ExpiredRequestIdIsRejectedAsync().ConfigureAwait(false);
 
         // ── [26] 时钟注入：窗口、宽限、空闲都从同一个 IClock 读，时间可整段推进 ──
         {

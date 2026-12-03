@@ -79,6 +79,34 @@ public static partial class SelfTestSuite
             $"(started={started}, outcome={windowOutcome})");
         CheckEq("[S0-6] 窗口外拒绝有独立计数", dedupe.Expired, 1L);
         CheckEq("[S0-6] 窗口外拒绝不算「放弃登记」", dedupe.Dropped, 0L);
+
+        // ── ③ 满表放弃登记：次数可读（ShardDropped / FullShardCount），日志每个分片一行原文 ──
+        var log = new StringWriter();
+        var previousError = Console.Error;
+        Console.SetError(log);
+        try
+        {
+            var loud = new RequestDeduplicator(capacity: 1024, window: TimeSpan.FromSeconds(30), clock: clock);
+            for (int requestId = 1; requestId <= 64; requestId++)
+                loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, requestId), out _);
+            loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 65), out _, out _);
+            loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 66), out _, out _);
+
+            string[] lines = log.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            CheckEq("[S0-6] 满表日志每个分片只打一行（不是每丢一条刷一行）",
+                lines.Count(l => l.Contains("[dedupe] 分片", StringComparison.Ordinal)), 1);
+            Check("[S0-6] 日志原文能定位分片与在飞条数",
+                log.ToString().Contains($"[dedupe] 分片 {hotShard}/16 已满（在飞 64 条 ≥ 64）", StringComparison.Ordinal),
+                $"({log.ToString().Trim()})");
+            CheckEq("[S0-6] 同一个分片两次放弃登记都数得出来（ShardDropped）",
+                loud.ShardDropped(hotShard), 2L);
+            CheckEq("[S0-6] 满过一片就算一片（FullShardCount 不因丢两次而虚增）", loud.FullShardCount, 1);
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
         return Task.CompletedTask;
     }
 
@@ -136,5 +164,69 @@ public static partial class SelfTestSuite
         await Task.Delay(150).ConfigureAwait(false); // 等最后一次落库
         var final = await repo.LoadAsync(StateKey.Of(ActorId.Player(uid)), CancellationToken.None).ConfigureAwait(false);
         CheckEq("[S0-6] 被拒的那次没有加币（账目没变）", final?.State.Coins ?? -1, 1L);
+    }
+
+    /// <summary>
+    /// 连接级去重（没带 IdemToken，键是 uid + connectionId + msgId + requestId）也必须走 D1：
+    /// 窗口外同号重发回可重试错误帧，而不是再执行一次。
+    /// 只测玩家级那条路不够——两条分支的键不同、拒绝分支也是各写一遍，漏一条就是一条双扣通道。
+    /// </summary>
+    private static async Task ExpiredRequestIdIsRejectedAsync()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var transport = new TcpServerTransport(IPAddress.Loopback, 0);
+        var repo = new InMemoryStateRepository<PlayerState>();
+        var server = new ServerHost(transport, new ServerOptions
+        {
+            Clock = clock,
+            RpcTimeout = TimeSpan.FromMinutes(10),
+            AnonymousMsgIds = new[] { MsgIds.C2G_LoginRequest },
+            RequestDeduplicationWindow = TimeSpan.FromSeconds(30),
+            ActorFactory = (id, c) => new PlayerActor(id, repo, c, TimeSpan.FromMilliseconds(60)),
+        });
+        server.Serializers.RegisterAll();
+        server.RegisterGenerated();
+        await server.StartAsync().ConfigureAwait(false);
+
+        long uid;
+        using (var client = new FrameClient(transport.BoundPort))
+        {
+            await client.SendAsync(MakeProto(MsgIds.C2G_LoginRequest, 1, Cred("expired-request-id")))
+                .ConfigureAwait(false);
+            var login = await client.WaitForAsync(
+                f => f.MsgId == MsgIds.G2C_LoginResponse && f.RequestId == 1, "request-id login").ConfigureAwait(false);
+            uid = G2C_LoginResponse.Parser.ParseFrom(login.Payload.ToArray()).PlayerId;
+
+            await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq { Delta = 1 }))
+                .ConfigureAwait(false);
+            var first = await client.WaitForAsync(
+                f => f.RequestId == 2 && f.MsgId == MsgIds.AddCoinsRes, "request-id first add").ConfigureAwait(false);
+            CheckEq("[S0-6] 连接级：窗口内第一次照常执行",
+                AddCoinsRes.Parser.ParseFrom(first.Payload.ToArray()).Coins, 1L);
+
+            // 出窗口后同一个 RequestId 重发：键还是同一个，必须被拒。
+            clock.Advance(TimeSpan.FromSeconds(31));
+            await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 2, new AddCoinsReq { Delta = 1 }))
+                .ConfigureAwait(false);
+            var rejected = await client.WaitForAsync(f => f.RequestId == 2, "request-id expired replay")
+                .ConfigureAwait(false);
+            Check("[S0-6] 连接级：窗口外的同号重发回错误帧（不重新执行）", rejected.IsError,
+                $"(msg={rejected.MsgId}, flags={rejected.Flags})");
+            CheckEq("[S0-6] 连接级：错误码同样是可重试的 503",
+                ErrorPayload.Decode(rejected.Payload.Span).Code, ErrorCodes.Unavailable);
+
+            // 新请求号 = 新幂等键（本连接上）= 照常执行，这证明「拒绝」不是把整条连接关死。
+            await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 3, new AddCoinsReq { Delta = 1 }))
+                .ConfigureAwait(false);
+            var fresh = await client.WaitForAsync(
+                f => f.RequestId == 3 && f.MsgId == MsgIds.AddCoinsRes, "request-id new key").ConfigureAwait(false);
+            CheckEq("[S0-6] 连接级：换个新键重提成功（只成功这一次）",
+                AddCoinsRes.Parser.ParseFrom(fresh.Payload.ToArray()).Coins, 2L);
+        }
+
+        await server.DisposeAsync().ConfigureAwait(false);
+        await Task.Delay(150).ConfigureAwait(false);
+        var final = await repo.LoadAsync(StateKey.Of(ActorId.Player(uid)), CancellationToken.None).ConfigureAwait(false);
+        CheckEq("[S0-6] 连接级：被拒的那次没有加币（1 + 新键的 1）", final?.State.Coins ?? -1, 2L);
     }
 }

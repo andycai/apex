@@ -29,6 +29,7 @@ public static partial class SelfTestSuite
     {
         await SharedDedupeReplaysAcrossHostsAsync().ConfigureAwait(false);
         await DedupeFailureRejectsAsync().ConfigureAwait(false);
+        await SharedDedupeExpiredRejectsAsync().ConfigureAwait(false);
         await QuotaFailureAllowsAsync().ConfigureAwait(false);
         await BindingFollowsLoginAsync().ConfigureAwait(false);
     }
@@ -70,6 +71,55 @@ public static partial class SelfTestSuite
                 $"(first={first.RequestId}, replay={replay.RequestId})");
             CheckEq("[111] 重放帧的内容与第一次一致",
                 Convert.ToHexString(replay.Payload.Span), Convert.ToHexString(first.Payload.Span));
+        }
+        finally
+        {
+            await hostA.Host.DisposeAsync().ConfigureAwait(false);
+            await hostB.Host.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 跨节点共享表上的窗口外重复（D1）：条目还在、但已经出了窗口，第二台宿主（或重连后的同一条连接）
+    /// 必须收到可重试错误，而不是重放旧帧、更不是再执行一次。真 Redis 上的同一判据由 RedisProbe 验。
+    /// </summary>
+    private static async Task SharedDedupeExpiredRejectsAsync()
+    {
+        var store = new FakeDedupe();
+        var handlerA = new CountingHandler();
+        var hostA = await StartAsync(new ServerOptions { PlayerDedupe = store }, handlerA).ConfigureAwait(false);
+        var handlerB = new CountingHandler();
+        var hostB = await StartAsync(new ServerOptions { PlayerDedupe = store }, handlerB).ConfigureAwait(false);
+        var notices = new List<string>();
+        hostB.Host.Notice += notices.Add;
+
+        try
+        {
+            using var a = new FrameClient(hostA.Port);
+            await LoginAsync(a).ConfigureAwait(false);
+            await a.SendAsync(MakeProtoWithToken(MsgIds.AddCoinsReq, 11, new AddCoinsReq { Delta = 1 }, 999))
+                .ConfigureAwait(false);
+            await a.WaitForAsync(f => f.MsgId == MsgIds.AddCoinsRes && f.RequestId == 11, "过期前第一次")
+                .ConfigureAwait(false);
+
+            store.ExpireAll();
+
+            using var b = new FrameClient(hostB.Port);
+            await LoginAsync(b).ConfigureAwait(false);
+            await b.SendAsync(MakeProtoWithToken(MsgIds.AddCoinsReq, 12, new AddCoinsReq { Delta = 1 }, 999))
+                .ConfigureAwait(false);
+            var rejected = await b.WaitForAsync(
+                f => (f.Flags & FrameFlags.RpcResponse) != 0 && f.RequestId == 12, "跨节点过期拒绝")
+                .ConfigureAwait(false);
+
+            Check("[111] 共享表上的窗口外重复没有重放旧帧（回的是错误帧）", rejected.IsError,
+                $"(msg={rejected.MsgId}, flags={rejected.Flags})");
+            CheckEq("[111] 共享表上的窗口外重复回 503（可重试）",
+                ErrorPayload.Decode(rejected.Payload.Span).Code, ErrorCodes.Unavailable);
+            Check("[111] 共享表上的窗口外重复没有重新执行", handlerB.Calls == 0, $"(calls={handlerB.Calls})");
+            Check("[111] 拒绝这件事有 Notice（运维看得见是哪台、哪个键）",
+                notices.Any(n => n.Contains("已出窗口", StringComparison.Ordinal)),
+                $"({string.Join(" | ", notices)})");
         }
         finally
         {
@@ -262,11 +312,20 @@ public static partial class SelfTestSuite
                     _state[key] = (lease, null);
                     return ValueTask.FromResult(DedupeSlot.First(lease));
                 }
+                if (_expired) return ValueTask.FromResult(DedupeSlot.Expired);
                 return ValueTask.FromResult(entry.Frame is null
                     ? DedupeSlot.InFlight
                     : DedupeSlot.Replay(entry.Frame));
             }
         }
+
+        /// <summary>模拟「窗口已过」：条目还在（墓碑），但后续 TryBegin 一律 Expired。</summary>
+        public void ExpireAll()
+        {
+            lock (_state) _expired = true;
+        }
+
+        private bool _expired;
 
         public ValueTask CompleteAsync(PlayerDedupeKey key, string lease, ReadOnlyMemory<byte> frame, CancellationToken ct)
         {
