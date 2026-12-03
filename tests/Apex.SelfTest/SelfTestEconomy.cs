@@ -152,6 +152,10 @@ public static partial class SelfTestSuite
                 $"(flags={(reply is null ? "无响应" : reply.Value.Flags.ToString())})");
             CheckEq("[31] 错误码是内部错误",
                 reply is null ? 0 : ErrorPayload.Decode(reply.Value.Payload.Span).Code, (int)ErrorCodes.Internal);
+            // 注入自证：先证「我真的让它失败过」。没有这一条，请求要是根本没走到 SaveAsync
+            // （比如在鉴权/幂等/限流就被拒），上面两条也会因为别的原因变成错误帧，而注入坏掉全绿。
+            Check("[31] 落库故障注入确实执行过（Saves > 0）",
+                Volatile.Read(ref repo.Saves) > 0, $"(Saves={repo.Saves})");
 
             // 第二条请求：实例已经「状态不确定」，必须当场失败，
             // 而不是接着用那份「内存里加了 9 块」的余额继续扣款。

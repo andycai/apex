@@ -49,14 +49,22 @@ public static partial class SelfTestSuite
             // 否则量到的是「激活 + 落库」而不是纯落库。
             await actors.AskAsync<CoinsDto>(ActorId.Player(7101), new AddCoins(1, "warm")).ConfigureAwait(false);
 
+            // 注入自证：只量「这一次 Ask 花了多久」是不够的——慢盘注入要是没生效（比如
+            // PlayerActor 走了内存快路径、或者 SlowRepository 被换回 InMemory），
+            // 量到的 200ms 可能来自别的地方，而用例照样是绿的。所以量之前后都要看注入计数。
+            int delayedBefore = Volatile.Read(ref repository.Delayed);
             long startedAt = Stopwatch.GetTimestamp();
             await actors.AskAsync<CoinsDto>(ActorId.Player(7101), new AddCoins(1, "slow")).ConfigureAwait(false);
             double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+            int delayedAfter = Volatile.Read(ref repository.Delayed);
 
             // 判据是「至少等了落库那么久」：如果某天有人把 CommitAsync 改成 fire-and-forget，
             // 这里会立刻掉到接近 0，而那正是「回包了但库里还没有」的事故形态。
             Check($"[77] 慢盘时回包等落库完成（{SlowDiskDelayMs}ms 延迟，实测 {elapsedMs:0}ms）",
                 elapsedMs >= SlowDiskDelayMs * 0.8, $"({elapsedMs:0}ms)");
+            // 这一条是上面那条的前提：这一次 Ask 真的进过注入的落库分支。
+            Check("[77] 慢盘注入作用在这一笔上（量到的等待来自注入的落库，不是别的等待）",
+                delayedAfter > delayedBefore, $"(注入延迟 {delayedBefore} → {delayedAfter} 次)");
         }
         finally
         {
@@ -93,6 +101,10 @@ public static partial class SelfTestSuite
 
             Check($"[77] 一个 Actor 慢盘时另一个请求仍在 {SlowDiskDelayMs}ms 内完成（实测 {otherMs:0}ms）",
                 otherMs < SlowDiskDelayMs, $"({otherMs:0}ms)");
+            // 「另一个 Actor 没被拖住」只有在慢的那个真在落库时才有意义：
+            // 注入没生效的话，这里量到的其实是「没人在落库时的延迟」，恒绿。
+            Check("[77] 慢 Actor 的落库确实在注入里执行（隔离判据的前提）",
+                Volatile.Read(ref slow.Delayed) > 0, $"(注入延迟 {slow.Delayed} 次)");
         }
         finally
         {
@@ -189,14 +201,22 @@ public static partial class SelfTestSuite
 
         public SlowRepository(TimeSpan delay) => _delay = delay;
 
+        /// <summary>
+        /// 真的被注入过延迟的次数。判据必须能看出「注入生效了」：
+        /// 只看「等了 200ms 以上」的话，注入失效时量到的等待可能来自别处，用例照样绿。
+        /// </summary>
+        public int Delayed;
+
         public async Task<StateEnvelope<PlayerState>?> LoadAsync(StateKey key, CancellationToken ct)
         {
+            Interlocked.Increment(ref Delayed);
             await Task.Delay(_delay, ct).ConfigureAwait(false);
             return await _inner.LoadAsync(key, ct).ConfigureAwait(false);
         }
 
         public async Task<long> SaveAsync(StateKey key, PlayerState state, long expectedVersion, long? fence, CancellationToken ct)
         {
+            Interlocked.Increment(ref Delayed);
             await Task.Delay(_delay, ct).ConfigureAwait(false);
             return await _inner.SaveAsync(key, state, expectedVersion, ct).ConfigureAwait(false);
         }

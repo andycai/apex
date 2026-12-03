@@ -129,6 +129,10 @@ internal static class Program
             return await OnlyAsync(SelfTestSuite.MongoShapeOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--cross-node-stores-only") >= 0)
             return await OnlyAsync(SelfTestSuite.CrossNodeStoresOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--chaos-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.ChaosOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--economy-failure-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.EconomyOnlyAsync).ConfigureAwait(false);
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
         // 联调模式：起服务但不跑自测，等服务端与客户端互通装置来连（见 next/tools/ci/interop.sh）
         bool serve = Array.IndexOf(args, "--serve") >= 0;
@@ -1531,6 +1535,15 @@ internal static class Program
     /// <summary>跑一个单用例并按失败数取退出码。</summary>
     private static async Task<int> OnlyAsync(Func<Task> body)
     {
+        // 单用例入口也要把登录凭据路径装配上：全量路线是在 RunAsync 中段注入这几个委托的，
+        // 不装的话「需要登录」的单用例会卡在登录上（回一条 msgId 0 的错误帧），
+        // 看起来像用例自己坏了。只装登录需要的这几项，不碰任何服务端配置。
+        LoginHandler.VerifyPassword = DemoAccounts.Verify;
+        LoginHandler.VerifyTicket = DemoAuth.Tokens.VerifyClaims;
+        LoginHandler.IssueRecoveryCode = RecoveryCodes.Of;
+        LoginHandler.IssueSession = (uid, sessionId, expiresAt) => DemoAuth.Tokens.IssueSession(uid, expiresAt, sessionId);
+        LoginHandler.PermissionsOfUid = uid =>
+            uid == DemoUids.Of("tom") ? new[] { DemoAuth.AdminPermission } : Array.Empty<string>();
         await body().ConfigureAwait(false);
         return SelfTestSuite.ExitCodeForOnly();
     }

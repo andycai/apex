@@ -130,6 +130,10 @@ public static partial class SelfTestSuite
 
     public static Task WsHandshakeOnlyAsync() => WsHandshakeAsync();
     public static Task TransportStopOnlyAsync() => TransportStopAsync();
+    // 故障注入两条自证要在「旧行为」上单独跑给别人看：全套跑一次十几分钟，
+    // 而这里只需要那几条断言，红/绿都得能在一次分钟级的运行里看见。
+    public static Task ChaosOnlyAsync() => ChaosAsync();
+    public static Task EconomyOnlyAsync() => CommitFailureIsNotSuccessAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
         IStateRepository<PlayerState> repository, bool usingDurableStore)
