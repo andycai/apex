@@ -71,6 +71,13 @@
 | `[0, DedupeTtl)` | 重放已完成帧（`Replay`）；若仍执行中则 `InFlight` | `state=done` + `frame` |
 | `[DedupeTtl, DedupeTtl + DedupeExpiryRetention)` | `Expired`，回可重试错误 | `expires` 已过，键还在（墓碑） |
 | `>= DedupeTtl + DedupeExpiryRetention` | 重新登记为 `First`，允许执行 | Redis TTL 把键删掉 |
+| shed（在途满了放弃登记） | 窗口内：删条目，同键重试可执行；窗口外：保留墓碑，同键重试 `Expired`、必须换键 | `ForgetScript` 的 `expires` 守卫：窗口内 `DEL`，窗口外 `return 0` |
+
+> 任何 `Forget`（shed / error / exception）在窗口外都不删墓碑，同键重试一律 `Expired`；窗口内才删、才允许同键重试。
+
+shed 是唯一「从未执行过也可能被要求换键」的情形，所以它在表里单列。
+理由：加 `expires` 守卫后，shed 在窗口外不再删除条目，所以「从没执行过的请求」也会被判 `Expired`——这是 D1 的自然结果，
+必须显式告诉客户端，不能让它悄悄发生。
 
 硬保证：**同一个幂等键在「完成 + `DedupeTtl` + `DedupeExpiryRetention`」之内绝不会被重新执行**——
 要么重放，要么被拒。超过这个界才允许重新登记（有界存储的代价；这条边界由 `RedisProbe.cs:136-144` 的用例钉住）。
@@ -566,6 +573,8 @@ dotnet run --project samples/Server.Host -- --redis-probe 127.0.0.1:6379   # 需
 - **窗口内**（距首次发送 < 窗口，服务端回「重放」或「执行中」）：原样重发**同一个**键，接受重放结果。
 - **窗口外**（服务端回 503 且消息含「已出幂等窗口」）：**先对账**——读权威状态，若已生效则按成功收尾；
   未生效才用**新键**重提。
+
+> 无论这次是否执行过，只要出了 `DedupeTtl`，同键重试一律回 `Expired`，客户端必须换新的幂等键；想在失败后同键重试，只能在窗口内重试。
 
 ### 7.3 下一刀：换专用错误码要改的三处（预告，本次不做）
 
