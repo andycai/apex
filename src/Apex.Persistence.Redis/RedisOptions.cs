@@ -1,3 +1,5 @@
+using Apex.Sessions;
+
 namespace Apex.Persistence.Redis;
 
 /// <summary>
@@ -38,8 +40,12 @@ public sealed class RedisOptions
     /// 第三段是存储有界的必然，默认 10 分钟覆盖客户端对账 + 换键重提的典型时长。
     /// 墓碑只留 <c>expires</c> 字段（响应帧在判定过期时删掉），成本是一个小 hash。
     /// </para>
+    /// <para>
+    /// 默认值直接引用 <see cref="RequestDeduplicator.DefaultExpiryRetention"/>：进程内表与 Redis
+    /// 必须用同一条时间界（<c>window + retain</c>），**不要**在这里另写一个常量。
+    /// </para>
     /// </summary>
-    public TimeSpan DedupeExpiryRetention { get; set; } = TimeSpan.FromMinutes(10);
+    public TimeSpan DedupeExpiryRetention { get; set; } = RequestDeduplicator.DefaultExpiryRetention;
 
     public void Validate()
     {

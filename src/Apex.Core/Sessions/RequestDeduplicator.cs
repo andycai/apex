@@ -70,6 +70,12 @@ public sealed class RequestDeduplicator
     /// <summary>分片数上限。再多也只是把锁分得更细，代价（字典数量、聚合读取）开始盖过收益。</summary>
     public const int MaxShards = 16;
 
+    /// <summary>
+    /// 过期条目作为墓碑留在表里的时长。与 <c>RedisOptions.DedupeExpiryRetention</c> **同一个默认值**
+    /// （后者直接引用这里），两处不许各写一份改成不同的数：单机与跨节点必须是同一条时间界。
+    /// </summary>
+    public static readonly TimeSpan DefaultExpiryRetention = TimeSpan.FromMinutes(10);
+
     /// <summary>每个分片至少按这么多条算，否则容量小的表（测试里的 2、8）会被切成无数个一条装的分片。</summary>
     private const int MinCapacityPerShard = 64;
 
@@ -102,6 +108,7 @@ public sealed class RequestDeduplicator
     private readonly int _capacity;
     private readonly int _shardCapacity;
     private readonly TimeSpan _window;
+    private readonly long _retentionMs;
     private readonly IClock _clock;
     private readonly Shard[] _shards;
 
@@ -109,6 +116,7 @@ public sealed class RequestDeduplicator
     {
         public byte[]? Frame;   // null = 还在执行
         public long ExpiresAtTicks;
+        public string Lease = string.Empty; // 登记代号：只有本次执行能写回这个条目
     }
 
     /// <summary>一个分片：自己的表、自己的淘汰队列、自己的锁与计数。分片之间不共享任何可变状态。</summary>
@@ -127,13 +135,20 @@ public sealed class RequestDeduplicator
     /// 表里全是执行中的条目时不再腾位，而是让新请求放弃登记——执行中的条目不删。</param>
     /// <param name="window">同一条请求多久内算重放。过了窗口的同键重发按 D1 拒绝，不重新执行。</param>
     /// <param name="clock">时间源；不传用进程时钟。窗口到期与「过了多久」都从这里读。</param>
-    public RequestDeduplicator(int capacity = 8192, TimeSpan? window = null, IClock? clock = null)
+    /// <param name="expiryRetention">过期条目作为墓碑再留多久；不传用 <see cref="DefaultExpiryRetention"/>，
+    /// 与 Redis 侧的 <c>DedupeExpiryRetention</c> 同源。</param>
+    public RequestDeduplicator(int capacity = 8192, TimeSpan? window = null, IClock? clock = null,
+        TimeSpan? expiryRetention = null)
     {
         if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity), "容量必须为正数");
         _capacity = capacity;
         _window = window ?? TimeSpan.FromMinutes(2);
         _clock = clock ?? SystemClock.Instance;
         if (_window <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(window), "窗口必须为正数");
+        var retention = expiryRetention ?? DefaultExpiryRetention;
+        if (retention <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(expiryRetention), "墓碑期必须为正数");
+        _retentionMs = (long)retention.TotalMilliseconds;
 
         // 容量小到切开就没意义时退化成单分片：测试里的 capacity=2 不该被切成两片各一条。
         var shards = Math.Clamp(capacity / MinCapacityPerShard, 1, MaxShards);
@@ -192,17 +207,14 @@ public sealed class RequestDeduplicator
     /// <summary>某个分片放弃登记的条数。</summary>
     public long ShardDropped(int shard) => Interlocked.Read(ref _shards[shard].Dropped);
 
-    /// <summary>登记一次请求，只看是否第一次（旧的调用方式，语义不变）。
-    /// 想知道「窗口外重复」这种情形请用三参数版本。</summary>
-    public bool TryBegin(in Key key, out byte[]? cachedFrame)
-        => TryBegin(key, out cachedFrame, out _);
-
     /// <summary>
-    /// 登记一次请求，并给出 <see cref="DedupeOutcome"/>。
-    /// 返回 true：第一次见到，调用方去执行并最终 <see cref="Complete"/>（<see cref="DedupeOutcome.Unregistered"/> 也返回 true：照常执行）。
+    /// 登记一次请求，并给出 <see cref="DedupeOutcome"/> 与本次执行的代号。
+    /// 返回 true：第一次见到，调用方去执行并最终 <see cref="Complete"/>（<see cref="DedupeOutcome.Unregistered"/> 也返回 true：照常执行，但代号为空）。
     /// 返回 false：不要执行——看 <paramref name="outcome"/> 决定是重放、静等还是回可重试错误。
     /// </summary>
-    public bool TryBegin(in Key key, out byte[]? cachedFrame, out DedupeOutcome outcome)
+    /// <param name="lease">本次登记产出的代号；之后 <see cref="Complete"/> / <see cref="CompleteWithoutReply"/> /
+    /// <see cref="Forget"/> 必须带回来。重放/在飞/过期/放弃登记时为空。调用方不要自己拼。</param>
+    public bool TryBegin(in Key key, out byte[]? cachedFrame, out DedupeOutcome outcome, out string? lease)
     {
         var shard = _shards[IndexOf(key)];
         var now = _clock.TimestampMs;
@@ -211,40 +223,59 @@ public sealed class RequestDeduplicator
         bool expired = false;
         bool firstTime = false;
         int live;
+        lease = null;
+        cachedFrame = null;
         lock (shard.Gate)
         {
             Sweep(shard, now);
+            bool reRegister = true;
             if (shard.Entries.TryGetValue(key, out var entry))
             {
                 live = shard.Entries.Count;
-                cachedFrame = entry.Frame;
-                if (entry.ExpiresAtTicks <= now)
+                if (now >= entry.ExpiresAtTicks + _retentionMs)
+                {
+                    // 墓碑期也过了：允许重新登记（与 Redis 的键 TTL 到点同一条界）。
+                    // 队列里可能留着同一个键的旧位置，后面按「字典里查不到/指向新条目」跳过。
+                    shard.Entries.Remove(key);
+                }
+                else if (entry.ExpiresAtTicks <= now)
                 {
                     // D1：窗口外的同键重发既不能重放（结果可能已被后续请求改变），
                     // 也不能重新执行（那正是双扣）。拒绝，让客户端拿新幂等键重来。
+                    // 执行中（Frame is null）过窗口也一样：条目变成墓碑，不删。
                     Interlocked.Increment(ref shard.Expired);
                     expired = true;
                     cachedFrame = null;
+                    reRegister = false;
+                }
+                else
+                {
+                    cachedFrame = entry.Frame;
+                    reRegister = false;
                 }
             }
             else
             {
-                // 先淘汰再登记：这样「表里全在执行中」时被放弃的是新来的这一次，
-                // 而不是某个正在跑的请求。
+                live = 0;
+                cachedFrame = null;
+            }
+
+            if (reRegister)
+            {
+                // 容量淘汰只挑**真过期**（now >= expires + retain）的条目；
+                // 执行中/未过 retain 的墓碑与活条目一律不挤掉——挤掉等于给双扣开门。
+                // 一轮扫下来一个都挑不出来，就放弃登记这一次（可观测的保护降级）。
                 var attempts = shard.Order.Count;
                 while (shard.Entries.Count >= _shardCapacity && attempts-- > 0 && shard.Order.Count > 0)
                 {
                     var oldest = shard.Order.Dequeue();
                     if (!shard.Entries.TryGetValue(oldest, out var e)) continue;
-                    if (e.Frame is null) { shard.Order.Enqueue(oldest); continue; } // 执行中，留到 Complete 之后
+                    if (now < e.ExpiresAtTicks + _retentionMs) { shard.Order.Enqueue(oldest); continue; }
                     shard.Entries.Remove(oldest);
                     evicted++;
                 }
                 if (evicted > 0) Interlocked.Add(ref shard.Evicted, evicted);
 
-                // 一轮扫下来分片还是满的：里头的全是执行中的条目。
-                // 不能删它们——删了之后同号重试会真的再执行一次；
-                // 所以放弃登记这一次：请求照常执行，只是不进表。
                 if (shard.Entries.Count >= _shardCapacity)
                 {
                     Interlocked.Increment(ref shard.Dropped);
@@ -263,10 +294,16 @@ public sealed class RequestDeduplicator
                 }
                 else
                 {
-                    shard.Entries[key] = new Entry { ExpiresAtTicks = now + (long)_window.TotalMilliseconds };
+                    var fresh = new Entry
+                    {
+                        ExpiresAtTicks = now + (long)_window.TotalMilliseconds,
+                        Lease = Guid.NewGuid().ToString("N"),
+                    };
+                    shard.Entries[key] = fresh;
                     shard.Order.Enqueue(key);
                     cachedFrame = null;
                     firstTime = true;
+                    lease = fresh.Lease;
                     live = shard.Entries.Count;
                 }
             }
@@ -283,15 +320,19 @@ public sealed class RequestDeduplicator
         return firstTime || dropped;
     }
 
-    /// <summary>执行结束，记下响应帧（成功或失败都记：重放应该拿到同一个结果）。</summary>
-    public void Complete(in Key key, byte[] frame)
+    /// <summary>执行结束，记下响应帧（成功或失败都记：重放应该拿到同一个结果）。
+    /// 代号不符或条目已过期 = no-op：迟到的旧执行不许复活墓碑、也不许冲掉新执行的帧。</summary>
+    public void Complete(in Key key, string? lease, byte[] frame)
     {
         var shard = _shards[IndexOf(key)];
+        var now = _clock.TimestampMs;
         lock (shard.Gate)
         {
             if (!shard.Entries.TryGetValue(key, out var entry)) return;
+            if (now >= entry.ExpiresAtTicks) return;
+            if (!string.Equals(entry.Lease, lease, StringComparison.Ordinal)) return;
             entry.Frame = frame;
-            entry.ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds;
+            entry.ExpiresAtTicks = now + (long)_window.TotalMilliseconds;
         }
     }
 
@@ -304,14 +345,17 @@ public sealed class RequestDeduplicator
     /// 重复执行等于双扣。记一个空帧，重放时既不发任何东西、也不会再执行。
     /// </para>
     /// </summary>
-    public void CompleteWithoutReply(in Key key)
+    public void CompleteWithoutReply(in Key key, string? lease)
     {
         var shard = _shards[IndexOf(key)];
+        var now = _clock.TimestampMs;
         lock (shard.Gate)
         {
             if (!shard.Entries.TryGetValue(key, out var entry)) return;
+            if (now >= entry.ExpiresAtTicks) return;
+            if (!string.Equals(entry.Lease, lease, StringComparison.Ordinal)) return;
             entry.Frame = Array.Empty<byte>();
-            entry.ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds;
+            entry.ExpiresAtTicks = now + (long)_window.TotalMilliseconds;
         }
     }
 
@@ -339,18 +383,21 @@ public sealed class RequestDeduplicator
     }
 
     /// <summary>执行没能产出响应（比如连接断了），允许对端重试时重新执行。</summary>
-    public void Forget(in Key key)
+    public void Forget(in Key key, string? lease)
     {
         var shard = _shards[IndexOf(key)];
         long now = _clock.TimestampMs;
         lock (shard.Gate)
         {
             if (!shard.Entries.TryGetValue(key, out var entry)) return;
-            // 窗口外不许释放：条目已经变成「过期证据」（已完成且过期），客户端的同键重发
-            // 正靠它被判成 Expired。迟到的失败（handler 回了错误帧 / 抛异常 / 在途满了 shed）
-            // 若在这里删掉，同一个令牌立刻变回「第一次见」——下一次重发就会再执行一次，
-            // 那正是双扣。与 Redis 侧 ForgetScript 的 expires 守卫同构。
-            if (entry.ExpiresAtTicks <= now && entry.Frame is not null) return;
+            // 窗口外不许释放：条目已经变成「过期证据」（无论 Frame 是否为 null，
+            // 执行中过窗口同样是墓碑），客户端的同键重发正靠它被判成 Expired。
+            // 迟到的失败（handler 回了错误帧 / 抛异常 / 在途满了 shed）若在这里删掉，
+            // 同一个令牌立刻变回「第一次见」——下一次重发就会再执行一次，那正是双扣。
+            // 与 Redis 侧 ForgetScript 的 expires 守卫同构。
+            if (now >= entry.ExpiresAtTicks) return;
+            // 旧执行的迟到释放也不许删掉新执行的条目。
+            if (!string.Equals(entry.Lease, lease, StringComparison.Ordinal)) return;
             shard.Entries.Remove(key);
         }
     }
@@ -394,14 +441,11 @@ public sealed class RequestDeduplicator
         {
             var oldest = shard.Order.Peek();
             if (!shard.Entries.TryGetValue(oldest, out var entry)) { shard.Order.Dequeue(); continue; }
-            if (entry.ExpiresAtTicks > now) return;
-            // 执行中但已过期：说明那次执行烂掉了（连接断了、handler 永久挂住），
-            // 留着它只会让 Sweep 永久停在这一条上，后面的条目再也清不掉。
-            if (entry.Frame is null) { shard.Order.Dequeue(); shard.Entries.Remove(oldest); continue; }
-            // 已完成但已过期：**留着**。它是「窗口外重复」的唯一证据——删掉之后再来一次同键请求
-            // 就长得跟第一次一模一样，只能照旧执行（D1 要的恰恰是拒绝）。它占的位子在
-            // 下一次登记时会按「最旧的已完成条目」被淘汰，所以内存不会因为这条改变而无界。
-            return;
+            if (now < entry.ExpiresAtTicks + _retentionMs) return;
+            // 过了墓碑期才允许删：窗口刚过就删会把「同键重发」重新变成 First（双扣通道）。
+            // 执行中（Frame is null）也走同一条界——执行中过窗口 = 墓碑，不是垃圾。
+            shard.Order.Dequeue();
+            shard.Entries.Remove(oldest);
         }
     }
 }

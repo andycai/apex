@@ -20,9 +20,9 @@ internal sealed class LocalPlayerDedupeStore : IPlayerDedupeStore
     public ValueTask<DedupeSlot> TryBeginAsync(PlayerDedupeKey key, CancellationToken ct)
     {
         var local = RequestDeduplicator.Key.OfIdemToken(key.Uid, key.MsgId, key.IdemToken);
-        if (_inner.TryBegin(local, out var cachedFrame, out var outcome))
-            // 进程内表不需要「谁的条目」这个概念：它只有本进程一个写者，租约用一个常量占位。
-            return new ValueTask<DedupeSlot>(DedupeSlot.First(string.Empty));
+        if (_inner.TryBegin(local, out var cachedFrame, out var outcome, out var innerLease))
+            // 代号由表产出、原样交给调用点；Unregistered 时 innerLease 为空，后续写入一律 no-op。
+            return new ValueTask<DedupeSlot>(DedupeSlot.First(innerLease ?? string.Empty));
         return new ValueTask<DedupeSlot>(outcome switch
         {
             DedupeOutcome.Expired => DedupeSlot.Expired,
@@ -35,14 +35,15 @@ internal sealed class LocalPlayerDedupeStore : IPlayerDedupeStore
         PlayerDedupeKey key, string lease, ReadOnlyMemory<byte> frame, CancellationToken ct)
     {
         var local = RequestDeduplicator.Key.OfIdemToken(key.Uid, key.MsgId, key.IdemToken);
-        if (frame.IsEmpty) _inner.CompleteWithoutReply(local);
-        else _inner.Complete(local, frame.ToArray());
+        if (frame.IsEmpty) _inner.CompleteWithoutReply(local, lease);
+        else _inner.Complete(local, lease, frame.ToArray());
         return ValueTask.CompletedTask;
     }
 
     public ValueTask ForgetAsync(PlayerDedupeKey key, string lease, CancellationToken ct)
     {
-        _inner.Forget(RequestDeduplicator.Key.OfIdemToken(key.Uid, key.MsgId, key.IdemToken));
+        _inner.Forget(
+            RequestDeduplicator.Key.OfIdemToken(key.Uid, key.MsgId, key.IdemToken), lease);
         return ValueTask.CompletedTask;
     }
 }

@@ -191,26 +191,31 @@ public static partial class SelfTestSuite
         using (var dedupeMetrics = new MetricsCollector())
         {
             var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
-            var dedupe = new RequestDeduplicator(capacity: 1, window: TimeSpan.FromSeconds(30), clock: clock);
+            var dedupe = new RequestDeduplicator(capacity: 2, window: TimeSpan.FromSeconds(30), clock: clock);
             RequestDeduplicator.Key KeyOf(int requestId) => RequestDeduplicator.Key.OfRequest(
                 uid: 1, connectionId: 1, msgId: MsgIds.GetProfileReq, requestId: requestId);
 
-            dedupe.TryBegin(KeyOf(1), out _);   // 登记一条，占满
-            dedupe.TryBegin(KeyOf(2), out _);   // 在飞占满 → 放弃登记 → dropped
-            dedupe.Complete(KeyOf(1), new byte[] { 1 });
-            dedupe.TryBegin(KeyOf(3), out _);   // 挤掉已完成的那条 → evicted
+            dedupe.TryBegin(KeyOf(1), out _, out _, out var lease1);
+            dedupe.TryBegin(KeyOf(2), out _, out _, out var lease2);
+            dedupe.TryBegin(KeyOf(3), out _, out _, out _);   // 在飞占满 → 放弃登记 → dropped
+            clock.Advance(TimeSpan.FromSeconds(5));
+            dedupe.Complete(KeyOf(2), lease2, new byte[] { 2 });
+            clock.Advance(TimeSpan.FromSeconds(24));
+            dedupe.Complete(KeyOf(1), lease1, new byte[] { 1 });
+            clock.Advance(TimeSpan.FromSeconds(606));          // 只让队尾（2）真过期，队头（1）未过 retain
+            dedupe.TryBegin(KeyOf(4), out _, out _, out _);    // 容量扫描挤掉真过期的那条 → evicted
 
             var dedupeReport = dedupeMetrics.Snapshot();
             CheckEq("[68] 去重丢弃进入指标快照（非 0 = 有请求没有重放保护）", dedupeReport.DedupeDropped, 1L);
             CheckEq("[68] 去重挤掉进入指标快照（非 0 = 窗口被容量压缩）", dedupeReport.DedupeEvicted, 1L);
             Check("[68] 去重表条目数峰值进入指标快照",
-                dedupeReport.MaxDedupeEntries == 1, $"(max={dedupeReport.MaxDedupeEntries})");
+                dedupeReport.MaxDedupeEntries == 2, $"(max={dedupeReport.MaxDedupeEntries})");
 
             string dedupeJson = HealthProbe.MetricsJson(dedupeReport);
             Check("[68] /metrics 的 JSON 含三个去重字段",
                 dedupeJson.Contains("\"dedupeDropped\":1", StringComparison.Ordinal)
                 && dedupeJson.Contains("\"dedupeEvicted\":1", StringComparison.Ordinal)
-                && dedupeJson.Contains("\"maxDedupeEntries\":1", StringComparison.Ordinal),
+                && dedupeJson.Contains("\"maxDedupeEntries\":2", StringComparison.Ordinal),
                 $"({dedupeJson})");
 
             // 日志尾部是没人 curl /metrics 时唯一的出口；默认部署就该带上，不是可选装饰。
@@ -218,7 +223,7 @@ public static partial class SelfTestSuite
             Check("[68] 周期统计行带上去重失效计数",
                 statsLine.Contains("dedupeDropped=1", StringComparison.Ordinal)
                 && statsLine.Contains("dedupeEvicted=1", StringComparison.Ordinal)
-                && statsLine.Contains("maxDedupeEntries=1", StringComparison.Ordinal)
+                && statsLine.Contains("maxDedupeEntries=2", StringComparison.Ordinal)
                 && statsLine.StartsWith("[stats] conn=", StringComparison.Ordinal),
                 $"({statsLine})");
             Check("[68] 不给指标时统计行与旧格式逐字相同",

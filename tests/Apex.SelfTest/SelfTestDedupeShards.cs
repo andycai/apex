@@ -33,13 +33,13 @@ public static partial class SelfTestSuite
         {
             sharded.TryBegin(
                 RequestDeduplicator.Key.OfRequest(uid: 1, connectionId: hot, msgId: MsgIds.AddCoinsReq, requestId: requestId),
-                out _);
+                out _, out _, out _);
         }
 
         CheckEq("[S0-6] 塞满后条目数停在该片容量（硬上限没被撑破）", sharded.Count, 64);
         Check("[S0-6] 片满之后的新请求仍然被执行（只是不进表）",
             sharded.TryBegin(
-                RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 65), out _, out var fullOutcome)
+            RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 65), out _, out var fullOutcome, out _)
             && fullOutcome == DedupeOutcome.Unregistered,
             $"(outcome={fullOutcome})");
         CheckEq("[S0-6] 满载这一片自己看得见（ShardDropped）", sharded.ShardDropped(hotShard), 1L);
@@ -53,7 +53,7 @@ public static partial class SelfTestSuite
         Check("[S0-6] 找得到另一条落在别的分片上的连接", cold > 0, $"(hot 片 {hotShard}，cold 连接 {cold})");
         Check("[S0-6] 别的分片照常登记（一片满不牵连其他连接）",
             sharded.TryBegin(
-                RequestDeduplicator.Key.OfRequest(1, cold, MsgIds.AddCoinsReq, 1), out _, out var coldOutcome)
+                RequestDeduplicator.Key.OfRequest(1, cold, MsgIds.AddCoinsReq, 1), out _, out var coldOutcome, out _)
             && coldOutcome == DedupeOutcome.First,
             $"(outcome={coldOutcome})");
         CheckEq("[S0-6] 别的分片没有被记成满",
@@ -66,16 +66,16 @@ public static partial class SelfTestSuite
         var key = RequestDeduplicator.Key.OfRequest(
             uid: 1, connectionId: 1, msgId: MsgIds.AddCoinsReq, requestId: 9);
         Check("[S0-6] 第一次照常执行",
-            dedupe.TryBegin(key, out _, out var firstOutcome) && firstOutcome == DedupeOutcome.First,
+            dedupe.TryBegin(key, out _, out var firstOutcome, out var keyLease) && firstOutcome == DedupeOutcome.First,
             $"(outcome={firstOutcome})");
-        dedupe.Complete(key, new byte[] { 1, 2, 3 });
+        dedupe.Complete(key, keyLease, new byte[] { 1, 2, 3 });
         Check("[S0-6] 窗口内的重放仍是重放（D1 只改了窗口外的语义）",
-            !dedupe.TryBegin(key, out var cached, out var replayOutcome)
+            !dedupe.TryBegin(key, out var cached, out var replayOutcome, out _)
             && replayOutcome == DedupeOutcome.Replay && cached is { Length: 3 },
             $"(outcome={replayOutcome})");
 
         clock.Advance(TimeSpan.FromSeconds(31));
-        var started = dedupe.TryBegin(key, out var afterWindow, out var windowOutcome);
+        var started = dedupe.TryBegin(key, out var afterWindow, out var windowOutcome, out _);
         Check("[S0-6] 窗口外的同键重发被拒（不重放、也不重新执行）",
             !started && windowOutcome == DedupeOutcome.Expired && afterWindow is null,
             $"(started={started}, outcome={windowOutcome})");
@@ -85,17 +85,17 @@ public static partial class SelfTestSuite
         // 迟到的释放：ServerHost 有三处 ForgetDedupeAsync（在途满了 shed、handler 回了错误帧、
         // handler 抛非 OutcomeUnknown 异常），都带着原租约。若它们能删掉过期条目，
         // 同一个令牌立刻变回「第一次见」——下一次重发就会再执行一次（双扣）。
-        dedupe.Forget(key);
+        dedupe.Forget(key, keyLease);
         Check("[S0-6] 窗口外的迟到 Forget 不删墓碑（再发仍是 Expired，不是 First）",
-            !dedupe.TryBegin(key, out _, out var afterForgetOutcome)
+            !dedupe.TryBegin(key, out _, out var afterForgetOutcome, out _)
             && afterForgetOutcome == DedupeOutcome.Expired,
             $"(outcome={afterForgetOutcome})");
         var inWindow = RequestDeduplicator.Key.OfRequest(
             uid: 1, connectionId: 2, msgId: MsgIds.AddCoinsReq, requestId: 10);
-        dedupe.TryBegin(inWindow, out _, out _);
-        dedupe.Forget(inWindow);
+        dedupe.TryBegin(inWindow, out _, out _, out var inWindowLease);
+        dedupe.Forget(inWindow, inWindowLease);
         Check("[S0-6] 窗口内的 Forget 照旧释放（只拦窗口外那一段）",
-            dedupe.TryBegin(inWindow, out _, out var inWindowOutcome)
+            dedupe.TryBegin(inWindow, out _, out var inWindowOutcome, out _)
             && inWindowOutcome == DedupeOutcome.First, $"(outcome={inWindowOutcome})");
 
         // ── ③ 满表放弃登记：次数可读（ShardDropped / FullShardCount），日志每个分片一行原文 ──
@@ -106,9 +106,9 @@ public static partial class SelfTestSuite
         {
             var loud = new RequestDeduplicator(capacity: 1024, window: TimeSpan.FromSeconds(30), clock: clock);
             for (int requestId = 1; requestId <= 64; requestId++)
-                loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, requestId), out _);
-            loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 65), out _, out _);
-            loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 66), out _, out _);
+                loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, requestId), out _, out _, out _);
+            loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 65), out _, out _, out _);
+            loud.TryBegin(RequestDeduplicator.Key.OfRequest(1, hot, MsgIds.AddCoinsReq, 66), out _, out _, out _);
 
             string[] lines = log.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
             CheckEq("[S0-6] 满表日志每个分片只打一行（不是每丢一条刷一行）",
@@ -265,5 +265,102 @@ public static partial class SelfTestSuite
         await Task.Delay(150).ConfigureAwait(false);
         var final = await repo.LoadAsync(StateKey.Of(ActorId.Player(uid)), CancellationToken.None).ConfigureAwait(false);
         CheckEq("[S0-6] 连接级：被拒的那次没有加币（1 + 新键的 1）", final?.State.Coins ?? -1, 2L);
+    }
+
+    /// <summary>
+    /// B3 五项（可控时钟）：进程内条目过期后是墓碑，且写入必须带代号。
+    /// 旧实现里 Sweep 会删掉「执行中且已过期」的条目，于是同键重试重新登记成 First、
+    /// 旧执行迟到的 Complete 还能把新执行的帧冲掉——⑥ 正是这一条。
+    /// ① 执行中过窗口：同键重试 Expired，执行次数恒 1；
+    /// ② 过窗口后迟到 Complete：Expired，且读不到旧帧；
+    /// ③ 过窗口后 Forget：Expired；
+    /// ④ 旧代号写不进新条目：B 写完 FRAME-B，A 用旧代号写 FRAME-A-LATE 必须 no-op；
+    /// ⑤ 分片塞满「未过 retain 的墓碑」：新请求 Unregistered，墓碑仍在，同键仍 Expired。
+    /// </summary>
+    private static Task DedupeExpiryAndGenerationAsync()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        static RequestDeduplicator.Key KeyOf(int requestId) => RequestDeduplicator.Key.OfRequest(
+            uid: 1, connectionId: 1, msgId: MsgIds.AddCoinsReq, requestId: requestId);
+
+        // ① TryBegin → 窗口过期 → 同键 TryBegin = Expired，执行次数恒 1（旧代码会 First 并执行第 2 次）。
+        {
+            var d = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
+            var key = KeyOf(101);
+            int executions = 0;
+            if (d.TryBegin(key, out _, out var first, out _) && first == DedupeOutcome.First) executions++;
+            clock.Advance(TimeSpan.FromSeconds(31));
+            bool started = d.TryBegin(key, out var frame, out var outcome, out _);
+            if (started) executions++;
+            Check("[G1-B3] ① 执行中过窗口：同键重试 Expired，执行次数恒 1",
+                !started && outcome == DedupeOutcome.Expired && frame is null && executions == 1,
+                $"(started={started}, outcome={outcome}, executions={executions})");
+        }
+
+        // ② 过窗口后迟到 Complete(旧帧)：不得复活墓碑，也不得把旧帧写回去。
+        {
+            var d = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
+            var key = KeyOf(102);
+            d.TryBegin(key, out _, out _, out var leaseA);
+            clock.Advance(TimeSpan.FromSeconds(31));
+            byte[] stale = "G1-STALE"u8.ToArray();
+            d.Complete(key, leaseA, stale);
+            bool started = d.TryBegin(key, out var frame, out var outcome, out _);
+            Check("[G1-B3] ② 迟到完成不复活墓碑：仍是 Expired，且读不到旧帧 G1-STALE",
+                !started && outcome == DedupeOutcome.Expired
+                && (frame is null || !frame.AsSpan().SequenceEqual(stale)),
+                $"(started={started}, outcome={outcome}, frame={(frame is null ? "null" : Convert.ToHexString(frame))})");
+        }
+
+        // ③ TryBegin → 过窗口 → Forget → 同键 TryBegin = Expired（旧代码会把执行中的墓碑删掉）。
+        {
+            var d = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
+            var key = KeyOf(103);
+            d.TryBegin(key, out _, out _, out var leaseA);
+            clock.Advance(TimeSpan.FromSeconds(31));
+            d.Forget(key, leaseA);
+            bool started = d.TryBegin(key, out _, out var outcome, out _);
+            Check("[G1-B3] ③ 过窗口后的迟到 Forget 不删执行中的墓碑（再发仍是 Expired）",
+                !started && outcome == DedupeOutcome.Expired,
+                $"(started={started}, outcome={outcome})");
+        }
+
+        // ④ 两个执行者的帧打架（⑥）：B 先写 FRAME-B，A 用旧代号迟到写 FRAME-A-LATE，
+        //    同键重放必须还是 FRAME-B。旧代码没有代号，迟到的 A 一定会把 B 冲掉。
+        {
+            var d = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
+            var key = KeyOf(104);
+            d.TryBegin(key, out _, out _, out var leaseA);   // A 登记（旧执行）
+            // 过 window + retain：只有过了这条界，B 才允许重新登记（与 Redis 键 TTL 同界）。
+            clock.Advance(TimeSpan.FromSeconds(31) + RequestDeduplicator.DefaultExpiryRetention);
+            bool bStarted = d.TryBegin(key, out _, out var bOutcome, out var leaseB);   // B 成为新执行者
+            byte[] frameB = "FRAME-B"u8.ToArray();
+            byte[] frameALate = "FRAME-A-LATE"u8.ToArray();
+            if (bStarted && bOutcome == DedupeOutcome.First) d.Complete(key, leaseB, frameB);
+            d.Complete(key, leaseA, frameALate);              // A 用旧代号迟到写入 → 必须 no-op
+            bool replayed = d.TryBegin(key, out var frame, out var outcome, out _);
+            Check("[G1-B3] ④ 旧执行迟到的帧冲不掉新执行的帧（重放仍是 FRAME-B）",
+                bStarted && bOutcome == DedupeOutcome.First && !replayed
+                && outcome == DedupeOutcome.Replay && frame is not null && frame.AsSpan().SequenceEqual(frameB),
+                $"(bStarted={bStarted}, bOutcome={bOutcome}, outcome={outcome}, frame={(frame is null ? "null" : System.Text.Encoding.ASCII.GetString(frame))})");
+        }
+
+        // ⑤ 容量淘汰只许淘汰「now >= expires + retain」的条目；塞满未过 retain 的墓碑时放弃登记。
+        {
+            var d = new RequestDeduplicator(capacity: 2, window: TimeSpan.FromSeconds(30), clock: clock);
+            d.TryBegin(KeyOf(105), out _, out _, out _);
+            d.TryBegin(KeyOf(106), out _, out _, out _);
+            clock.Advance(TimeSpan.FromSeconds(31));   // 两条都过期，但远未过 retain
+            bool started = d.TryBegin(KeyOf(107), out _, out var outcome, out _);
+            Check("[G1-B3] ⑤ 满片全是未过 retain 的墓碑：新请求 Unregistered，墓碑不挤掉",
+                started && outcome == DedupeOutcome.Unregistered && d.Count == 2 && d.Dropped == 1,
+                $"(started={started}, outcome={outcome}, count={d.Count}, dropped={d.Dropped})");
+            bool replayed = d.TryBegin(KeyOf(105), out _, out var tombstone, out _);
+            Check("[G1-B3] ⑤ 放弃登记后墓碑仍在：同键仍是 Expired",
+                !replayed && tombstone == DedupeOutcome.Expired,
+                $"(replayed={replayed}, outcome={tombstone})");
+        }
+
+        return Task.CompletedTask;
     }
 }

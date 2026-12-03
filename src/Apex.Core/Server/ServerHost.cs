@@ -1610,8 +1610,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
         public PlayerDedupeKey Player { get; }
         public string Lease { get; }
 
-        public static DedupeHandle ForConnection(in RequestDeduplicator.Key key) =>
-            new(false, key, default, string.Empty);
+        public static DedupeHandle ForConnection(in RequestDeduplicator.Key key, string? lease) =>
+            new(false, key, default, lease ?? string.Empty);
 
         public static DedupeHandle ForPlayer(in PlayerDedupeKey key, string lease) =>
             new(true, default, key, lease);
@@ -1631,8 +1631,8 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             return;
         }
 
-        if (frame is null) _dedupe!.CompleteWithoutReply(handle.Local);
-        else _dedupe!.Complete(handle.Local, frame);
+        if (frame is null) _dedupe!.CompleteWithoutReply(handle.Local, handle.Lease);
+        else _dedupe!.Complete(handle.Local, handle.Lease, frame);
     }
 
     /// <summary>释放登记，让同一个键可以重新开始（执行失败、没执行到的情况）。</summary>
@@ -1644,7 +1644,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
             return;
         }
 
-        _dedupe!.Forget(handle.Local);
+        _dedupe!.Forget(handle.Local, handle.Lease);
     }
 
     /// <summary>
@@ -1981,7 +1981,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 {
                     var key = RequestDeduplicator.Key.OfRequest(
                         session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
-                    if (!_dedupe.TryBegin(key, out var cachedFrame, out var outcome))
+                    if (!_dedupe.TryBegin(key, out var cachedFrame, out var outcome, out var lease))
                     {
                         // 窗口外的同键重发（D1）：不回放旧结果、也不重新执行，回可重试错误。
                         if (outcome == DedupeOutcome.Expired)
@@ -2004,7 +2004,7 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                                 .ConfigureAwait(false);
                         return;
                     }
-                    dedupeKey = DedupeHandle.ForConnection(key);
+                    dedupeKey = DedupeHandle.ForConnection(key, lease);
                 }
             }
 

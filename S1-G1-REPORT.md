@@ -86,10 +86,21 @@ shed 是唯一「从未执行过也可能被要求换键」的情形，所以它
 对一次执行耗时 `d` 的请求，从**首次登记**算则是 `d + DedupeTtl + DedupeExpiryRetention`）。
 实现方式是「活期到点不删键，只 `HDEL frame`，键的 TTL 走到 `ttl + retain`」，**不是**「到期删键再补一个墓碑键」。
 
-单机那条路（`RequestDeduplicator`）**没有**这个时间界：已完成且过期的条目过期后仍留在分片里当证据
-（`src/Apex.Core/Sessions/RequestDeduplicator.cs:381-393` 的 `Sweep` 明确「留着」），直到分片满、被
-「最旧的已完成条目」淘汰。所以单机的拒绝期是**容量界**（分片满就淘汰最旧），不是时间界。
-两者不写成同一个保证。
+单机那条路（`RequestDeduplicator`）用**同一个时间界**：`Entry.ExpiresAtTicks`（注册/完成时 `now + window`）
+加 `RequestDeduplicator.DefaultExpiryRetention`（默认 10 分钟）；`RedisOptions.DedupeExpiryRetention` 直接引用
+这同一个常量（`src/Apex.Core/Sessions/RequestDeduplicator.cs:77` 与 `src/Apex.Persistence.Redis/RedisOptions.cs:48`，
+两处必须一起改），与 Redis 的 `PEXPIRE(ttl + retain)` 是同一条界。
+
+- **in-flight 过期**：执行中过了窗口（`ExpiresAtTicks <= now`）不删条目，条目变墓碑（`Frame == null` 也照样保留），
+  查表命中直接 `Expired`；`Sweep` 只在 `now >= ExpiresAtTicks + retain` 时才回收/允许重新登记
+  （`RequestDeduplicator.cs:438-450`），与 Redis `PEXPIRE(ttl + retain)` 同界。
+- **迟到完成/迟到释放**：`Complete` / `CompleteWithoutReply` / `Forget` 都带 `TryBegin` 产出的代号（lease）；
+  代号不符或条目已过期一律 no-op——不复活墓碑、不删墓碑、不改帧（`RequestDeduplicator.cs:325-402`）。
+  代号由 `TryBegin` 登记时生成并经 `DedupeHandle` 传到三个写入口，调用方不能自己拼。
+
+单机的容量淘汰也只挑**真过期**（`now >= ExpiresAtTicks + retain`）的条目；一个都挑不出来就放弃登记
+（`Unregistered` + `ShardDropped` + 每分片一条 stderr），绝不挤掉未过 retain 的墓碑或活条目。
+所以单机与 Redis 在「窗口 + retain」这条界上现在是同一个保证；差别只剩存储介质，不是语义。
 
 **完成发生在窗口过期之后**（`RedisCrossNodeStores.cs:95-99` 的 `CompleteScript`）：
 
@@ -300,7 +311,6 @@ $ git status --short   → （空）
 ```
 
 ### 3.6 第二轮红证据：迟到完成 / 迟到释放 / 跨节点计数
-
 三条都是把守卫本身删掉，用同一个 build 跑用例（因此红的就是那条用例，不是别的东西）。
 
 **① 迟到 `Complete` 复活墓碑**（删 `RedisCrossNodeStores.cs:96-97` 的 `expires` 守卫）
@@ -366,6 +376,53 @@ if (slot.ExpiredOutcome)
 单次、可验证：`[111]`（`FakeDedupe`，走共享表路径）读到 1；`ExpiredIdemTokenIsRejectedAsync`（进程内路径）
 仍只由 `RequestDeduplicator` 记一次。没有新增接口成员、没有改公开 API。若宁可给 `IPlayerDedupeStore`
 加一个 `CountsExpiredInternally` 之类的标志，那是更干净但更大的改动——本刀不做。
+
+### 3.7 第三轮红证据：单机表的 ⑤ 项不符（代号 / 在飞墓碑 / 淘汰界）
+
+五条用例在新文件 `tests/Apex.SelfTest/SelfTestDedupeShards.cs` 的 `DedupeExpiryAndGenerationAsync` 里，
+全部用 `ManualClock` 控时；先对着旧实现跑红（`--dedupe-shards-only`，exit=1，6 条 FAIL）：
+
+```text
+[旧实现] dotnet run --project samples/Server.Host -c Release --no-build -- --dedupe-shards-only
+  FAIL [G1-B3] ① 执行中过窗口：同键重试 Expired，执行次数恒 1 (started=True, outcome=First, executions=2)
+  FAIL [G1-B3] ② 迟到完成不复活墓碑：仍是 Expired，且读不到旧帧 G1-STALE (started=False, outcome=Replay, frame=47312D5354414C45)
+  FAIL [G1-B3] ③ 过窗口后的迟到 Forget 不删执行中的墓碑（再发仍是 Expired） (started=True, outcome=First)
+  FAIL [G1-B3] ④ 旧执行迟到的帧冲不掉新执行的帧（重放仍是 FRAME-B） (bStarted=True, bOutcome=First, outcome=Replay, frame=FRAME-A-LATE)
+  FAIL [G1-B3] ⑤ 满片全是未过 retain 的墓碑：新请求 Unregistered，墓碑不挤掉 (started=True, outcome=First, count=1, dropped=0)
+  FAIL [G1-B3] ⑤ 放弃登记后墓碑仍在：同键仍是 Expired (replayed=True, outcome=First)
+→ 33 PASS, 6 FAIL, exit=1
+```
+
+① 的 `executions=2` 就是双扣本身：旧 `Sweep` 把「执行中且已过窗口」的条目当垃圾删掉，同键重发于是变回 `First`。
+
+**⑥ 的原文（④）**：B 先写 `FRAME-B`，A 再用**旧执行的代号**写 `FRAME-A-LATE`。旧实现没有代号，
+`Complete(key, frame)` 谁都能写，于是 A 的迟到帧把 B 的新帧冲掉：
+
+```text
+FAIL [G1-B3] ④ 旧执行迟到的帧冲不掉新执行的帧（重放仍是 FRAME-B）
+     (bStarted=True, bOutcome=First, outcome=Replay, frame=FRAME-A-LATE)
+```
+
+`frame=FRAME-A-LATE` 是重放读到的内容——新的执行结果已经被旧的执行者覆盖。修法是让 `TryBegin` 给每次登记
+生成一个 GUID 代号，经 `DedupeHandle` 送到 `Complete`/`CompleteWithoutReply`/`Forget`；三个入口在
+`RequestDeduplicator.cs:325-402` 先查「是否已过期」再查「代号是否相符」，任一不符直接 `return`：
+不写帧、不续期、不删墓碑。所以旧代号写不回新条目，迟到完成也不会复活墓碑。
+
+红→绿（同一个 build 口径，`--dedupe-shards-only`）：
+
+```text
+  PASS [G1-B3] ① 执行中过窗口：同键重试 Expired，执行次数恒 1
+  PASS [G1-B3] ② 迟到完成不复活墓碑：仍是 Expired，且读不到旧帧 G1-STALE
+  PASS [G1-B3] ③ 过窗口后的迟到 Forget 不删执行中的墓碑（再发仍是 Expired）
+  PASS [G1-B3] ④ 旧执行迟到的帧冲不掉新执行的帧（重放仍是 FRAME-B）
+  PASS [G1-B3] ⑤ 满片全是未过 retain 的墓碑：新请求 Unregistered，墓碑不挤掉
+  PASS [G1-B3] ⑤ 放弃登记后墓碑仍在：同键仍是 Expired
+→ 39 PASS, 0 FAIL, exit=0
+```
+
+⑤ 的代价是显式的：满片 + 全是未过 retain 的墓碑时，新请求照常执行但**不进表**（`Unregistered` / `ShardDropped`
+上升，stderr 每个分片一行）——用可观测的保护降级换「不挤掉墓碑、不双扣」。高负载 + 小 `shardCapacity`
+会更容易触发，这是取舍，不是 bug。
 
 ---
 
@@ -480,19 +537,19 @@ if (slot.ExpiredOutcome)
 $ APEX_WAIT_MS=60000 bash scripts/verify.sh
 === 契约校验通过 ===
 === 架构检查通过（10 项 / 271 个源文件） ===
-[tcp] 断言 expected=1451 actual=1451（失败 0 条）
-[ws]  断言 expected=1451 actual=1451（失败 0 条）
-[kcp] 断言 expected=1451 actual=1451（失败 0 条）
+[tcp] 断言 expected=1457 actual=1457（失败 0 条）
+[ws]  断言 expected=1457 actual=1457（失败 0 条）
+[kcp] 断言 expected=1457 actual=1457（失败 0 条）
 == 全部通过 ==   （exit=0）
 
 $ dotnet run --project samples/Server.Host -- --ask-outcome-only   → 16 PASS
-$ dotnet run … -- --dedupe-shards-only        → 33 PASS
+$ dotnet run … -- --dedupe-shards-only        → 39 PASS
 $ dotnet run … -- --cross-node-stores-only    → 14 PASS
 $ dotnet run … -- --redis-probe 127.0.0.1:6379 → 32 PASS
 $ dotnet build Apex.sln -c Release                                  → 0 Warning(s) 0 Error(s)
 ```
 
-`expected-assertions.txt` 三条传输 1432 → 1445（+13，G1 的过线证据/满表读数/Redis 墓碑）→ 1448（+3，G1-4 的 dedupeExpired 三出口）→ 1451（+3，G1-6 的迟到完成/迟到释放与跨节点入账）；1395 初值口径标成历史并写明每一刀的增量，原因写在行尾与 commit message 里。
+`expected-assertions.txt` 三条传输 1432 → 1445（+13，G1 的过线证据/满表读数/Redis 墓碑）→ 1448（+3，G1-4 的 dedupeExpired 三出口）→ 1451（+3，G1-6 的迟到完成/迟到释放与跨节点入账）→ 1457（+6，G1-B3 的代号/在飞墓碑/淘汰界五条用例）；1395 初值口径标成历史并写明每一刀的增量，原因写在行尾与 commit message 里。
 
 > 本机实测时 load average 在 118–167（多 agent 并行）。默认 3000ms 等待会假红（`FAIL [56] 8 条连接同时登录全部成功 (7/8)`，甚至首条登录就 `等待「G2C_LoginResponse」超时（3000ms）`），所以门禁用 `APEX_WAIT_MS=60000 bash scripts/verify.sh` 跑；这是机器负载，不是代码。
 
@@ -536,7 +593,7 @@ APEX_WAIT_MS=60000 dotnet run --project samples/Server.Host -c Release --no-buil
 ### 6.3 其余门禁与点到点的窗口外用例
 
 ```bash
-bash scripts/verify.sh                                         # 9 步全绿（含三传输 1445）
+bash scripts/verify.sh                                         # 9 步全绿（含三传输 1457）
 dotnet run --project samples/Server.Host -- --ask-outcome-only # 16 条
 dotnet run --project samples/Server.Host -- --dedupe-shards-only
 dotnet run --project samples/Server.Host -- --redis-probe 127.0.0.1:6379   # 需要本地 Redis
@@ -560,6 +617,9 @@ dotnet run --project samples/Server.Host -- --redis-probe 127.0.0.1:6379   # 需
   没有在真实 Redis 上做过容量压测，也没有评估 AOF 写放大。
 - **满表放弃登记这条路的语义**（请求照常执行、只是没有重放保护）本次没动，也没在故障场景里测。
   它和 D1 是两件事：`Dropped` 意味着「重发会再执行」，这本质上是一个已知的、可观测的让步。
+  高负载 + 小 `shardCapacity` 时 `Unregistered` / `ShardDropped` 必然上升：这是「用可观测的保护降级换不双扣」
+  的显式取舍——容量淘汰现在只允许挑真过期（`now >= ExpiresAtTicks + retain`）的条目，挑不出来就放弃登记，
+  绝不挤掉未过 retain 的墓碑或活条目。
 - **`Expired` 计数与非 0 的告警**：读数有了，但没有接告警阈值（多少算异常需要线上数据）。
 
 ### 7.2 客户端契约（本刀不实现）
