@@ -141,6 +141,8 @@ internal static class Program
             return await OnlyAsync(SelfTestSuite.DeadlinesOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--notice-only") >= 0)
             return await OnlyAsync(SelfTestSuite.NoticeOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--dedupe-shards-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.DedupeShardsOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--write-failures-only") >= 0)
             return await OnlyAsync(SelfTestSuite.WriteFailuresOnlyAsync).ConfigureAwait(false);
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出

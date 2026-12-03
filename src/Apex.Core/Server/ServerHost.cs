@@ -1946,6 +1946,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
 
                     if (!slot.IsFirst)
                     {
+                        // 窗口外的同键重发（D1）：不重放、也不重新执行。重放会回一份可能
+                        // 早已被后续请求改过的结果，重新执行则是双扣；两种都比「让客户端
+                        // 换个幂等键重来」糟。计数在去重表里（Expired），这里只负责说出来。
+                        if (slot.ExpiredOutcome)
+                        {
+                            Notify(
+                                $"uid={session.UserId} msg={inbound.MsgId} 的幂等键 {inbound.IdemToken} 已出窗口，拒绝重发（请用新幂等键重试）");
+                            if ((flags & FrameFlags.RpcRequest) != 0)
+                                await session.ReplyErrorAsync(
+                                    inbound.RequestId, ErrorCodes.Unavailable,
+                                    "这次操作已经出了幂等窗口，不能再重发；请用新的幂等键重试")
+                                    .ConfigureAwait(false);
+                            return;
+                        }
+
                         // 与进程内那条路径同一套语义：已完成就重放，执行中就什么都不发。
                         if (slot.Frame is { Length: > 0 })
                             await session.SendEncodedAsync(RewriteRequestId(slot.Frame, inbound.RequestId))
@@ -1959,8 +1974,21 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                 {
                     var key = RequestDeduplicator.Key.OfRequest(
                         session.UserId, session.Id, inbound.MsgId, inbound.RequestId);
-                    if (!_dedupe.TryBegin(key, out var cachedFrame))
+                    if (!_dedupe.TryBegin(key, out var cachedFrame, out var outcome))
                     {
+                        // 窗口外的同键重发（D1）：不回放旧结果、也不重新执行，回可重试错误。
+                        if (outcome == DedupeOutcome.Expired)
+                        {
+                            Notify(
+                                $"连接 {session.Id} 的 uid={session.UserId} msg={inbound.MsgId} req={inbound.RequestId} 已出幂等窗口，拒绝重发");
+                            if ((flags & FrameFlags.RpcRequest) != 0)
+                                await session.ReplyErrorAsync(
+                                    inbound.RequestId, ErrorCodes.Unavailable,
+                                    "这次操作已经出了幂等窗口，不能再重发；请重新发起一次请求")
+                                    .ConfigureAwait(false);
+                            return;
+                        }
+
                         // 重放：把第一次的响应再发一遍；还在执行时什么都不发，
                         // 因为那次的响应会带回同一个 RequestId。
                         // 空数组 = Notify 那次已完成、无事可回（见 CompleteWithoutReply）。

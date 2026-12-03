@@ -4,6 +4,26 @@ using Apex.Time;
 namespace Apex.Sessions;
 
 /// <summary>
+/// 一次登记的结果。调用方必须分得开这几种，它们该做的事完全不同：
+/// <list type="bullet">
+/// <item><see cref="First"/>：第一次见到，去执行，结束后 <c>Complete</c>。</item>
+/// <item><see cref="Replay"/>：已完成过，把缓存的响应原样发回去。</item>
+/// <item><see cref="InFlight"/>：同一条请求正在执行，什么都不发（那次的响应会带回同一个请求号）。</item>
+/// <item><see cref="Expired"/>：**见过，但已经出了幂等窗口**。按 D1 的决定不做「照旧执行」，
+/// 而是回一个可重试的错误——重新执行才是双扣，而客户端拿不到响应就会重试。</item>
+/// <item><see cref="Unregistered"/>：表满（全是在执行中的条目），这一次没有重放保护，但照常执行。</item>
+/// </list>
+/// </summary>
+public enum DedupeOutcome
+{
+    First,
+    Replay,
+    InFlight,
+    Expired,
+    Unregistered,
+}
+
+/// <summary>
 /// RPC 请求去重：同一请求只执行一次，重放直接回第一次的响应帧。
 ///
 /// 为什么需要它：客户端超时重发是最常见的重放来源——它并不恶意，只是没收到响应。
@@ -21,22 +41,38 @@ namespace Apex.Sessions;
 /// 属于 handler 自己的幂等键。
 ///
 /// <para>
+/// <b>按分片存放。</b>整张表是一个全局字典时，一条连接（或一个刷单脚本）灌满的条目会把
+/// 别人的条目挤出去——被挤掉的恰好是「还没过窗口的重放保护」，而它被挤掉时没有任何痕迹。
+/// 所以按键分到 <see cref="ShardCount"/> 个分片里，每个分片各自有容量、各自计数：
+/// 一个分片满只伤到映射到它的那些连接，<see cref="FullShardCount"/> 与
+/// <see cref="ShardDropped"/> 让「某一片满了」变成可看见的数字（第一次满时还会打一行 stderr，
+/// 每个分片只打一次，不会刷日志）。
+/// </para>
+///
+/// <para>
 /// 容量是硬上限，而这张表**本身就是幂等保护的唯一载体**：一旦它没能记住某条请求，
-/// 那个请求就真的会再执行一次。所以它有两种「静默失效」必须能被数出来，否则运维
+/// 那个请求就真的会再执行一次。所以它有三种「静默失效」必须能被数出来，否则运维
 /// 只会看到「偶发双扣」而查不到原因：
 /// <list type="bullet">
-/// <item><see cref="Evicted"/>：表满时挤掉了一条**已完成**的响应。请求照常执行、也能重放，
+/// <item><see cref="Evicted"/>：分片满时挤掉了一条**已完成**的响应。请求照常执行、也能重放，
 /// 但配置的窗口（默认 2 分钟）实际被压缩成「最近 <see cref="Capacity"/> 条」——
 /// 高吞吐下这才是常态，它才真正决定「多久之内的重发还能被认出来」。</item>
-/// <item><see cref="Dropped"/>：表里全是在执行的请求，新请求放弃登记。这一条更严重：
-/// 它意味着并发的在飞请求已经超过 <see cref="Capacity"/>，那些请求完全没有重放保护。</item>
+/// <item><see cref="Dropped"/>：分片里全是在执行的请求，新请求放弃登记。这一条更严重：
+/// 它意味着并发的在飞请求已经超过该分片的容量，那些请求完全没有重放保护。</item>
+/// <item><see cref="Expired"/>：窗口外的同键重发（D1 之后它不再是「重新执行」，而是被拒）。</item>
 /// </list>
-/// 两个数都累积、不归零，对应 <see cref="ApexTelemetry.DedupeEvicted"/> / 
-/// <see cref="ApexTelemetry.DedupeDropped"/>。
+/// 三个数都累积、不归零，对应 <see cref="ApexTelemetry.DedupeEvicted"/> /
+/// <see cref="ApexTelemetry.DedupeDropped"/> / <see cref="ApexTelemetry.DedupeExpired"/>。
 /// </para>
 /// </summary>
 public sealed class RequestDeduplicator
 {
+    /// <summary>分片数上限。再多也只是把锁分得更细，代价（字典数量、聚合读取）开始盖过收益。</summary>
+    public const int MaxShards = 16;
+
+    /// <summary>每个分片至少按这么多条算，否则容量小的表（测试里的 2、8）会被切成无数个一条装的分片。</summary>
+    private const int MinCapacityPerShard = 64;
+
     /// <summary>
     /// 去重键。两套字段用零值区分，不要混用：
     /// <see cref="ConnectionId"/> 非零 = 连接内去重（<see cref="OfRequest"/>）；
@@ -64,13 +100,10 @@ public sealed class RequestDeduplicator
     }
 
     private readonly int _capacity;
+    private readonly int _shardCapacity;
     private readonly TimeSpan _window;
     private readonly IClock _clock;
-    private readonly Dictionary<Key, Entry> _entries = new();
-    private readonly Queue<Key> _order = new();
-    private readonly object _gate = new();
-    private long _evicted;
-    private long _dropped;
+    private readonly Shard[] _shards;
 
     private sealed class Entry
     {
@@ -78,9 +111,21 @@ public sealed class RequestDeduplicator
         public long ExpiresAtTicks;
     }
 
+    /// <summary>一个分片：自己的表、自己的淘汰队列、自己的锁与计数。分片之间不共享任何可变状态。</summary>
+    private sealed class Shard
+    {
+        public readonly Dictionary<Key, Entry> Entries = new();
+        public readonly Queue<Key> Order = new();
+        public readonly object Gate = new();
+        public long Evicted;
+        public long Dropped;
+        public long Expired;
+        public bool ReportedFull;
+    }
+
     /// <param name="capacity">最多记多少条，是硬上限；超出后淘汰最旧的（重放窗口有限，不追求全历史）。
     /// 表里全是执行中的条目时不再腾位，而是让新请求放弃登记——执行中的条目不删。</param>
-    /// <param name="window">同一条请求多久内算重放。</param>
+    /// <param name="window">同一条请求多久内算重放。过了窗口的同键重发按 D1 拒绝，不重新执行。</param>
     /// <param name="clock">时间源；不传用进程时钟。窗口到期与「过了多久」都从这里读。</param>
     public RequestDeduplicator(int capacity = 8192, TimeSpan? window = null, IClock? clock = null)
     {
@@ -89,106 +134,162 @@ public sealed class RequestDeduplicator
         _window = window ?? TimeSpan.FromMinutes(2);
         _clock = clock ?? SystemClock.Instance;
         if (_window <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(window), "窗口必须为正数");
+
+        // 容量小到切开就没意义时退化成单分片：测试里的 capacity=2 不该被切成两片各一条。
+        var shards = Math.Clamp(capacity / MinCapacityPerShard, 1, MaxShards);
+        _shards = new Shard[shards];
+        for (int i = 0; i < shards; i++) _shards[i] = new Shard();
+        // 上取整：配置 1000、16 片时每片 63 条，总量 1008 ≥ 1000，不会比配置更小。
+        _shardCapacity = (capacity + shards - 1) / shards;
     }
 
-    public int Count
-    {
-        get { lock (_gate) return _entries.Count; }
-    }
+    /// <summary>实际用到的分片数。1 = 容量太小、没有分片。</summary>
+    public int ShardCount => _shards.Length;
 
-    /// <summary>硬上限。<see cref="Evicted"/> / <see cref="Dropped"/> 是否算异常，要对着它看。</summary>
+    /// <summary>配置的总容量。<see cref="Evicted"/> / <see cref="Dropped"/> 是否异常，要对着它看。</summary>
     public int Capacity => _capacity;
 
-    /// <summary>
-    /// 因表满而被挤掉的**已完成**条目数。非 0 不代表出错，而是代表
-    /// 「重放窗口已从配置的时长退化为最近 <see cref="Capacity"/> 条」——按吞吐换算即可知道
-    /// 现在的有效窗口是多少秒（<c>Capacity / 每秒请求数</c>）。
-    /// </summary>
-    public long Evicted => Interlocked.Read(ref _evicted);
-
-    /// <summary>
-    /// 因表里全是在执行的条目而放弃登记的请求数。**非 0 就是缺陷信号**：
-    /// 这些请求没有任何重放保护，客户端重发会真的再执行一次（经济操作即双扣）。
-    /// 成因只有两个——并发在飞超过 <see cref="Capacity"/>，或者大量 handler 挂住不返回。
-    /// </summary>
-    public long Dropped => Interlocked.Read(ref _dropped);
-
-    /// <summary>
-    /// 登记一次请求。
-    /// 返回 true：第一次见到，调用方去执行并最终 <see cref="Complete"/>。
-    /// 返回 false + <paramref name="cachedFrame"/> 非空：重放，直接把这一帧发回去。
-    /// 返回 false + <paramref name="cachedFrame"/> 为空：同一请求正在执行（另一条连接），
-    /// 静默丢弃——第一次的响应会带回同一个 RequestId。
-    /// </summary>
-    public bool TryBegin(in Key key, out byte[]? cachedFrame)
+    /// <summary>当前条目总数（含已过期、留着当「窗口外重复」证据的那些）。</summary>
+    public int Count
     {
-        // 指标在锁外发：正常路径（不挤、不丢）也要记一次条目数，没有理由让它占着去重表的锁。
-        int evicted;
-        bool dropped;
-        int live;
-        bool firstTime;
-        lock (_gate)
+        get
         {
-            evicted = 0;
-            dropped = false;
-            firstTime = false;
-            Sweep();
-            if (_entries.TryGetValue(key, out var entry))
+            int total = 0;
+            foreach (var shard in _shards) { lock (shard.Gate) total += shard.Entries.Count; }
+            return total;
+        }
+    }
+
+    /// <summary>因分片满而被挤掉的**已完成**条目数。非 0 不代表出错，而是代表
+    /// 「重放窗口已从配置的时长退化为最近 <see cref="Capacity"/> 条」。</summary>
+    public long Evicted
+    {
+        get { long total = 0; foreach (var shard in _shards) total += Interlocked.Read(ref shard.Evicted); return total; }
+    }
+
+    /// <summary>因分片里全是在执行的条目而放弃登记的请求数。**非 0 就是缺陷信号**：
+    /// 这些请求没有任何重放保护，客户端重发会真的再执行一次（经济操作即双扣）。</summary>
+    public long Dropped
+    {
+        get { long total = 0; foreach (var shard in _shards) total += Interlocked.Read(ref shard.Dropped); return total; }
+    }
+
+    /// <summary>窗口外同键重发的次数（被拒绝的那些）。非 0 说明有客户端在拿旧幂等键重试。</summary>
+    public long Expired
+    {
+        get { long total = 0; foreach (var shard in _shards) total += Interlocked.Read(ref shard.Expired); return total; }
+    }
+
+    /// <summary>已经满过（放弃过至少一条登记）的分片数。&gt; 0 时该去看 <see cref="ShardDropped"/> 是哪一片。</summary>
+    public int FullShardCount
+    {
+        get { int total = 0; foreach (var shard in _shards) if (Volatile.Read(ref shard.ReportedFull)) total++; return total; }
+    }
+
+    /// <summary>某条连接落到哪个分片。测试用它挑「同一片」与「另一片」的连接。</summary>
+    public int ShardOfConnection(long connectionId) => IndexOf(Key.OfRequest(0, connectionId, 0, 0));
+
+    /// <summary>某个分片放弃登记的条数。</summary>
+    public long ShardDropped(int shard) => Interlocked.Read(ref _shards[shard].Dropped);
+
+    /// <summary>登记一次请求，只看是否第一次（旧的调用方式，语义不变）。
+    /// 想知道「窗口外重复」这种情形请用三参数版本。</summary>
+    public bool TryBegin(in Key key, out byte[]? cachedFrame)
+        => TryBegin(key, out cachedFrame, out _);
+
+    /// <summary>
+    /// 登记一次请求，并给出 <see cref="DedupeOutcome"/>。
+    /// 返回 true：第一次见到，调用方去执行并最终 <see cref="Complete"/>（<see cref="DedupeOutcome.Unregistered"/> 也返回 true：照常执行）。
+    /// 返回 false：不要执行——看 <paramref name="outcome"/> 决定是重放、静等还是回可重试错误。
+    /// </summary>
+    public bool TryBegin(in Key key, out byte[]? cachedFrame, out DedupeOutcome outcome)
+    {
+        var shard = _shards[IndexOf(key)];
+        var now = _clock.TimestampMs;
+        int evicted = 0;
+        bool dropped = false;
+        bool expired = false;
+        bool firstTime = false;
+        int live;
+        lock (shard.Gate)
+        {
+            Sweep(shard, now);
+            if (shard.Entries.TryGetValue(key, out var entry))
             {
+                live = shard.Entries.Count;
                 cachedFrame = entry.Frame;
-                live = _entries.Count;
+                if (entry.ExpiresAtTicks <= now)
+                {
+                    // D1：窗口外的同键重发既不能重放（结果可能已被后续请求改变），
+                    // 也不能重新执行（那正是双扣）。拒绝，让客户端拿新幂等键重来。
+                    Interlocked.Increment(ref shard.Expired);
+                    expired = true;
+                    cachedFrame = null;
+                }
             }
             else
             {
                 // 先淘汰再登记：这样「表里全在执行中」时被放弃的是新来的这一次，
                 // 而不是某个正在跑的请求。
-                // 超限时淘汰最旧的一条。执行中的条目跳过而不是停下——停一次，
-                // 后面每条新请求都会再停一次，容量限制等于不存在。
-                var attempts = _order.Count;
-                while (_entries.Count >= _capacity && attempts-- > 0 && _order.Count > 0)
+                var attempts = shard.Order.Count;
+                while (shard.Entries.Count >= _shardCapacity && attempts-- > 0 && shard.Order.Count > 0)
                 {
-                    var oldest = _order.Dequeue();
-                    if (!_entries.TryGetValue(oldest, out var e)) continue;
-                    if (e.Frame is null) { _order.Enqueue(oldest); continue; } // 执行中，留到 Complete 之后
-                    _entries.Remove(oldest);
+                    var oldest = shard.Order.Dequeue();
+                    if (!shard.Entries.TryGetValue(oldest, out var e)) continue;
+                    if (e.Frame is null) { shard.Order.Enqueue(oldest); continue; } // 执行中，留到 Complete 之后
+                    shard.Entries.Remove(oldest);
                     evicted++;
                 }
-                if (evicted > 0) Interlocked.Add(ref _evicted, evicted);
+                if (evicted > 0) Interlocked.Add(ref shard.Evicted, evicted);
 
-                // 一轮扫下来表还是满的：里头的全是执行中的条目。
-                // 不能删它们——删了之后同号重试会真的再执行一次（双扣币比少一次重放保护严重得多）；
-                // 也不能就这样登记下去——那样「容量上限」在有慢请求时形同虚设。
+                // 一轮扫下来分片还是满的：里头的全是执行中的条目。
+                // 不能删它们——删了之后同号重试会真的再执行一次；
                 // 所以放弃登记这一次：请求照常执行，只是不进表。
-                if (_entries.Count >= _capacity)
+                if (shard.Entries.Count >= _shardCapacity)
                 {
-                    Interlocked.Increment(ref _dropped);
+                    Interlocked.Increment(ref shard.Dropped);
                     dropped = true;
                     cachedFrame = null;
-                    live = _entries.Count;
+                    live = shard.Entries.Count;
+                    if (!shard.ReportedFull)
+                    {
+                        // 每个分片只报一次：满不是一次性事件，但日志要能定位「哪一片」就够，
+                        // 之后的次数看 ShardDropped。走 stderr 与 TransportEvents 的兜底同一个口径。
+                        shard.ReportedFull = true;
+                        Console.Error.WriteLine(
+                            $"[dedupe] 分片 {IndexOf(key)}/{_shards.Length} 已满（在飞 {live} 条 ≥ {_shardCapacity}），"
+                            + "新请求放弃登记：这些请求没有重放保护，重发会再执行一次");
+                    }
                 }
                 else
                 {
-                    _entries[key] = new Entry { ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds };
-                    _order.Enqueue(key);
+                    shard.Entries[key] = new Entry { ExpiresAtTicks = now + (long)_window.TotalMilliseconds };
+                    shard.Order.Enqueue(key);
                     cachedFrame = null;
                     firstTime = true;
-                    live = _entries.Count;
+                    live = shard.Entries.Count;
                 }
             }
         }
 
+        outcome = expired ? DedupeOutcome.Expired
+            : firstTime ? DedupeOutcome.First
+            : dropped ? DedupeOutcome.Unregistered
+            : cachedFrame is not null ? DedupeOutcome.Replay
+            : DedupeOutcome.InFlight;
+
         // 重放命中不采样：条目数由「登记」这个动作代表，抓重放只会让同一个数字重复 1000 次。
-        if (firstTime || dropped) Emit(evicted, dropped, live);
-        // 放弃登记不是「不执行」：请求照常去跑，只是没进表。所以两种情况都返回 true。
+        if (firstTime || dropped || expired) Emit(evicted, dropped, expired, live);
         return firstTime || dropped;
     }
 
     /// <summary>执行结束，记下响应帧（成功或失败都记：重放应该拿到同一个结果）。</summary>
     public void Complete(in Key key, byte[] frame)
     {
-        lock (_gate)
+        var shard = _shards[IndexOf(key)];
+        lock (shard.Gate)
         {
-            if (!_entries.TryGetValue(key, out var entry)) return;
+            if (!shard.Entries.TryGetValue(key, out var entry)) return;
             entry.Frame = frame;
             entry.ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds;
         }
@@ -205,9 +306,10 @@ public sealed class RequestDeduplicator
     /// </summary>
     public void CompleteWithoutReply(in Key key)
     {
-        lock (_gate)
+        var shard = _shards[IndexOf(key)];
+        lock (shard.Gate)
         {
-            if (!_entries.TryGetValue(key, out var entry)) return;
+            if (!shard.Entries.TryGetValue(key, out var entry)) return;
             entry.Frame = Array.Empty<byte>();
             entry.ExpiresAtTicks = _clock.TimestampMs + (long)_window.TotalMilliseconds;
         }
@@ -218,18 +320,20 @@ public sealed class RequestDeduplicator
     ///
     /// <para>
     /// **跨连接条目（带 IdemToken 的那些）必须留下**：它们的存在就是为了让重连后的重发
-    /// 撞上缓存，清掉等于把 #10 整条功能关掉，而且症状很隐蔽——只在「重连 + 重发」这个
+    /// 撞上缓存，清掉等于把整条功能关掉，而且症状很隐蔽——只在「重连 + 重发」这个
     /// 组合下双扣币。判据靠 <c>Key.ConnectionId == 0</c>，不是靠「是不是这条连接建的」。
+    /// 连接内条目按 <c>ConnectionId</c> 分片，所以只碰一个分片。
     /// </para>
     /// </summary>
     public int ForgetConnection(long connectionId)
     {
-        lock (_gate)
+        var shard = _shards[IndexOf(Key.OfRequest(0, connectionId, 0, 0))];
+        lock (shard.Gate)
         {
-            var doomed = _entries.Keys
+            var doomed = shard.Entries.Keys
                 .Where(k => k.ConnectionId == connectionId && !k.IsPlayerScoped)
                 .ToArray();
-            foreach (var key in doomed) _entries.Remove(key);
+            foreach (var key in doomed) shard.Entries.Remove(key);
             return doomed.Length;
         }
     }
@@ -237,32 +341,57 @@ public sealed class RequestDeduplicator
     /// <summary>执行没能产出响应（比如连接断了），允许对端重试时重新执行。</summary>
     public void Forget(in Key key)
     {
-        lock (_gate) _entries.Remove(key);
+        var shard = _shards[IndexOf(key)];
+        lock (shard.Gate) shard.Entries.Remove(key);
     }
 
     /// <summary>
-    /// 两种失效只在真的发生时发指标：没有监听者时 <c>Add</c>/<c>Record</c> 各是一次空检查，
-    /// 但热路径上不该多付一次锁内的委托调用——正常路径（不挤、不丢）只记一次条目数采样。
+    /// 键落哪个分片：连接内条目按 ConnectionId，玩家级条目按 (uid, token)。
+    /// 同一连接的所有请求必然落在同一片——这正是「一片满只伤一片」的前提。
     /// </summary>
-    private static void Emit(int evicted, bool dropped, int count)
+    private int IndexOf(in Key key)
+    {
+        if (_shards.Length == 1) return 0;
+        var hash = key.IsPlayerScoped
+            ? Mix((ulong)key.Uid ^ ((ulong)key.IdemToken * 0x9E3779B97F4A7C15UL))
+            : Mix((ulong)key.ConnectionId);
+        return (int)(hash % (ulong)_shards.Length);
+    }
+
+    /// <summary>splitmix64 的收尾混合：连接号通常连号，直接取模会让相邻连接全挤进同一片。</summary>
+    private static ulong Mix(ulong x)
+    {
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCDUL;
+        x ^= x >> 33;
+        x *= 0xC4CEB9FE1A85EC53UL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    /// <summary>三种失效只在真的发生时发指标；正常路径（不挤、不丢、不过期）只记一次条目数采样。</summary>
+    private static void Emit(int evicted, bool dropped, bool expired, int count)
     {
         if (evicted > 0) ApexTelemetry.DedupeEvicted.Add(evicted);
         if (dropped) ApexTelemetry.DedupeDropped.Add(1);
+        if (expired) ApexTelemetry.DedupeExpired.Add(1);
         ApexTelemetry.DedupeEntries.Record(count);
     }
 
-    private void Sweep()
+    private void Sweep(Shard shard, long now)
     {
-        var now = _clock.TimestampMs;
-        while (_order.Count > 0)
+        while (shard.Order.Count > 0)
         {
-            var oldest = _order.Peek();
-            if (!_entries.TryGetValue(oldest, out var entry)) { _order.Dequeue(); continue; }
+            var oldest = shard.Order.Peek();
+            if (!shard.Entries.TryGetValue(oldest, out var entry)) { shard.Order.Dequeue(); continue; }
             if (entry.ExpiresAtTicks > now) return;
             // 执行中但已过期：说明那次执行烂掉了（连接断了、handler 永久挂住），
-            // 留着它只会让 Sweep 永久停在这一条上，后面的过期条目再也清不掉。
-            _order.Dequeue();
-            _entries.Remove(oldest);
+            // 留着它只会让 Sweep 永久停在这一条上，后面的条目再也清不掉。
+            if (entry.Frame is null) { shard.Order.Dequeue(); shard.Entries.Remove(oldest); continue; }
+            // 已完成但已过期：**留着**。它是「窗口外重复」的唯一证据——删掉之后再来一次同键请求
+            // 就长得跟第一次一模一样，只能照旧执行（D1 要的恰恰是拒绝）。它占的位子在
+            // 下一次登记时会按「最旧的已完成条目」被淘汰，所以内存不会因为这条改变而无界。
+            return;
         }
     }
 }

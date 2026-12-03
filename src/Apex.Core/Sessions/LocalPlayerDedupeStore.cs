@@ -20,11 +20,15 @@ internal sealed class LocalPlayerDedupeStore : IPlayerDedupeStore
     public ValueTask<DedupeSlot> TryBeginAsync(PlayerDedupeKey key, CancellationToken ct)
     {
         var local = RequestDeduplicator.Key.OfIdemToken(key.Uid, key.MsgId, key.IdemToken);
-        if (_inner.TryBegin(local, out var cachedFrame))
+        if (_inner.TryBegin(local, out var cachedFrame, out var outcome))
             // 进程内表不需要「谁的条目」这个概念：它只有本进程一个写者，租约用一个常量占位。
             return new ValueTask<DedupeSlot>(DedupeSlot.First(string.Empty));
-        return new ValueTask<DedupeSlot>(
-            cachedFrame is null ? DedupeSlot.InFlight : DedupeSlot.Replay(cachedFrame));
+        return new ValueTask<DedupeSlot>(outcome switch
+        {
+            DedupeOutcome.Expired => DedupeSlot.Expired,
+            { } when cachedFrame is not null => DedupeSlot.Replay(cachedFrame),
+            _ => DedupeSlot.InFlight,
+        });
     }
 
     public ValueTask CompleteAsync(

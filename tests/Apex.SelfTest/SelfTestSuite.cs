@@ -138,6 +138,12 @@ public static partial class SelfTestSuite
     public static Task RpcResponseBudgetOnlyAsync() => RpcResponseCountsAgainstByteBudgetAsync();
     public static Task DeadlinesOnlyAsync() => ConnectionDeadlinesAsync();
     public static Task NoticeOnlyAsync() => UnsubscribedNoticeIsNotSilentAsync();
+
+    public static async Task DedupeShardsOnlyAsync()
+    {
+        await DedupeShardsAsync();
+        await ExpiredIdemTokenIsRejectedAsync();
+    }
     public static Task WriteFailuresOnlyAsync() => WriteFailuresAreCountedAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
@@ -729,6 +735,8 @@ public static partial class SelfTestSuite
         await StateKeyIsContractAsync().ConfigureAwait(false);
 
         await TopologyIsCompileTimeAsync().ConfigureAwait(false);
+        await DedupeShardsAsync().ConfigureAwait(false);
+        await ExpiredIdemTokenIsRejectedAsync().ConfigureAwait(false);
 
         // ── [26] 时钟注入：窗口、宽限、空闲都从同一个 IClock 读，时间可整段推进 ──
         {
@@ -743,8 +751,12 @@ public static partial class SelfTestSuite
                 !dedupe.TryBegin(dupKey, out var cached) && cached is { Length: 1 },
                 $"(cached={(cached is null ? "null" : cached.Length.ToString())})");
             clock.Advance(TimeSpan.FromSeconds(31));
-            Check("[26] 窗口过期后重新执行",
-                dedupe.TryBegin(dupKey, out var afterWindow) && afterWindow is null);
+            // D1（S0-6）：窗口外的同键重发既不能重放（结果可能已被后续请求改过），
+            // 也不能重新执行（那正是双扣）——拒绝，让客户端换个幂等键重来。
+            Check("[26] 窗口过期后同键重发被拒（D1：不重新执行）",
+                !dedupe.TryBegin(dupKey, out var afterWindow, out var windowOutcome)
+                && windowOutcome == DedupeOutcome.Expired && afterWindow is null,
+                $"(outcome={windowOutcome})");
 
             // ①' 容量是硬上限：表里全在执行中时，放弃登记新请求而不是顶掉执行中的条目。
             // 顶掉执行中的条目 = 同号重试会真的再执行一次，双扣币比少一次重放保护严重得多。
