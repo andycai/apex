@@ -1948,9 +1948,16 @@ public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthe
                     {
                         // 窗口外的同键重发（D1）：不重放、也不重新执行。重放会回一份可能
                         // 早已被后续请求改过的结果，重新执行则是双扣；两种都比「让客户端
-                        // 换个幂等键重来」糟。计数在去重表里（Expired），这里只负责说出来。
+                        // 换个幂等键重来」糟。计数分两条路：进程内表在它的 TryBegin 过期分支里
+                        // 已经记过一次（LocalPlayerDedupeStore 只是包了它），共享表却不归
+                        // 本进程管、自己不记，所以这里给共享表记；否则跨节点部署上
+                        // dedupeExpired 恒 0。这里只负责把结果说出来。
                         if (slot.ExpiredOutcome)
                         {
+                            // 共享表那条路（Redis）在 Lua 里只返回状态码，不碰本进程指标；
+                            // 进程内那条路已经在 RequestDeduplicator.Emit 里记过，再记就双计。
+                            if (_playerDedupe is not LocalPlayerDedupeStore)
+                                ApexTelemetry.DedupeExpired.Add(1);
                             Notify(
                                 $"uid={session.UserId} msg={inbound.MsgId} 的幂等键 {inbound.IdemToken} 已出窗口，拒绝重发（请用新幂等键重试）");
                             if ((flags & FrameFlags.RpcRequest) != 0)

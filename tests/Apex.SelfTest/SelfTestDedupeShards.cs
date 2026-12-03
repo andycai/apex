@@ -82,6 +82,22 @@ public static partial class SelfTestSuite
         CheckEq("[S0-6] 窗口外拒绝有独立计数", dedupe.Expired, 1L);
         CheckEq("[S0-6] 窗口外拒绝不算「放弃登记」", dedupe.Dropped, 0L);
 
+        // 迟到的释放：ServerHost 有三处 ForgetDedupeAsync（在途满了 shed、handler 回了错误帧、
+        // handler 抛非 OutcomeUnknown 异常），都带着原租约。若它们能删掉过期条目，
+        // 同一个令牌立刻变回「第一次见」——下一次重发就会再执行一次（双扣）。
+        dedupe.Forget(key);
+        Check("[S0-6] 窗口外的迟到 Forget 不删墓碑（再发仍是 Expired，不是 First）",
+            !dedupe.TryBegin(key, out _, out var afterForgetOutcome)
+            && afterForgetOutcome == DedupeOutcome.Expired,
+            $"(outcome={afterForgetOutcome})");
+        var inWindow = RequestDeduplicator.Key.OfRequest(
+            uid: 1, connectionId: 2, msgId: MsgIds.AddCoinsReq, requestId: 10);
+        dedupe.TryBegin(inWindow, out _, out _);
+        dedupe.Forget(inWindow);
+        Check("[S0-6] 窗口内的 Forget 照旧释放（只拦窗口外那一段）",
+            dedupe.TryBegin(inWindow, out _, out var inWindowOutcome)
+            && inWindowOutcome == DedupeOutcome.First, $"(outcome={inWindowOutcome})");
+
         // ── ③ 满表放弃登记：次数可读（ShardDropped / FullShardCount），日志每个分片一行原文 ──
         var log = new StringWriter();
         var previousError = Console.Error;

@@ -104,6 +104,10 @@ public static partial class SelfTestSuite
 
             store.ExpireAll();
 
+            // 读数从 MetricsCollector 的口子读（不是内部字段、也不是去 Redis 数键）：
+            // B1 的缺口就是「跨节点 Expired 不入账」，只有这个口子能看见它。
+            using var metrics = new Apex.Diagnostics.MetricsCollector();
+
             using var b = new FrameClient(hostB.Port);
             await LoginAsync(b).ConfigureAwait(false);
             await b.SendAsync(MakeProtoWithToken(MsgIds.AddCoinsReq, 12, new AddCoinsReq { Delta = 1 }, 999))
@@ -120,6 +124,8 @@ public static partial class SelfTestSuite
             Check("[111] 拒绝这件事有 Notice（运维看得见是哪台、哪个键）",
                 notices.Any(n => n.Contains("已出窗口", StringComparison.Ordinal)),
                 $"({string.Join(" | ", notices)})");
+            CheckEq("[111] 跨节点窗口外拒绝在读数出口 dedupeExpired 记了 1 次",
+                metrics.Snapshot().DedupeExpired, 1);
         }
         finally
         {

@@ -47,6 +47,7 @@ public static class RedisProbe
         try
         {
             await DedupeAsync(stores, options, ct).ConfigureAwait(false);
+            await DedupeLateCompletionAsync(stores, options, ct).ConfigureAwait(false);
             await BindingsAsync(stores, options, ct).ConfigureAwait(false);
             await QuotasAsync(stores, options, ct).ConfigureAwait(false);
         }
@@ -140,6 +141,56 @@ public static class RedisProbe
         var gone = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
         SelfTestSuite.Check("墓碑也过期后才允许重新登记（边界=窗口+保留期）", gone.IsFirst,
             $"(retention={options.DedupeExpiryRetention.TotalMilliseconds:F0}ms)");
+    }
+
+    private static async Task DedupeLateCompletionAsync(
+        RedisCrossNodeStores stores, RedisOptions options, CancellationToken ct)
+    {
+        // 迟到的完成：handler 跑过了整个窗口才回来。旧脚本只验 lease，于是会把墓碑
+        // 改写成 done + 新帧并续期——客户端刚被告知「换键」，旧令牌又变成可重放的。
+        // 标记串是 ASCII 的 4 个字符：如果它被写回去，下面的断言能把它找出来。
+        var marker = new byte[] { 0x47, 0x31, 0x2D, 0x53, 0x54, 0x41, 0x4C, 0x45 }; // "G1-STALE"
+        var key = new PlayerDedupeKey(9001, 1003, 777001);
+
+        var beginA = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("迟到完成：窗口内 Begin A 是 First", beginA.IsFirst);
+
+        // 窗口内完成一次（带旧帧），让条目进入「已完成」形态，跟真实的重放路径一致。
+        await stores.Dedupe.CompleteAsync(key, beginA.Lease!, marker, ct).ConfigureAwait(false);
+        await Task.Delay(options.DedupeTtl + TimeSpan.FromMilliseconds(400), ct).ConfigureAwait(false);
+
+        var beginB = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("迟到完成：过窗口后 Begin B 是 Expired", beginB.ExpiredOutcome && !beginB.IsFirst,
+            $"(first={beginB.IsFirst}, expired={beginB.ExpiredOutcome})");
+
+        // 原持有者的 lease 依然对得上——这正是旧脚本会写回去的场景。
+        await stores.Dedupe.CompleteAsync(key, beginA.Lease!, marker, ct).ConfigureAwait(false);
+
+        var beginC = await stores.Dedupe.TryBeginAsync(key, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("迟到完成不复活墓碑：再 Begin 仍是 Expired，不是 Replay",
+            beginC.ExpiredOutcome && !beginC.IsFirst,
+            $"(first={beginC.IsFirst}, expired={beginC.ExpiredOutcome})");
+        SelfTestSuite.Check("迟到完成没有把旧帧写回去（读不到旧帧的标记串）",
+            beginC.Frame is null || !beginC.Frame.AsSpan().SequenceEqual(marker),
+            $"(frame={(beginC.Frame is null ? "null" : Convert.ToHexString(beginC.Frame))})");
+
+        // 迟到的失败（Forget）：ServerHost 有三处会 ForgeDedupeAsync——在途满了 shed、
+        // handler 回了错误帧、handler 抛非 ActorOutcomeUnknown 异常。它们都带着原 lease，
+        // 所以 lease 守卫拦不住；只有 expires 守卫能拦住「窗口外删墓碑」。
+        var forgetKey = new PlayerDedupeKey(9001, 1004, 777002);
+        var forgetA = await stores.Dedupe.TryBeginAsync(forgetKey, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("迟到释放：窗口内 Begin A 是 First", forgetA.IsFirst);
+        await Task.Delay(options.DedupeTtl + TimeSpan.FromMilliseconds(400), ct).ConfigureAwait(false);
+
+        var forgetB = await stores.Dedupe.TryBeginAsync(forgetKey, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("迟到释放：过窗口后 Begin B 是 Expired", forgetB.ExpiredOutcome && !forgetB.IsFirst);
+
+        await stores.Dedupe.ForgetAsync(forgetKey, forgetA.Lease!, ct).ConfigureAwait(false);
+
+        var forgetC = await stores.Dedupe.TryBeginAsync(forgetKey, ct).ConfigureAwait(false);
+        SelfTestSuite.Check("迟到的 Forget 不删墓碑：再 Begin 仍是 Expired，不是 First",
+            forgetC.ExpiredOutcome && !forgetC.IsFirst,
+            $"(first={forgetC.IsFirst}, expired={forgetC.ExpiredOutcome})");
     }
 
     private static async Task BindingsAsync(RedisCrossNodeStores stores, RedisOptions options, CancellationToken ct)

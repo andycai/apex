@@ -342,7 +342,17 @@ public sealed class RequestDeduplicator
     public void Forget(in Key key)
     {
         var shard = _shards[IndexOf(key)];
-        lock (shard.Gate) shard.Entries.Remove(key);
+        long now = _clock.TimestampMs;
+        lock (shard.Gate)
+        {
+            if (!shard.Entries.TryGetValue(key, out var entry)) return;
+            // 窗口外不许释放：条目已经变成「过期证据」（已完成且过期），客户端的同键重发
+            // 正靠它被判成 Expired。迟到的失败（handler 回了错误帧 / 抛异常 / 在途满了 shed）
+            // 若在这里删掉，同一个令牌立刻变回「第一次见」——下一次重发就会再执行一次，
+            // 那正是双扣。与 Redis 侧 ForgetScript 的 expires 守卫同构。
+            if (entry.ExpiresAtTicks <= now && entry.Frame is not null) return;
+            shard.Entries.Remove(key);
+        }
     }
 
     /// <summary>
