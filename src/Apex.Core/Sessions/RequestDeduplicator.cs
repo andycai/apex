@@ -119,11 +119,22 @@ public sealed class RequestDeduplicator
         public string Lease = string.Empty; // 登记代号：只有本次执行能写回这个条目
     }
 
+    /// <summary>
+    /// 淘汰队列里的一个位置：键 + 登记代号。
+    ///
+    /// <para>
+    /// 为什么位置要带代号：同一个键过期后允许重新登记，队列里就会**留下两个位置指向同一个键**——
+    /// 旧位置属于已经作废的那次登记。只看键的话，旧位置会指到新登记的条目上（它离过期还很远），
+    /// <see cref="Sweep"/> 一旦在这里停住，排在它后面的真墓碑就再也扫不到。
+    /// </para>
+    /// </summary>
+    private readonly record struct Position(Key Key, string Lease);
+
     /// <summary>一个分片：自己的表、自己的淘汰队列、自己的锁与计数。分片之间不共享任何可变状态。</summary>
     private sealed class Shard
     {
         public readonly Dictionary<Key, Entry> Entries = new();
-        public readonly Queue<Key> Order = new();
+        public readonly Queue<Position> Order = new();
         public readonly object Gate = new();
         public long Evicted;
         public long Dropped;
@@ -268,10 +279,14 @@ public sealed class RequestDeduplicator
                 var attempts = shard.Order.Count;
                 while (shard.Entries.Count >= _shardCapacity && attempts-- > 0 && shard.Order.Count > 0)
                 {
-                    var oldest = shard.Order.Dequeue();
-                    if (!shard.Entries.TryGetValue(oldest, out var e)) continue;
-                    if (now < e.ExpiresAtTicks + _retentionMs) { shard.Order.Enqueue(oldest); continue; }
-                    shard.Entries.Remove(oldest);
+                    var position = shard.Order.Dequeue();
+                    if (!shard.Entries.TryGetValue(position.Key, out var e)) continue;
+                    // 代号不符 = 这个位置属于更早的那次登记，作废。这里只丢这个位置；
+                    // 条目本身的去留由下面的过期判定决定（只有真过期才会 Remove）。
+                    // 不带这一行也不会删错条目，它只是让陈旧位在淘汰循环里顺手收敛。
+                    if (!string.Equals(e.Lease, position.Lease, StringComparison.Ordinal)) continue;
+                    if (now < e.ExpiresAtTicks + _retentionMs) { shard.Order.Enqueue(position); continue; }
+                    shard.Entries.Remove(position.Key);
                     evicted++;
                 }
                 if (evicted > 0) Interlocked.Add(ref shard.Evicted, evicted);
@@ -300,7 +315,8 @@ public sealed class RequestDeduplicator
                         Lease = Guid.NewGuid().ToString("N"),
                     };
                     shard.Entries[key] = fresh;
-                    shard.Order.Enqueue(key);
+                    // 旧位置（上一次登记留下的）刻意不摘：Sweep 按代号认出它已作废并继续往下扫。
+                    shard.Order.Enqueue(new Position(key, fresh.Lease));
                     cachedFrame = null;
                     firstTime = true;
                     lease = fresh.Lease;
@@ -439,13 +455,21 @@ public sealed class RequestDeduplicator
     {
         while (shard.Order.Count > 0)
         {
-            var oldest = shard.Order.Peek();
-            if (!shard.Entries.TryGetValue(oldest, out var entry)) { shard.Order.Dequeue(); continue; }
+            var position = shard.Order.Peek();
+            if (!shard.Entries.TryGetValue(position.Key, out var entry)) { shard.Order.Dequeue(); continue; }
+            // 代号不符 = 这个位置属于那个键更早的那次登记（过期后重新登记又入队了一次）。
+            // 作废的是**这个位置**，不是那个键：条目是新登记的、离过期还远，直接 return
+            // 会让排在后面的真墓碑永远轮不到。只丢位置，继续往下扫。
+            if (!string.Equals(entry.Lease, position.Lease, StringComparison.Ordinal))
+            {
+                shard.Order.Dequeue();
+                continue;
+            }
             if (now < entry.ExpiresAtTicks + _retentionMs) return;
             // 过了墓碑期才允许删：窗口刚过就删会把「同键重发」重新变成 First（双扣通道）。
             // 执行中（Frame is null）也走同一条界——执行中过窗口 = 墓碑，不是垃圾。
             shard.Order.Dequeue();
-            shard.Entries.Remove(oldest);
+            shard.Entries.Remove(position.Key);
         }
     }
 }
