@@ -45,6 +45,17 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 24
+      # 第 7/9 步要一个真 redis：CI 里连不上按失败算（verify.sh 的口径），
+      # 跳过它等于把共享表那一层排除在门禁外。
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
 
     steps:
       - uses: actions/checkout@v4
