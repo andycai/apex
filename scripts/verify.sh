@@ -223,7 +223,7 @@ step "8/9 战斗确定性（20000 轮同输入，摘要必须逐轮相同）"
 # 要么就是定点/随机/排序在某个平台上分叉了，两者都不能静默接受。
 step "9/9 战斗黄金向量（与 gold 文件逐字节比对）"
 GOLD="src/NextBattle.Core/battle-vectors.gold.txt"
-ACTUAL="$(mktemp -t apex-vectors)"
+ACTUAL="$(mktemp -t apex-vectors.XXXXXX)"
 ./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-vectors > "$ACTUAL"
 if ! diff -u "$GOLD" "$ACTUAL"; then
   echo "== 黄金向量不匹配：战斗结果变了或者跨平台分叉了 ==" >&2
