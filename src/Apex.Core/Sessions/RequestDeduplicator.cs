@@ -281,8 +281,9 @@ public sealed class RequestDeduplicator
                 {
                     var position = shard.Order.Dequeue();
                     if (!shard.Entries.TryGetValue(position.Key, out var e)) continue;
-                    // 代号不符 = 这个位置属于更早的那次登记，作废。只丢位置，**不碰**这个键的
-                    // 当前条目：那是别人正在用的登记，删掉等于给双扣开门。
+                    // 代号不符 = 这个位置属于更早的那次登记，作废。这里只丢这个位置；
+                    // 条目本身的去留由下面的过期判定决定（只有真过期才会 Remove）。
+                    // 不带这一行也不会删错条目，它只是让陈旧位在淘汰循环里顺手收敛。
                     if (!string.Equals(e.Lease, position.Lease, StringComparison.Ordinal)) continue;
                     if (now < e.ExpiresAtTicks + _retentionMs) { shard.Order.Enqueue(position); continue; }
                     shard.Entries.Remove(position.Key);
