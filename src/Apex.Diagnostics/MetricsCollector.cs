@@ -29,6 +29,7 @@ public sealed class MetricsCollector : IDisposable
     private long _slowConsumer;
     private long _dedupeDropped;
     private long _dedupeEvicted;
+    private long _dedupeExpired;
     private int _maxDedupeEntries;
     private int _maxMailboxDepth;
     private long _mailboxSamples;
@@ -103,6 +104,7 @@ public sealed class MetricsCollector : IDisposable
         else if (instrument == ApexTelemetry.SlowConsumerDropped) Interlocked.Add(ref _slowConsumer, value);
         else if (instrument == ApexTelemetry.DedupeDropped) Interlocked.Add(ref _dedupeDropped, value);
         else if (instrument == ApexTelemetry.DedupeEvicted) Interlocked.Add(ref _dedupeEvicted, value);
+        else if (instrument == ApexTelemetry.DedupeExpired) Interlocked.Add(ref _dedupeExpired, value);
     }
 
     /// <summary>取一份快照。调用方拿到的是一份拷贝，可以安全地跨线程读。</summary>
@@ -140,7 +142,8 @@ public sealed class MetricsCollector : IDisposable
                 Interlocked.Read(ref _slowConsumer),
                 Interlocked.Read(ref _dedupeDropped),
                 Interlocked.Read(ref _dedupeEvicted),
-                _maxDedupeEntries);
+                _maxDedupeEntries,
+                Interlocked.Read(ref _dedupeExpired));
         }
     }
 
@@ -218,6 +221,7 @@ public readonly record struct PersistLatency(string Kind, long Count, double P50
 /// <para>
 /// <see cref="DedupeDropped"/> 非 0 = 有请求完全没获重放保护（缺陷信号）；
 /// <see cref="DedupeEvicted"/> 非 0 = 重放窗口被容量压缩过（正常，但有效窗口不再是配置值）；
+/// <see cref="DedupeExpired"/> 非 0 = 有客户端在拿窗口外的幂等键重发（已被拒，该查重试节奏）；
 /// <see cref="MaxDedupeEntries"/> 与去重表容量对比，就知道还剩多少余量。
 /// </para>
 /// </summary>
@@ -232,4 +236,5 @@ public readonly record struct MetricsReport(
     long SlowConsumerDropped,
     long DedupeDropped,
     long DedupeEvicted,
-    int MaxDedupeEntries);
+    int MaxDedupeEntries,
+    long DedupeExpired = 0);

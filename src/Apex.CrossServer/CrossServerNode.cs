@@ -421,7 +421,10 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
                 state.Assembler.Append(data.Span);
                 while (state.Assembler.TryRead(out var frame))
                 {
-                    if (!state.Inbox.Writer.TryWrite(frame))
+                    // 入队的帧必须是「自己的内存」：拆包器的缓冲下一次 Append 就被复写，
+                    // 而入队到 Pump 处理完之间隔着一段队列等待。不拷贝的话，忙的时候
+                    // 对端连发的下一帧会把上一帧的载荷盖掉，验签失败/参数乱跳，偶发且难查。
+                    if (!state.Inbox.Writer.TryWrite(frame.CopyOwned()))
                     {
                         // TryWrite 失败有两种原因：已关闭，或满了。两种都必须断链——
                         // 静默丢一帧会让「这个 RequestId 永远等不到应答」，而调用方只能等到超时。
@@ -590,7 +593,8 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
         // 「对端算完、结果在回程上丢了」之后。没有这一层，一次网络抖动就是一次双倍发奖。
         var key = RequestDeduplicator.Key.OfIdemToken(request.Uid, request.MsgId, request.IdemToken);
         var dedupe = request.IdemToken != 0;
-        if (dedupe && !_dedupe.TryBegin(key, out var cached))
+        string? lease = null;
+        if (dedupe && !_dedupe.TryBegin(key, out var cached, out _, out lease))
         {
             // 按「是否为 null」而不是「长度是否大于 0」分流：空载荷也是合法应答
             // （结算类调用只回个「收到」）。按长度分流会把已完成的空应答
@@ -618,7 +622,7 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
         catch (Exception ex)
         {
             // 处理器没跑完，副作用不完整，撤掉记账让重试真的重跑。
-            if (dedupe) _dedupe.Forget(key);
+            if (dedupe) _dedupe.Forget(key, lease);
             await ReplyErrorAsync(state, frame.RequestId, ex.Message).ConfigureAwait(false);
             return;
         }
@@ -635,7 +639,7 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
         int replySize = FrameCodec.GetFrameSize(payload.Length + CrossServerSeal.Overhead, FrameFlags.RpcResponse);
         if (replySize > _options.MaxFrameSize + CrossServerSeal.Overhead)
         {
-            if (dedupe) _dedupe.Forget(key);
+            if (dedupe) _dedupe.Forget(key, lease);
             await ReplyErrorAsync(state, frame.RequestId,
                 $"应答 {payload.Length} 字节，封帧后 {replySize} 字节，超过帧上限 " +
                 $"{_options.MaxFrameSize + CrossServerSeal.Overhead}：处理器已经执行，但结果发不回去。" +
@@ -646,7 +650,7 @@ public sealed class CrossServerNode : IMeshObservability, IAsyncDisposable
         // 先记账再回包。反过来的话，回包抛出（连接已经断了）会走到 catch 里的 Forget，
         // 于是「副作用已经执行过」被记成「没执行过」——对端的重试就会执行第二次。
         // 回包失败时保留缓存反而正确：重试拿到的是同一份应答，而不是再发一次奖。
-        if (dedupe) _dedupe.Complete(key, payload);
+        if (dedupe) _dedupe.Complete(key, lease, payload);
         await SendReplyAsync(state, frame.RequestId, payload).ConfigureAwait(false);
     }
 

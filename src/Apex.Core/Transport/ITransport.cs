@@ -27,6 +27,22 @@ public interface IConnection
     /// </summary>
     bool PreservesMessageBoundaries => false;
 
+    /// <summary>
+    /// 这条连接的写失败计数（各传输统一到这一个口径）。未实现统一计数的连接返回 null，
+    /// 让读者看得见「这条传输不报账」，而不是把「没记」当成「零失败」。
+    /// <para>
+    /// 三套传输写失败时的行为本来就不同，契约只统一**记账口径**，不统一失败语义：
+    /// TCP 与 WebSocket 把异常吞掉（<see cref="SendAsync"/> 返回成功），KCP 把失败交给
+    /// 返回的任务（调用方能看到异常）。两者都必须调 <see cref="WriteFailureCounter.Record"/>，
+    /// 否则「多少帧没送出去」在三套传输上又是三个答案。
+    /// </para>
+    /// <para>
+    /// 计入的是「确定没送到」的写：连接已关闭而跳过（最常见——慢消费者被踢之后才排到的回包）、
+    /// 写抛异常、发送队列满或超传输上限被拒收。它不表示需要重试，也不改变任何现有成员的行为。
+    /// </para>
+    /// </summary>
+    WriteFailureCounter? WriteFailures => null;
+
     ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct);
     void Close();
 }

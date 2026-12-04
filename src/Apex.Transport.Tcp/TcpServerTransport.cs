@@ -17,6 +17,9 @@ public sealed class TcpServerTransport : ITransport
     private readonly ConcurrentDictionary<long, TcpConnection> _connections = new();
     private TcpListener? _listener;
     private ITransportSink? _sink;
+
+    /// <summary>写失败统一计数（TCP / WS / KCP 同一个类型，见 <see cref="WriteFailureCounter"/>）。</summary>
+    public WriteFailureCounter WriteFailures { get; } = new("tcp");
     private CancellationTokenSource? _stopCts;
     private Task? _acceptLoop;
     private long _nextId;
@@ -161,7 +164,7 @@ public sealed class TcpServerTransport : ITransport
             // TLS 下 Start 里先握手、成功后才 OnConnected：业务层永远看不到一条
             // 还没加密的连接，握手期间也不占业务层的连接名额。
             var conn = new TcpConnection(id, client, _sink!, OnClosed, _tls,
-                ex => TransportEvents.Raise(HandshakeError, ex));
+                ex => TransportEvents.Raise(HandshakeError, ex), WriteFailures);
             _connections[id] = conn;
             conn.Start();
         }
@@ -176,6 +179,7 @@ public sealed class TcpServerTransport : ITransport
         private readonly Action<Exception> _onHandshakeError;
         private readonly ITransportSink _sink;
         private readonly Action<long> _onClosed;
+        private readonly WriteFailureCounter _failures;
         // 握手完成后换成 SslStream；SendAsync 可能来自别的线程，所以用 volatile 发布。
         private volatile Stream _stream;
         private readonly CancellationTokenSource _cts = new();
@@ -190,9 +194,10 @@ public sealed class TcpServerTransport : ITransport
 
         public TcpConnection(
             long id, TcpClient client, ITransportSink sink, Action<long> onClosed,
-            TlsServerOptions? tls, Action<Exception> onHandshakeError)
+            TlsServerOptions? tls, Action<Exception> onHandshakeError, WriteFailureCounter failures)
         {
             Id = id;
+            _failures = failures;
             _client = client;
             _stream = client.GetStream();
             _sink = sink;
@@ -282,21 +287,28 @@ public sealed class TcpServerTransport : ITransport
             }
         }
 
+        public WriteFailureCounter? WriteFailures => _failures;
+
         public async ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
         {
             // 连接已经关了：对端收不到，写进去只会抛 ObjectDisposedException。
             // 这种写入是「断开之后才排到的回包」（慢消费者被踢时最常见），
-            // 属于预期内的事件——不该进错误通道把生产告警刷爆。
-            if (Volatile.Read(ref _closed)) return;
+            // 属于预期内的事件——不该进错误通道把生产告警刷爆，但必须计数：
+            // 否则「多少帧没送出去」在 TCP 上永远是零（S0-5）。
+            if (Volatile.Read(ref _closed))
+            {
+                _failures.Record(data.Length);
+                return;
+            }
             try
             {
                 await _writeGate.WaitAsync(ct).ConfigureAwait(false);
                 try { await _stream.WriteAsync(data, ct).ConfigureAwait(false); }
                 finally { _writeGate.Release(); }
             }
-            catch (ObjectDisposedException) { }
-            catch (IOException) { }
-            catch (SocketException) { }
+            catch (ObjectDisposedException) { _failures.Record(data.Length); }
+            catch (IOException) { _failures.Record(data.Length); }
+            catch (SocketException) { _failures.Record(data.Length); }
         }
 
         public void Close()

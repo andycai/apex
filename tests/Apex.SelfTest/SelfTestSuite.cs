@@ -130,6 +130,23 @@ public static partial class SelfTestSuite
 
     public static Task WsHandshakeOnlyAsync() => WsHandshakeAsync();
     public static Task TransportStopOnlyAsync() => TransportStopAsync();
+    // 故障注入两条自证要在「旧行为」上单独跑给别人看：全套跑一次十几分钟，
+    // 而这里只需要那几条断言，红/绿都得能在一次分钟级的运行里看见。
+    public static Task ChaosOnlyAsync() => ChaosAsync();
+    public static Task EconomyOnlyAsync() => CommitFailureIsNotSuccessAsync();
+    public static Task FrameOwnershipOnlyAsync() => CrossServerEnqueueCopiesPayloadAsync();
+    public static Task RpcResponseBudgetOnlyAsync() => RpcResponseCountsAgainstByteBudgetAsync();
+    public static Task DeadlinesOnlyAsync() => ConnectionDeadlinesAsync();
+    public static Task NoticeOnlyAsync() => UnsubscribedNoticeIsNotSilentAsync();
+
+    public static async Task DedupeShardsOnlyAsync()
+    {
+        await DedupeShardsAsync();
+        await DedupeExpiryAndGenerationAsync();
+        await ExpiredIdemTokenIsRejectedAsync();
+        await ExpiredRequestIdIsRejectedAsync();
+    }
+    public static Task WriteFailuresOnlyAsync() => WriteFailuresAreCountedAsync();
 
     public static async Task<int> RunAsync(ServerHost server, int boundPort, FrameTransport clientTransport,
         IStateRepository<PlayerState> repository, bool usingDurableStore)
@@ -566,7 +583,11 @@ public static partial class SelfTestSuite
         await ReconnectResetsRequestIdsAsync().ConfigureAwait(false);
 
         await InboundByteBudgetAsync().ConfigureAwait(false);
+        await CrossServerEnqueueCopiesPayloadAsync().ConfigureAwait(false);
+        await RpcResponseCountsAgainstByteBudgetAsync().ConfigureAwait(false);
         await ConnectionDeadlinesAsync().ConfigureAwait(false);
+        await UnsubscribedNoticeIsNotSilentAsync().ConfigureAwait(false);
+        await WriteFailuresAreCountedAsync().ConfigureAwait(false);
         await LoginStormAsync().ConfigureAwait(false);
 
         await IdleAndBudgetAsync().ConfigureAwait(false);
@@ -716,6 +737,10 @@ public static partial class SelfTestSuite
         await StateKeyIsContractAsync().ConfigureAwait(false);
 
         await TopologyIsCompileTimeAsync().ConfigureAwait(false);
+        await DedupeShardsAsync().ConfigureAwait(false);
+        await DedupeExpiryAndGenerationAsync().ConfigureAwait(false);
+        await ExpiredIdemTokenIsRejectedAsync().ConfigureAwait(false);
+        await ExpiredRequestIdIsRejectedAsync().ConfigureAwait(false);
 
         // ── [26] 时钟注入：窗口、宽限、空闲都从同一个 IClock 读，时间可整段推进 ──
         {
@@ -724,14 +749,18 @@ public static partial class SelfTestSuite
             // ① 去重窗口：同一键在窗口内回放原帧，推进过窗口后是全新请求
             var dedupe = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30), clock: clock);
             var dupKey = RequestDeduplicator.Key.OfRequest(uid: 1, connectionId: 1, msgId: MsgIds.AddCoinsReq, requestId: 7);
-            Check("[26] 首次请求进入执行", dedupe.TryBegin(dupKey, out _));
-            dedupe.Complete(dupKey, new byte[] { 1 });
+            Check("[26] 首次请求进入执行", dedupe.TryBegin(dupKey, out _, out _, out var dupLease));
+            dedupe.Complete(dupKey, dupLease, new byte[] { 1 });
             Check("[26] 窗口内重放命中原帧",
-                !dedupe.TryBegin(dupKey, out var cached) && cached is { Length: 1 },
+                !dedupe.TryBegin(dupKey, out var cached, out _, out _) && cached is { Length: 1 },
                 $"(cached={(cached is null ? "null" : cached.Length.ToString())})");
             clock.Advance(TimeSpan.FromSeconds(31));
-            Check("[26] 窗口过期后重新执行",
-                dedupe.TryBegin(dupKey, out var afterWindow) && afterWindow is null);
+            // D1（S0-6）：窗口外的同键重发既不能重放（结果可能已被后续请求改过），
+            // 也不能重新执行（那正是双扣）——拒绝，让客户端换个幂等键重来。
+            Check("[26] 窗口过期后同键重发被拒（D1：不重新执行）",
+                !dedupe.TryBegin(dupKey, out var afterWindow, out var windowOutcome, out _)
+                && windowOutcome == DedupeOutcome.Expired && afterWindow is null,
+                $"(outcome={windowOutcome})");
 
             // ①' 容量是硬上限：表里全在执行中时，放弃登记新请求而不是顶掉执行中的条目。
             // 顶掉执行中的条目 = 同号重试会真的再执行一次，双扣币比少一次重放保护严重得多。
@@ -739,29 +768,46 @@ public static partial class SelfTestSuite
             RequestDeduplicator.Key KeyOf(int requestId) => RequestDeduplicator.Key.OfRequest(
                 uid: 1, connectionId: 1, msgId: MsgIds.AddCoinsReq, requestId: requestId);
             Check("[50] 三条执行中的请求都能登记（前两条）",
-                full.TryBegin(KeyOf(1), out _) && full.TryBegin(KeyOf(2), out _));
-            Check("[50] 表满且全在执行中时，新请求照常执行", full.TryBegin(KeyOf(3), out var thirdCached) && thirdCached is null);
+                full.TryBegin(KeyOf(1), out _, out _, out var fullLease1)
+                && full.TryBegin(KeyOf(2), out _, out _, out _));
+            Check("[50] 表满且全在执行中时，新请求照常执行",
+                full.TryBegin(KeyOf(3), out var thirdCached, out _, out var thirdLease) && thirdCached is null);
             CheckEq("[50] 容量没有被撑破", full.Count, 2);
-            full.Complete(KeyOf(3), new byte[] { 3 });
+            full.Complete(KeyOf(3), thirdLease, new byte[] { 3 });
             CheckEq("[50] 放弃登记的请求完成后不会偷偷回到表里", full.Count, 2);
             Check("[50] 执行中的条目仍在表里（重试仍被拦）",
-                !full.TryBegin(KeyOf(1), out _) && !full.TryBegin(KeyOf(2), out _));
-            full.Complete(KeyOf(1), new byte[] { 1 });
-            Check("[50] 腾出可淘汰的条目后，新请求才重新登记",
-                full.TryBegin(KeyOf(4), out _) && full.Count == 2);
+                !full.TryBegin(KeyOf(1), out _, out _, out _) && !full.TryBegin(KeyOf(2), out _, out _, out _));
+            full.Complete(KeyOf(1), fullLease1, new byte[] { 1 });
+            Check("[50] 已完成但未过墓碑期也不挤掉：新请求放弃登记",
+                full.TryBegin(KeyOf(4), out _, out var stillFull, out _)
+                && stillFull == DedupeOutcome.Unregistered && full.Count == 2,
+                $"(outcome={stillFull}, count={full.Count})");
+            clock.Advance(TimeSpan.FromSeconds(31) + RequestDeduplicator.DefaultExpiryRetention);
+            Check("[50] 过了 window + retain 才允许回收/重新登记",
+                full.TryBegin(KeyOf(4), out _, out var afterRetain, out _)
+                && afterRetain == DedupeOutcome.First && full.Count == 1,
+                $"(outcome={afterRetain}, count={full.Count})");
 
             // ①'' 两种静默失效必须可数：它们是运维唯一能看见「幂等保护已经不如配置」的通道。
             // 只断言行为不够——行为对、但数字没出来，等于下一次偶发双扣时仍然无从查起。
-            CheckEq("[50] 放弃登记计入 Dropped", full.Dropped, 1L);
+            CheckEq("[50] 放弃登记计入 Dropped", full.Dropped, 2L);
             CheckEq("[50] 容量上限可从实例读到（Dropped/Evicted 是否异常要对着它看）", full.Capacity, 2);
-            var evicting = new RequestDeduplicator(capacity: 2, window: TimeSpan.FromSeconds(30), clock: clock);
-            Check("[50] 两条已完成条目占满表",
-                evicting.TryBegin(KeyOf(1), out _) && evicting.TryBegin(KeyOf(2), out _));
-            evicting.Complete(KeyOf(1), new byte[] { 1 });
-            evicting.Complete(KeyOf(2), new byte[] { 2 });
-            Check("[50] 表满时挤掉最旧的已完成条目而不是拒绝新请求",
-                evicting.TryBegin(KeyOf(3), out _) && evicting.Count == 2);
-            CheckEq("[50] 挤掉已完成条目计入 Evicted（重放窗口被容量压缩）", evicting.Evicted, 1L);
+            // 真过期才允许容量淘汰：先让队头（A）比队尾（B）晚过期，再走到 B 刚过 retain、A 还没过，
+            // 这样 Sweep 停在队头，容量扫描才能在队尾找到唯一可淘汰的那一条。
+            var evictClock = new ManualClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+            var evicting = new RequestDeduplicator(capacity: 2, window: TimeSpan.FromSeconds(30), clock: evictClock);
+            evicting.TryBegin(KeyOf(1), out _, out _, out var evictLease1);
+            evicting.TryBegin(KeyOf(2), out _, out _, out var evictLease2);
+            evictClock.Advance(TimeSpan.FromSeconds(5));
+            evicting.Complete(KeyOf(2), evictLease2, new byte[] { 2 });   // B 的 expires = 35
+            evictClock.Advance(TimeSpan.FromSeconds(24));
+            evicting.Complete(KeyOf(1), evictLease1, new byte[] { 1 });   // A 的 expires = 59
+            evictClock.Advance(TimeSpan.FromSeconds(606));                // t=635：B 过 retain，A 未过
+            Check("[50] 表满时只挤掉真过期的条目，队头未过 retain 就不动它",
+                evicting.TryBegin(KeyOf(3), out _, out var evictOutcome, out _)
+                && evictOutcome == DedupeOutcome.First && evicting.Count == 2,
+                $"(outcome={evictOutcome}, count={evicting.Count})");
+            CheckEq("[50] 挤掉真过期条目计入 Evicted（重放窗口被容量压缩）", evicting.Evicted, 1L);
             CheckEq("[50] 挤掉不是丢弃：Dropped 仍为 0", evicting.Dropped, 0L);
 
             // ② 令牌：过期后仍有 clockSkew 宽限，超过宽限才失效

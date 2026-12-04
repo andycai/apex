@@ -15,17 +15,21 @@ public readonly record struct PlayerDedupeKey(long Uid, int MsgId, long IdemToke
 /// <item><see cref="IsFirst"/>：第一次见到，去执行，结束后 <see cref="IPlayerDedupeStore.CompleteAsync"/> 或 <see cref="IPlayerDedupeStore.ForgetAsync"/>。</item>
 /// <item>不是第一次、<see cref="Frame"/> 非空：重放这一帧。</item>
 /// <item>不是第一次、<see cref="Frame"/> 为空：同一请求正在执行（可能在另一个节点上），静默丢弃。</item>
+/// <item><see cref="Expired"/>：见过但已出幂等窗口（D1），回可重试错误，不重新执行。</item>
 /// </list>
 /// <see cref="Lease"/> 是本次登记的持有凭据，只对 <see cref="IsFirst"/> 有意义：
 /// 完成/放手时带上它，防止「自己的条目已经过期、别人重新登记」之后被自己覆盖。
 /// </summary>
-public readonly record struct DedupeSlot(bool IsFirst, string? Lease, byte[]? Frame)
+public readonly record struct DedupeSlot(bool IsFirst, string? Lease, byte[]? Frame, bool ExpiredOutcome = false)
 {
     public static DedupeSlot First(string lease) => new(true, lease, null);
 
     public static readonly DedupeSlot InFlight = new(false, null, null);
 
     public static DedupeSlot Replay(byte[] frame) => new(false, null, frame);
+
+    /// <summary>窗口外的同键重发（D1）：不执行、不重放，由调用方回一个可重试的错误。</summary>
+    public static readonly DedupeSlot Expired = new(false, null, null, ExpiredOutcome: true);
 }
 
 /// <summary>

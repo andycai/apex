@@ -152,6 +152,9 @@ public sealed class CompositeTransport : ITransport
 
         public bool PreservesMessageBoundaries => Inner.PreservesMessageBoundaries;
 
+        /// <summary>原样转发子连接的写失败计数：复合层自己不写，账要记在真正发不出去的那条传输上。</summary>
+        public WriteFailureCounter? WriteFailures => Inner.WriteFailures;
+
         public ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
             => Inner.SendAsync(data, ct);
 

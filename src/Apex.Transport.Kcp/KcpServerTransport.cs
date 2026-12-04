@@ -60,6 +60,9 @@ public sealed class KcpServerTransport : ITransport
 
     private KcpServer? _server;
     private ITransportSink? _sink;
+
+    /// <summary>写失败统一计数（TCP / WS / KCP 同一个类型，见 <see cref="WriteFailureCounter"/>）。</summary>
+    public WriteFailureCounter WriteFailures { get; } = new("kcp");
     private CancellationTokenSource? _stopCts;
 
     /// <summary>
@@ -187,7 +190,13 @@ public sealed class KcpServerTransport : ITransport
                             _server.Send(command.Connection.KcpId, command.Data, KcpChannel.Reliable);
                             command.Completion.TrySetResult();
                         }
-                        catch (Exception ex) { command.Completion.TrySetException(ex); }
+                        catch (Exception ex)
+                        {
+                            // 与前两条口径一致：KCP 把失败交给调用方（不像 TCP/WS 吞掉），
+                            // 但「没送出去」这件事必须记在同一本账上（S0-5）。
+                            WriteFailures.Record(command.Data.Length);
+                            command.Completion.TrySetException(ex);
+                        }
                     }
                     // 这个睡眠是负载整形，不是省 CPU：去掉它 Tick 轮询会独占一个核。
                     if (PumpIntervalMs > 0) Thread.Sleep(PumpIntervalMs);
@@ -208,7 +217,10 @@ public sealed class KcpServerTransport : ITransport
                 {
                     _server = null;
                     while (_sends.TryDequeue(out var command))
+                    {
+                        WriteFailures.Record(command.Data.Length);
                         command.Completion.TrySetException(new IOException("KCP 传输已停止"));
+                    }
                     _queuedBytes = 0;
                     _stopCts!.Dispose();
                     _stopCts = null;
@@ -295,16 +307,25 @@ public sealed class KcpServerTransport : ITransport
         lock (_gate)
         {
             if (_stopping || connection.IsClosed || _server is null)
+            {
+                WriteFailures.Record(data.Length);
                 return ValueTask.FromException(new IOException("KCP 连接已关闭"));
+            }
             if (data.IsEmpty)
                 return ValueTask.FromException(new InvalidOperationException("帧为空"));
             // 两个数字都要给：只有「超过 KCP 单条消息上限」这一句，运维拿不到「谁超过、差多少」，
             // 而这条消息来自传输层，本来就没有 msgId 可带。
             if (data.Length > connection.MaxMessageSize)
+            {
+                WriteFailures.Record(data.Length);
                 return ValueTask.FromException(new InvalidOperationException(
                     $"帧 {data.Length} 字节超过 KCP 单条消息上限 {connection.MaxMessageSize} 字节"));
+            }
             if (_sends.Count >= MaxQueuedSends || data.Length > MaxQueuedBytes - _queuedBytes)
+            {
+                WriteFailures.Record(data.Length);
                 return ValueTask.FromException(new IOException("KCP 发送队列已满"));
+            }
             var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _sends.Enqueue(new SendCommand(connection, data.ToArray(), ct, completion));
             _queuedBytes += data.Length;
@@ -342,6 +363,8 @@ public sealed class KcpServerTransport : ITransport
         public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
         public ITransportSink Sink { get; }
+
+        public WriteFailureCounter? WriteFailures => _owner.WriteFailures;
 
         public ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
             => _owner.QueueSend(this, data, ct);

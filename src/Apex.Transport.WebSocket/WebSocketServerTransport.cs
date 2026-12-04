@@ -48,6 +48,9 @@ public sealed class WebSocketServerTransport : ITransport
     private readonly ConcurrentDictionary<long, WsConnection> _connections = new();
     private TcpListener? _listener;
     private ITransportSink? _sink;
+
+    /// <summary>写失败统一计数（TCP / WS / KCP 同一个类型，见 <see cref="WriteFailureCounter"/>）。</summary>
+    public WriteFailureCounter WriteFailures { get; } = new("ws");
     private CancellationTokenSource? _stopCts;
     private Task? _acceptLoop;
     private long _nextId;
@@ -193,7 +196,7 @@ public sealed class WebSocketServerTransport : ITransport
                 KeepAliveInterval = TimeSpan.FromSeconds(30),
             });
             long id = Interlocked.Increment(ref _nextId);
-            var conn = new WsConnection(id, socket, client, _sink!, OnClosed);
+            var conn = new WsConnection(id, socket, client, _sink!, OnClosed, WriteFailures);
             _connections[id] = conn;
             try
             {
@@ -314,6 +317,7 @@ public sealed class WebSocketServerTransport : ITransport
         private readonly TcpClient _client;
         private readonly ITransportSink _sink;
         private readonly Action<long> _onClosed;
+        private readonly WriteFailureCounter _failures;
         private readonly CancellationTokenSource _cts = new();
         private readonly SemaphoreSlim _writeGate = new(1, 1);
         private readonly byte[] _readBuffer = new byte[8192];
@@ -328,13 +332,15 @@ public sealed class WebSocketServerTransport : ITransport
         public int MaxFrameSize => int.MaxValue;
 
         public WsConnection(
-            long id, System.Net.WebSockets.WebSocket socket, TcpClient client, ITransportSink sink, Action<long> onClosed)
+            long id, System.Net.WebSockets.WebSocket socket, TcpClient client, ITransportSink sink,
+            Action<long> onClosed, WriteFailureCounter failures)
         {
             Id = id;
             _socket = socket;
             _client = client;
             _sink = sink;
             _onClosed = onClosed;
+            _failures = failures;
         }
 
         public void Start() => _ = ReadLoopAsync();
@@ -387,11 +393,17 @@ public sealed class WebSocketServerTransport : ITransport
             catch (Exception) { }
         }
 
+        public WriteFailureCounter? WriteFailures => _failures;
+
         public async ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
         {
             // 连接已经关了：这种写入是「断开之后才排到的回包」（慢消费者被踢时最常见），
-            // 属于预期内的事件——不该进错误通道把生产告警刷爆。
-            if (Volatile.Read(ref _closed)) return;
+            // 属于预期内的事件——不该进错误通道把生产告警刷爆，但要计数（S0-5 的统一口径）。
+            if (Volatile.Read(ref _closed))
+            {
+                _failures.Record(data.Length);
+                return;
+            }
             try
             {
                 await _writeGate.WaitAsync(ct).ConfigureAwait(false);
@@ -403,8 +415,8 @@ public sealed class WebSocketServerTransport : ITransport
                 }
                 finally { _writeGate.Release(); }
             }
-            catch (ObjectDisposedException) { }
-            catch (WebSocketException) { }
+            catch (ObjectDisposedException) { _failures.Record(data.Length); }
+            catch (WebSocketException) { _failures.Record(data.Length); }
         }
 
         public void Close()

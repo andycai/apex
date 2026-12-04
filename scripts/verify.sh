@@ -6,6 +6,31 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n== %s ==\n' "$1"; }
 
+# 断言账本只在第 4 步用到，但参数要在任何一步之前就读完：
+# 一个写在中间才认的开关，会在前面几步里表现得像「参数写错了」。
+UPDATE_ASSERTIONS=0
+ALLOW_SHRINK=''
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --update-assertions) UPDATE_ASSERTIONS=1 ;;
+        --allow-shrink=*) ALLOW_SHRINK=${1#--allow-shrink=} ;;
+        -h|--help)
+            cat <<'USAGE'
+用法: bash scripts/verify.sh [选项]
+
+  --update-assertions            用本次实测条数重写 expected-assertions.txt（其余步骤照跑）
+  --allow-shrink=<理由>          配合 --update-assertions 把某条传输的断言数改小，理由写进账本
+
+不带参数 = 门禁模式：每条传输的实际条数必须等于账本值。
+USAGE
+            exit 0 ;;
+        *)
+            echo "未知参数：$1（bash scripts/verify.sh --help）" >&2
+            exit 2 ;;
+    esac
+    shift
+done
+
 step "1/9 契约校验（msg_id.json 编号/角色/号段 与 proto 双向一致）"
 python3 tools/test_check_contract.py
 python3 tools/check_contract.py
@@ -23,23 +48,65 @@ dotnet build Apex.sln -v q --nologo
 # 只跑默认的 TCP 时，WebSocket 与 KCP 两套客户端代码一次都不会被执行——
 # 改坏了也照样「全部通过」。断言条数必须一致，否则说明某条用例在某条传输上被跳过了。
 step "4/9 端到端自测（tcp / ws / kcp）"
+# 断言账本：一条传输一行，实际 PASS 条数必须**等于**账本值。
+# 原来是「三传输互等」：它只能发现「某条传输少跑了一整块用例」，发现不了三条一起净减——
+# 删掉 5 条松散用例、三条传输同时少 5 条，三传输仍然互相相等。等值账本才是基线。
+# 取等值不取下限：下限挡不住「删一条再加三条凑数」，而断言数的意义是「这条用例真的跑过」。
+LEDGER=expected-assertions.txt
+if [ ! -f "$LEDGER" ]; then
+    echo "缺少断言账本 ${LEDGER}：先跑 'bash scripts/verify.sh --update-assertions' 建立基线"
+    exit 1
+fi
+# 从账本里取一条传输的期望值；没有这一行就直接失败（缺行 = 账本没跟上，不是默认 0）。
+ledger_expected() {
+    awk -v k="$1" '!/^[[:space:]]*#/ && $1 == k { v = $2 } END { if (v == "") exit 1; print v }' "$LEDGER"
+}
 baseline=''
+counts=()
 for transport in "" --ws --kcp; do
     name=${transport#--}
     name=${name:-tcp}
     out=$(mktemp)
+    # 不把「自测失败」和「条数不符」写成一个分支：条数账本要在自测变红时也能印出来，
+    # 否则红的那一轮只能看到 FAIL 明细，看不到「少了几条」——而那正是判断「用例被跳过没」的依据。
+    rc=0
     # shellcheck disable=SC2086 # 空串表示默认传输，必须按参数展开而不是引号
-    dotnet run --project samples/Server.Host --no-build $transport >"$out" 2>&1 || {
+    dotnet run --project samples/Server.Host --no-build $transport >"$out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
         echo "[$name] 自测失败："
         # 先列 FAIL 明细：失败行在输出前半，而末尾往往被 KCP 日志的洪水占满，
         # 只 tail 的话一条 FAIL 都看不到（实测踩过）。
         grep -E '^  FAIL' "$out" | head -20 || true
         tail -20 "$out"
+    fi
+    pass=$( { grep -oE '  PASS ' "$out" || true; } | wc -l | tr -d ' ')
+    expected=$(ledger_expected "$name") || {
+        echo "[$name] 账本 $LEDGER 里没有这条传输的期望条数（每条传输一行：$name <条数>）"
         rm -f "$out"
         exit 1
     }
-    pass=$( { grep -oE '  PASS ' "$out" || true; } | wc -l | tr -d ' ')
-    echo "[$name] PASS $pass"
+    # expected/actual 一起打：只印「PASS 1393」看不出它是不是今天该有的那个数。
+    failed=$( { grep -oE '^  FAIL' "$out" || true; } | wc -l | tr -d ' ')
+    echo "[$name] 断言 expected=$expected actual=${pass}（失败 $failed 条）"
+    if [ "$pass" != "$expected" ]; then
+        if [ "$UPDATE_ASSERTIONS" != 1 ]; then
+            echo "[$name] 断言条数与账本不符：$expected → ${pass}（失败 $failed 条）"
+            # PASS 条数是「跑到了多少条断言」：任何一条断言变红，PASS 就会少一条。
+            # 所以这张账本同时是「条数没漂」与「全绿」两道检查，两者不能用同一个数字分开表达。
+            if [ "$failed" -gt 0 ]; then
+                echo "       注意：本次有 $failed 条断言变红，PASS 条数因此比账本少——先修红的那几条"
+            fi
+            echo "       新增用例请在同一 commit 更新 ${LEDGER}；条数变少还要求 '--allow-shrink=<理由>'"
+            rm -f "$out"
+            exit 1
+        fi
+        if [ "$pass" -lt "$expected" ] && [ -z "$ALLOW_SHRINK" ]; then
+            echo "[$name] 断言条数从 $expected 降到 ${pass}：降数必须 --allow-shrink=<理由>，并把理由记进账本"
+            rm -f "$out"
+            exit 1
+        fi
+    fi
+    counts+=("$name $pass")
     if [ -z "$baseline" ]; then
         baseline=$pass
     elif [ "$pass" != "$baseline" ]; then
@@ -48,7 +115,29 @@ for transport in "" --ws --kcp; do
         exit 1
     fi
     rm -f "$out"
+    # 自测自己的红白也要在这里收口（上面只印了明细，没改流程）：
+    # 不在这里退，下面的入库/压测步骤会接着跑，把「已经红了的轮」掩成一条长日志。
+    if [ "$rc" -ne 0 ]; then
+        exit 1
+    fi
 done
+if [ "$UPDATE_ASSERTIONS" = 1 ]; then
+    stamp=$(date '+%Y-%m-%d %H:%M')
+    reason=${ALLOW_SHRINK:-断言数变更}
+    tmp=$(mktemp)
+    {
+        echo "# 断言账本：samples/Server.Host 自测里 '  PASS ' 的行数，一条传输一行。"
+        echo "# 口径是**等值**（不是下限）：第 4 步要求 actual == expected。"
+        echo "# 新增用例必须在同一个 commit 里更新这里并写明原因；"
+        echo "# 降数要 'bash scripts/verify.sh --update-assertions --allow-shrink=<理由>'，理由会记在下面每行的注释里。"
+        echo "# 格式：<传输> <条数>  # 上次更新：<时间> · 原因：<原因>"
+        for c in "${counts[@]}"; do
+            echo "${c% *} ${c##* }  # 上次更新：$stamp · 原因：$reason"
+        done
+    } > "$tmp"
+    mv "$tmp" "$LEDGER"
+    echo "  已更新断言账本 $LEDGER"
+fi
 
 # 第 5 步要一个真 mongod。本地无 mongod 时跳过并把理由打出来（一条命令仍能跑到
 # 「全部通过」）；CI 里跳过按失败算，否则「乐观锁验过吗」这个问题在流水线上永远是空话。
@@ -134,7 +223,7 @@ step "8/9 战斗确定性（20000 轮同输入，摘要必须逐轮相同）"
 # 要么就是定点/随机/排序在某个平台上分叉了，两者都不能静默接受。
 step "9/9 战斗黄金向量（与 gold 文件逐字节比对）"
 GOLD="src/NextBattle.Core/battle-vectors.gold.txt"
-ACTUAL="$(mktemp -t apex-vectors)"
+ACTUAL="$(mktemp -t apex-vectors.XXXXXX)"
 ./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-vectors > "$ACTUAL"
 if ! diff -u "$GOLD" "$ACTUAL"; then
   echo "== 黄金向量不匹配：战斗结果变了或者跨平台分叉了 ==" >&2

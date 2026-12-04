@@ -129,6 +129,40 @@ internal static class Program
             return await OnlyAsync(SelfTestSuite.MongoShapeOnlyAsync).ConfigureAwait(false);
         if (Array.IndexOf(args, "--cross-node-stores-only") >= 0)
             return await OnlyAsync(SelfTestSuite.CrossNodeStoresOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--chaos-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.ChaosOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--economy-failure-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.EconomyOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--frame-ownership-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.FrameOwnershipOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--rpc-response-budget-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.RpcResponseBudgetOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--deadlines-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.DeadlinesOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--notice-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.NoticeOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--dedupe-shards-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.DedupeShardsOnlyAsync).ConfigureAwait(false);
+        if (Array.IndexOf(args, "--write-failures-only") >= 0)
+            return await OnlyAsync(SelfTestSuite.WriteFailuresOnlyAsync).ConfigureAwait(false);
+        // G1 故障矩阵：真单节点副本集上的 fault/retry/verify 三段。断言自己打印、自己决定退出码，
+        // 不进主自测的计数——它要 docker 与 mongod，不能挂在「一键自测」的必过路径上。
+        string? g1Fault = ArgValue(args, "--g1-fault");
+        if (g1Fault is not null)
+        {
+            return await FaultMatrixProbe.RunAsync(
+                g1Fault,
+                ArgValue(args, "--g1-phase") ?? "fault",
+                ArgValue(args, "--g1-mongo")
+                    ?? throw new ArgumentException("--g1-mongo 要跟副本集连接串，例如 mongodb://127.0.0.1:27018/?replicaSet=rs0", "args"),
+                IntValue(args, "--g1-wc"),
+                IntValue(args, "--g1-port"),
+                ArgValue(args, "--g1-container") ?? "apex-rs0",
+                ArgValue(args, "--g1-redis"),
+                ArgValue(args, "--g1-redis-key") ?? $"apexg1:{g1Fault}",
+                ArgValue(args, "--g1-db") ?? $"apex_g1_{g1Fault.ToLowerInvariant()}",
+                ArgValue(args, "--g1-account") ?? $"g1-fault-{g1Fault.ToLowerInvariant()}").ConfigureAwait(false);
+        }
         // 先读参数：仓储探针是另一套判据，不能把主自测的表头混进它的输出
         // 联调模式：起服务但不跑自测，等服务端与客户端互通装置来连（见 next/tools/ci/interop.sh）
         bool serve = Array.IndexOf(args, "--serve") >= 0;
@@ -1529,8 +1563,27 @@ internal static class Program
     }
 
     /// <summary>跑一个单用例并按失败数取退出码。</summary>
+    /// <summary>成对参数取值：没出现或落在末尾没有值都返回 null（与下面参数循环同一套规矩）。</summary>
+    private static string? ArgValue(string[] args, string name)
+    {
+        int at = Array.IndexOf(args, name);
+        return at >= 0 && at + 1 < args.Length ? args[at + 1] : null;
+    }
+
+    private static int IntValue(string[] args, string name)
+        => ArgValue(args, name) is { } text && int.TryParse(text, out int value) ? value : 0;
+
     private static async Task<int> OnlyAsync(Func<Task> body)
     {
+        // 单用例入口也要把登录凭据路径装配上：全量路线是在 RunAsync 中段注入这几个委托的，
+        // 不装的话「需要登录」的单用例会卡在登录上（回一条 msgId 0 的错误帧），
+        // 看起来像用例自己坏了。只装登录需要的这几项，不碰任何服务端配置。
+        LoginHandler.VerifyPassword = DemoAccounts.Verify;
+        LoginHandler.VerifyTicket = DemoAuth.Tokens.VerifyClaims;
+        LoginHandler.IssueRecoveryCode = RecoveryCodes.Of;
+        LoginHandler.IssueSession = (uid, sessionId, expiresAt) => DemoAuth.Tokens.IssueSession(uid, expiresAt, sessionId);
+        LoginHandler.PermissionsOfUid = uid =>
+            uid == DemoUids.Of("tom") ? new[] { DemoAuth.AdminPermission } : Array.Empty<string>();
         await body().ConfigureAwait(false);
         return SelfTestSuite.ExitCodeForOnly();
     }

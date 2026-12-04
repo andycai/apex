@@ -382,6 +382,7 @@ public static class HealthProbe
         // evicted 非 0 只是窗口被压缩，maxEntries 对着容量看余量。
         sb.Append(",\"dedupeDropped\":").Append(report.DedupeDropped);
         sb.Append(",\"dedupeEvicted\":").Append(report.DedupeEvicted);
+        sb.Append(",\"dedupeExpired\":").Append(report.DedupeExpired);
         sb.Append(",\"maxDedupeEntries\":").Append(report.MaxDedupeEntries);
         sb.Append(",\"handlers\":[");
         for (int i = 0; i < report.Handlers.Count; i++)
@@ -495,7 +496,8 @@ public static class StatsReporter
         }
         // 不传指标就不加字段：老调用方看到的行与以前逐字相同。
         return metrics is { } m
-            ? line + $" dedupeDropped={m.DedupeDropped} dedupeEvicted={m.DedupeEvicted} maxDedupeEntries={m.MaxDedupeEntries}"
+            ? line + $" dedupeDropped={m.DedupeDropped} dedupeEvicted={m.DedupeEvicted}"
+                    + $" dedupeExpired={m.DedupeExpired} maxDedupeEntries={m.MaxDedupeEntries}"
             : line;
     }
 

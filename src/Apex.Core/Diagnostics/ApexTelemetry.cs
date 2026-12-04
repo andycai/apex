@@ -110,6 +110,14 @@ public static class ApexTelemetry
         Meter.CreateCounter<long>("apex.dedupe.dropped", unit: "{request}",
             description: "未获重放保护的请求数（并发在飞超过去重容量或 handler 挂住，非 0 即缺陷）");
 
+    /// <summary>
+    /// 窗口外的同键重发（D1：不重放、也不重新执行，回可重试错误）。非 0 说明有客户端
+    /// 在拿已经出窗口的幂等键重试——该查它的重试节奏，而不是去查去重表。
+    /// </summary>
+    public static readonly Counter<long> DedupeExpired =
+        Meter.CreateCounter<long>("apex.dedupe.expired", unit: "{request}",
+            description: "窗口外同键重发被拒的次数（可重试错误，不重新执行）");
+
     public static readonly Counter<long> OutboxApplied = Meter.CreateCounter<long>(
         "apex.outbox.applied", unit: "{op}", description: "外部副作用投递成功并删掉记录的笔数");
 

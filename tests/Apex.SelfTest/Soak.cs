@@ -118,6 +118,7 @@ public static class Soak
         var (p50, p99, max, samples) = stats.Percentiles();
 
         Console.WriteLine($"  发出 {stats.Sent} / 收到 {stats.Received} / 重发 {stats.Duplicates} 帧");
+        Console.WriteLine($"  被拒 {stats.Rejected} 帧（单独计数，不进延迟样本）");
         Console.WriteLine($"  吞吐 {stats.Sent / (double)seconds:F0} msg/s");
         Console.WriteLine($"  延迟 p50 {p50:F1}ms  p99 {p99:F1}ms  max {max:F1}ms（{samples} 样本）");
         Console.WriteLine($"  托管堆 {(heapStart / 1024.0 / 1024.0):F1}MB → {(heapEnd / 1024.0 / 1024.0):F1}MB" +
@@ -136,6 +137,11 @@ public static class Soak
         SelfTestSuite.Check("[29] 请求不丢帧（收到 == 发出）", stats.Received == stats.Sent,
             $"(发出 {stats.Sent}，收到 {stats.Received})");
         SelfTestSuite.Check($"[29] p99 <= {P99BudgetMs}ms", samples > 0 && p99 <= P99BudgetMs, $"(p99 {p99:F1}ms)");
+        // 拒绝路径必须真的被走到过，否则下面那条「被拒不进延迟样本」在没有任何被拒时也是一条恒绿的断言。
+        SelfTestSuite.Check("[29] 拒绝路径真的被走到（被拒帧单独计数）", stats.Rejected > 0, $"(被拒 {stats.Rejected} 帧)");
+        SelfTestSuite.Check("[29] 被拒应答不进延迟样本",
+            stats.Samples == stats.Received - stats.Rejected,
+            $"(样本 {stats.Samples}，被拒 {stats.Rejected}，收到 {stats.Received})");
         SelfTestSuite.Check("[29] 托管堆增长 <= 10MB（无随请求增长的残留）", heapEnd - heapStart <= HeapGrowthBudgetBytes,
             $"(增长 {(heapEnd - heapStart) / 1024.0 / 1024.0:F1}MB)");
 
@@ -189,6 +195,7 @@ public static class Soak
         Console.WriteLine($"  发出 {stats.Sent} / 收到 {stats.Received} / 登录失败 {stats.LoginFailed}" +
                           $"（超时 {stats.LoginTimeout} / 拒连 {stats.LoginRefused} / 凭据被拒 {stats.LoginRejected}" +
                           $" / 其它 {stats.LoginFailed - stats.LoginTimeout - stats.LoginRefused - stats.LoginRejected}）");
+        Console.WriteLine($"  被拒 {stats.Rejected} 帧（单独计数，不进延迟样本）");
         Console.WriteLine($"  吞吐 {stats.Sent / (double)seconds:F0} msg/s");
         var (p50, p99, max, samples) = stats.Percentiles();
         Console.WriteLine($"  延迟 p50 {p50:F1}ms  p99 {p99:F1}ms  max {max:F1}ms（{samples} 样本）");
@@ -278,6 +285,8 @@ public static class Soak
         long uid = loginRes.PlayerId;
 
         var pending = new ConcurrentDictionary<int, long>();
+        // 故意打成被拒的那几条请求的 RequestId：它们的应答要计数，但不能进延迟直方图。
+        var rejectedProbes = new ConcurrentDictionary<int, byte>();
         using var window = new SemaphoreSlim(InFlightWindow, InFlightWindow);
         // 每个 worker 自己一份取消源：排空之后靠它叫停读者，否则 await 读者会一直等到外层超时
         using var workerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -303,7 +312,22 @@ public static class Soak
                 // 去重回放的响应、或已被回收的请求：没有主的帧直接丢掉，不能当成延迟样本
                 if (!pending.TryRemove(frame.RequestId, out var startedAt)) continue;
                 Interlocked.Increment(ref stats.Received);
+                // 「识别」与「处置」分开：识别无条件做，处置才决定进不进延迟样本。
+                // 合成一句的话，判据会和被测行为同源——旧行为（拒绝也记延迟）下那条
+                // 「样本 == 收到 - 被拒」的等式照样成立，用例永远绿（实测踩过）。
+                // 业务拒绝（幂等键非法）回的是「正常帧 + Code=400」，不是 IsError，两种都要认。
+                bool rejected = frame.IsError || rejectedProbes.TryRemove(frame.RequestId, out _);
+                if (rejected) Interlocked.Increment(ref stats.Rejected);
+                // 被拒的应答不进延迟直方图：它证明的是「服务端按约定拒了」，不是「服务端慢」。
+                // 混进去的话，一次限流/参数错误爆发就能把 p99 说成「服务端卡了」，
+                // 而真正慢的那几次被一堆毫秒级的拒绝样本冲淡——两头都失真。
+                if (rejected)
+                {
+                    window.Release();
+                    continue;
+                }
                 stats.Record(SystemClock.Instance.TimestampMs - startedAt);
+                Interlocked.Increment(ref stats.Samples);
                 window.Release();
             }
         });
@@ -322,6 +346,14 @@ public static class Soak
                 byte[] frame = id % 7 == 0
                     ? SelfTestSuite.MakeProto(MsgIds.GetProfileReq, id, new GetProfileReq { Uid = uid })
                     : SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, id, new AddCoinsReq { Delta = 1 });
+                // 每 13 条塞一条必定被拒的请求（幂等键非法 = 业务码 400，见 [41]）：
+                // 不制造被拒，就永远没人回答「被拒的应答有没有被当成延迟样本」。
+                if (id % 13 == 0)
+                {
+                    rejectedProbes[id] = 0;
+                    frame = SelfTestSuite.MakeProto(MsgIds.AddCoinsReq, id,
+                        new AddCoinsReq { Delta = 1, IdemKey = "$where" });
+                }
 
                 pending[id] = SystemClock.Instance.TimestampMs;
                 history[id % 64] = frame;
@@ -411,6 +443,10 @@ public static class Soak
         public long Received;
         public long Duplicates;
         public long ServerClosed;
+        /// <summary>被拒的应答（错误帧）：单独计数，不进延迟直方图。</summary>
+        public long Rejected;
+        /// <summary>真正进延迟直方图的样本数。与 <see cref="Rejected"/> 互斥，两者相加应等于收到。</summary>
+        public long Samples;
         /// <summary>登录就没成的连接：与「跑到一半被断」分开，否则看输出不知道是入口还是中途。</summary>
         public long LoginFailed;
         /// <summary>登录窗口内没等到应答：多半是测量端自己排队，不是服务端拒了你。</summary>
