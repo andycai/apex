@@ -414,7 +414,7 @@ FAIL [G1-B3] ④ 旧执行迟到的帧冲不掉新执行的帧（重放仍是 FR
 `RequestDeduplicator.cs:325-402` 先查「是否已过期」再查「代号是否相符」，任一不符直接 `return`：
 不写帧、不续期、不删墓碑。所以旧代号写不回新条目，迟到完成也不会复活墓碑。
 
-红→绿（同一个 build 口径，`--dedupe-shards-only`）：
+红→绿（同一个 build 口径，`--dedupe-shards-only`；以下为 `f5fec37` 当轮输出，⑥⑦ 补入前）：
 
 ```text
   PASS [G1-B3] ① 执行中过窗口：同键重试 Expired，执行次数恒 1
@@ -543,19 +543,19 @@ FAIL [G1-B3] ④ 旧执行迟到的帧冲不掉新执行的帧（重放仍是 FR
 $ APEX_WAIT_MS=60000 bash scripts/verify.sh
 === 契约校验通过 ===
 === 架构检查通过（10 项 / 271 个源文件） ===
-[tcp] 断言 expected=1457 actual=1457（失败 0 条）
-[ws]  断言 expected=1457 actual=1457（失败 0 条）
-[kcp] 断言 expected=1457 actual=1457（失败 0 条）
+[tcp] 断言 expected=1459 actual=1459（失败 0 条）
+[ws]  断言 expected=1459 actual=1459（失败 0 条）
+[kcp] 断言 expected=1459 actual=1459（失败 0 条）
 == 全部通过 ==   （exit=0）
 
 $ dotnet run --project samples/Server.Host -- --ask-outcome-only   → 16 PASS
-$ dotnet run … -- --dedupe-shards-only        → 39 PASS
+$ dotnet run … -- --dedupe-shards-only        → 41 PASS
 $ dotnet run … -- --cross-node-stores-only    → 14 PASS
 $ dotnet run … -- --redis-probe 127.0.0.1:6379 → 32 PASS
 $ dotnet build Apex.sln -c Release                                  → 0 Warning(s) 0 Error(s)
 ```
 
-`expected-assertions.txt` 三条传输 1432 → 1445（+13，G1 的过线证据/满表读数/Redis 墓碑）→ 1448（+3，G1-4 的 dedupeExpired 三出口）→ 1451（+3，G1-6 的迟到完成/迟到释放与跨节点入账）→ 1457（+6，G1-B3 的代号/在飞墓碑/淘汰界五条用例）；1395 初值口径标成历史并写明每一刀的增量，原因写在行尾与 commit message 里。
+`expected-assertions.txt` 三条传输 1432 → 1445（+13，G1 的过线证据/满表读数/Redis 墓碑）→ 1448（+3，G1-4 的 dedupeExpired 三出口）→ 1451（+3，G1-6 的迟到完成/迟到释放与跨节点入账）→ 1457（+6，G1-B3 的代号/在飞墓碑/淘汰界五条用例）→ 1459（+2，G1-B3 的 ⑥ CompleteWithoutReply / ⑦ Forget 旧代号用例）；1395 初值口径标成历史并写明每一刀的增量，原因写在行尾与 commit message 里。
 
 > 本机实测时 load average 在 118–167（多 agent 并行）。默认 3000ms 等待会假红（`FAIL [56] 8 条连接同时登录全部成功 (7/8)`，甚至首条登录就 `等待「G2C_LoginResponse」超时（3000ms）`），所以门禁用 `APEX_WAIT_MS=60000 bash scripts/verify.sh` 跑；这是机器负载，不是代码。
 
@@ -599,7 +599,7 @@ APEX_WAIT_MS=60000 dotnet run --project samples/Server.Host -c Release --no-buil
 ### 6.3 其余门禁与点到点的窗口外用例
 
 ```bash
-bash scripts/verify.sh                                         # 9 步全绿（含三传输 1457）
+bash scripts/verify.sh                                         # 9 步全绿（含三传输 1459）
 dotnet run --project samples/Server.Host -- --ask-outcome-only # 16 条
 dotnet run --project samples/Server.Host -- --dedupe-shards-only
 dotnet run --project samples/Server.Host -- --redis-probe 127.0.0.1:6379   # 需要本地 Redis
