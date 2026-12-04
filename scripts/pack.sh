@@ -28,7 +28,7 @@ rm -rf "$OUT"
 
 echo "== 打包（版本 ${VERSION_STR}）=="
 # 打包本身的失败必须让脚本失败：以前是 `| grep ... || true`，打包报错照样往下走。
-PACK_LOG="$(mktemp -t apex-pack)"
+PACK_LOG="$(mktemp -t apex-pack.XXXXXX)"
 # shellcheck disable=SC2086
 if ! dotnet pack Apex.sln -c Release -o "$OUT" --nologo $VERSION_ARG >"$PACK_LOG" 2>&1; then
   grep -E "error" "$PACK_LOG" | sort -u | head -20 >&2
@@ -55,7 +55,7 @@ if ! grep -q "analyzers/dotnet/cs/Apex.SourceGenerator.dll" <<<"$analyzer_listin
 fi
 
 echo "== 冒烟：用这些包编译一个临时工程 =="
-TMP="$(mktemp -d -t apex-pack-smoke)"
+TMP="$(mktemp -d -t apex-pack-smoke.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 
 cat > "$TMP/nuget.config" <<EOF
