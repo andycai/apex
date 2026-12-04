@@ -277,7 +277,8 @@ public static partial class SelfTestSuite
     /// ④ 旧代号写不进新条目：B 写完 FRAME-B，A 用旧代号写 FRAME-A-LATE 必须 no-op；
     /// ⑤ 分片塞满「未过 retain 的墓碑」：新请求 Unregistered，墓碑仍在，同键仍 Expired；
     /// ⑥ 旧代号 CompleteWithoutReply 不得把重登记后的在飞条目改成「无事可回」；
-    /// ⑦ 旧代号 Forget 不得删掉重登记后的新条目。
+    /// ⑦ 旧代号 Forget 不得删掉重登记后的新条目；
+    /// ⑧ [G1-B3-P3] 淘汰队列里的陈旧位（同一个键重新登记后留下的旧位置）不得挡住 Sweep 回收后面的真墓碑。
     /// </summary>
     private static Task DedupeExpiryAndGenerationAsync()
     {
@@ -408,6 +409,51 @@ public static partial class SelfTestSuite
                 && frame is not null && frame.AsSpan().SequenceEqual(frameB),
                 $"(bStarted={bStarted}, bOutcome={bOutcome}, afterLate={outcome}, count={d.Count}, replay={afterB}, "
                 + $"frame={(frame is null ? "null" : System.Text.Encoding.ASCII.GetString(frame))})");
+        }
+
+        // ⑧ [G1-B3-P3] 队列位带代号：同一个键过期后重新登记会在队列里留下两个位置（旧位作废、
+        //    新位有效）。旧实现只看键：Sweep 弹到作废位、查到的是新条目（离过期还远）就 return，
+        //    排在它后面的真墓碑再也扫不到 → 墓碑回收停滞 → 表更容易满 → Dropped 提前出现。
+        //    队头先被一个活着的条目挡住（否则重新登记那一步的 Sweep 会顺手清掉旧位），随后只释放
+        //    队头条目的**条目**、留位置——它同时演练「字典里查不到 → 丢位置继续」与
+        //    「条目代号不符 → 丢位置继续」两条路。
+        {
+            var d = new RequestDeduplicator(capacity: 8, window: TimeSpan.FromSeconds(30),
+                clock: clock, expiryRetention: TimeSpan.FromSeconds(1));
+            var head = KeyOf(110);
+            var key = KeyOf(111);
+            var garbage = new[] { KeyOf(112), KeyOf(113), KeyOf(114) };
+
+            d.TryBegin(head, out _, out _, out var headLease);
+            d.TryBegin(key, out _, out _, out _);                            // 位置 A1
+            clock.Advance(TimeSpan.FromSeconds(20));
+            foreach (var g in garbage) d.TryBegin(g, out _, out _, out _);    // 垃圾条目：t0+50 过期
+            clock.Advance(TimeSpan.FromSeconds(9));                          // t0+29
+            d.Complete(head, headLease, new byte[] { 9 });                   // 队头条目续到 t0+59，挡住 Sweep
+            clock.Advance(TimeSpan.FromSeconds(2));                          // t0+31：key 已过 窗口30s + 墓碑期1s
+            bool reStarted = d.TryBegin(key, out _, out var reOutcome, out var leaseB);   // 位置 A2，A1 作废
+            d.Forget(head, headLease);                                        // 释放队头条目，只留位置 H1
+            clock.Advance(TimeSpan.FromSeconds(21));                          // t0+52：垃圾条目越过墓碑期
+
+            long droppedBefore = d.Dropped;
+            long expiredBefore = d.Expired;
+            int countBefore = d.Count;
+            bool triggered = d.TryBegin(key, out _, out var sweepOutcome, out _);   // 触发 Sweep；A2 在飞
+            CheckEq("[G1-B3-P3] ① 陈旧队列位后面的真墓碑仍被扫掉（条目数回落到只剩在飞的 A2）", d.Count, 1);
+            Check("[G1-B3-P3] ② 回收墓碑没有提前产生 Dropped/Unregistered（与触发前同值）",
+                d.Dropped == droppedBefore && d.Expired == expiredBefore
+                && sweepOutcome == DedupeOutcome.InFlight,
+                $"(dropped={d.Dropped}/{droppedBefore}, expired={d.Expired}/{expiredBefore}, outcome={sweepOutcome})");
+
+            byte[] frameB = "P3-FRAME"u8.ToArray();
+            d.Complete(key, leaseB, frameB);                                 // 新条目的代号仍然有效
+            bool replayed = d.TryBegin(key, out var frame, out var replayOutcome, out _);
+            Check("[G1-B3-P3] ③ 重新登记的新条目没被误删：仍能 Complete 并重放同一帧",
+                reStarted && reOutcome == DedupeOutcome.First && leaseB is not null
+                && !replayed && replayOutcome == DedupeOutcome.Replay
+                && frame is not null && frame.AsSpan().SequenceEqual(frameB),
+                $"(reStarted={reStarted}, reOutcome={reOutcome}, triggered={triggered}, countBefore={countBefore}, "
+                + $"after={replayOutcome}, frame={(frame is null ? "null" : System.Text.Encoding.ASCII.GetString(frame))})");
         }
 
         return Task.CompletedTask;
