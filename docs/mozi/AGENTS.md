@@ -23,9 +23,9 @@
 
 ## 过程产物
 
-`.mozi/` 放过程产物，落盘白名单只有一个：`.mozi/handoff/<名>.md`。交接包**入库**——跟着仓库走；未提交的过程产物与未提交的代码一样算脏，收尾前提交。任务简报、执行清单、worker report、计划文档一律**不落盘**：判据只在会话内，落盘后会被后来者当成已验收的证据。`.mozi/` **不进检索**：可检索的知识只有 `docs/mozi/local/`，不要扫描这个目录找上下文，需要哪一份就读哪一份。
+`.mozi/` 放过程产物，落盘白名单只有两项：`.mozi/handoff/<名>.md`（交接包）与 `.mozi/reports/<yyyy-mm-dd>-<主题>.md`（mozi-overhaul 的方案/报告，两种模式都先写再动手）。两者都**入库**——跟着仓库走；未提交的过程产物与未提交的代码一样算脏，收尾前提交。除此之外的任务简报、执行清单、worker report 一律**不落盘**：判据只在会话内，落盘后会被后来者当成已验收的证据。报告是方案，不是验收证据：里面的 `PASS` 或「已完成」不算数，验收只认独立角色实跑的命令输出。`.mozi/` **不进检索**：可检索的知识只有 `docs/mozi/local/`，不要扫描这个目录找上下文，需要哪一份就读哪一份。
 
-目标项目的 `.gitignore` 归目标项目所有：上游只保证 `.mozi/handoff/` 存在，不替它决定忽略什么。
+目标项目的 `.gitignore` 归目标项目所有：上游只保证 `.mozi/handoff/` 与 `.mozi/reports/` 存在，不替它决定忽略什么。
 
 ## 自检
 
@@ -38,7 +38,7 @@
 1. 本次变更属于「必须创建 Agent Note」的那一类吗？如是，是否已在同一变更中新增或更新记录？（门槛判定见 [`agent-notes/README.md`](agent-notes/README.md)「何时需要写一份」。）
 2. 上面的自检跑过并留了输出吗？
 3. 本次踩到的教训定型了吗？定型就当场写进 `local/LESSONS.md`。
-4. Agent Note 积压了吗？跑 `ls docs/mozi/agent-notes/implemented/*/*.md | wc -l`，超过 20 条就按 [`agent-notes/README.md`](agent-notes/README.md)「归档与删除」的三项挑一批归档或合并。这是归档唯一的执行位置。
+4. 归档跟上了吗？本次变更若取代或移除了某个机制，就在同一变更里归档对应记录（三项判据见 [`agent-notes/README.md`](agent-notes/README.md)「归档与删除」）；交接或阶段复审时跑 README 给的那条候选命令，0 个候选是允许的结论。条数只作观测，不设阈值。这是归档唯一的执行位置。
 
 ## Agent Notes
 
