@@ -65,5 +65,5 @@ README 的目录树与用例编号会过期（自测用例已落在 `tests/Apex.
 
 - 流程、切片、提交、复审 → `mozi-mode`；本技能不重复它。
 - nextmvp 双端（Unity / Fantasy / skynet）→ `next-dev`。Apex 只借了「零反射 + 源生成 + 契约即路由」，没有 ECS / FTask / Roaming / Control Center。
-- Unity 侧不在本仓库：这里只产出 `tools/gen_msgid.py --csharp` 的常量与 proto 生成物。
+- Unity 侧不在本仓库：`MsgIds.cs` / `MsgMeta.cs` 由游戏仓的 `tools/proto/gen.sh` 生成，本仓只出 TS / Go 常量与 proto 描述符。
 - 上线、容量、备份门禁不归本技能；README 里的容量数字是观测，不是承诺。

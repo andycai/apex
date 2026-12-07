@@ -36,7 +36,7 @@ proto/
 tools/
   check_contract.py               离线严格校验 proto/msg_ids 一致性（无 .NET SDK 时的兜底）
   check_arch.py                   架构边界：依赖方向 / 队列 / 时间源 / 零反射 / 所有权（7 条，src + samples）
-  gen_msgid.py                    给 TS / Go 出常量，`--csharp DIR` 给 Unity 客户端出 MsgIds.cs / MsgMeta.cs
+  gen_msgid.py                    给 TS / Go 出常量（客户端 C# 常量归游戏仓 tools/proto/gen.sh）
   gen_proto.sh                    多端 descriptor / csharp 生成
 src/Apex.SourceGenerator/        ← v3 新增，Roslyn IIncrementalGenerator
   ApexGenerator.cs              符号采集 + 诊断编排
@@ -139,8 +139,7 @@ json 管编号与语义（`ids` + `kinds` + `ranges`），`.proto` 只管形状�
 ```bash
 python3 tools/check_contract.py          # 严格校验 + 号段 + 跨仓登录契约比对
 python3 tools/gen_msgid.py               # 生成 generated/msg_ids.ts / .go
-python3 tools/gen_msgid.py --csharp ../next/UnityProject/Assets/Game.HotUpdate/Proto/Gen \
-        --namespace Game.HotUpdate.Proto # 给 Unity 客户端出常量（产物入库）
+# 客户端（Unity）的 MsgIds.cs / MsgMeta.cs 由游戏仓生成：next/tools/proto/gen.sh
 ```
 
 ## 装配（Program.cs）

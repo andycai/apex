@@ -327,7 +327,6 @@ Unity/TS/Go 侧拿常量与 proto 产物：
 
 ```bash
 python3 tools/gen_msgid.py            # → generated/msg_ids.ts, generated/msg_ids.go（入库）
-python3 tools/gen_msgid.py --csharp generated/csharp
 ./tools/gen_proto.sh                  # → generated/csharp + generated/descriptor/messages.pb
 ```
 
