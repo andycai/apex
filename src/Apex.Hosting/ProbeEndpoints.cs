@@ -183,7 +183,7 @@ public static class HealthProbe
                 {
                     // 只让 /healthz 表达「不健康」：/metrics 与 /debug/* 是排障入口，
             // 失去租约或排空时正是最需要它们保持可抓取的时候。做 503 会让监控与排障同时失明。
-            ctx.Response.StatusCode = found ? (healthPath ? StatusFor(unready) : StatusFor(draining)) : 404;
+            ctx.Response.StatusCode = ResponseStatus(found, healthPath, unready);
                     ctx.Response.ContentType = prometheus ? PrometheusText.ContentType : "application/json";
                     ctx.Response.ContentLength64 = bytes.Length;
                     await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
@@ -289,6 +289,14 @@ public static class HealthProbe
 
     /// <summary>摘流 → 503，否则 200。单独暴露是为了能直接断言这个映射。</summary>
     public static int StatusFor(bool draining) => draining ? 503 : 200;
+
+    /// <summary>
+    /// 探针入口的状态码。只有 <c>/healthz</c> 表达「不健康」：排空或失去租约那一刻正是
+    /// 最需要 <c>/metrics</c> 与 <c>/debug/*</c> 的时刻，跟着回 503 等于监控与排障同时失明
+    /// （抓取端只看状态码，503 的 body 直接丢）。
+    /// </summary>
+    public static int ResponseStatus(bool found, bool healthPath, bool unready)
+        => !found ? 404 : healthPath ? StatusFor(unready) : 200;
 
     /// <summary>
     /// 这台机器现在该不该接新流量。<paramref name="draining"/> 是自己要摘，

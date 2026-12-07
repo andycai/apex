@@ -29,6 +29,10 @@ public static partial class SelfTestSuite
             && drainingJson.Contains("\"ok\":false", StringComparison.Ordinal)
             && drainingJson.Contains("\"draining\":true", StringComparison.Ordinal),
             $"({drainingJson})");
+        Check("[65] 摘流时 /metrics 与 /debug/* 仍回 200（排障入口不跟着失明）",
+            HealthProbe.ResponseStatus(found: true, healthPath: false, unready: true) == 200
+            && HealthProbe.ResponseStatus(found: true, healthPath: false, unready: false) == 200,
+            "摘流期间抓不到指标，等于发版时监控和排障一起黑");
         Check("[65] 未摘流时 /healthz 仍是 200",
             HealthProbe.StatusFor(draining: false) == 200
             && servingJson.Contains("\"ok\":true", StringComparison.Ordinal)
