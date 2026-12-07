@@ -35,8 +35,15 @@ GAME_OWNED_IDS = GAME_OWNED_MESSAGES + ("G2C_LoginPush",)
 GAME_OWNED_ENUMS = ("ErrorCode",)
 
 # 两仓并列检出的默认位置；不在这个布局下用环境变量指过去。
-GAME_PROTO_ROOT = Path(os.environ.get(
-    "NEXT_PROTO_ROOT", ROOT.parent / "next" / "UnityProject" / "Assets" / "Proto"))
+# 协议在 2026-11 从 next 的 Unity 工程里搬到仓库根的 Proto/：默认取新位置，
+# 老检出（协议还在 UnityProject/Assets/Proto 下）自动回落到旧位置。
+_NEXT = ROOT.parent / "next"
+GAME_PROTO_CANDIDATES = (
+    _NEXT / "Proto",
+    _NEXT / "UnityProject" / "Assets" / "Proto",
+)
+GAME_PROTO_ROOT = Path(os.environ.get("NEXT_PROTO_ROOT") or next(
+    (path for path in GAME_PROTO_CANDIDATES if path.is_dir()), GAME_PROTO_CANDIDATES[0]))
 
 MESSAGE_RE = re.compile(r"^message\s+(\w+)\s*\{")
 ENUM_RE = re.compile(r"^enum\s+(\w+)\s*\{")
@@ -130,11 +137,20 @@ def parse_fields(path: Path) -> dict[str, list[tuple[int, str, str, str]]]:
     return out
 
 
+def game_file(name: str) -> Path:
+    """游戏端的某个 .proto。next 已把协议摊平到 Proto/ 根，老检出还在子目录里。"""
+    flat = GAME_PROTO_ROOT / name
+    if flat.exists():
+        return flat
+    nested = {"login.proto": "login/login.proto", "error_code.proto": "common/error_code.proto"}
+    return GAME_PROTO_ROOT / nested.get(name, name)
+
+
 def compare_shape(errors: list[str], notes: list[str], proto_path: Path | None = None) -> None:
     proto_path = proto_path or PROTO
     """与游戏端的登录契约逐字段比对。缺那仓时明确 skip。"""
-    game_proto = GAME_PROTO_ROOT / "login" / "login.proto"
-    game_enum = GAME_PROTO_ROOT / "common" / "error_code.proto"
+    game_proto = game_file("login.proto")
+    game_enum = game_file("error_code.proto")
     if not game_proto.exists():
         notes.append(f"[skip] 跨仓登录契约比对：{game_proto} 不存在"
                      "（单独检出 apex 时的正常情况；设 NEXT_PROTO_ROOT 可启用）")
