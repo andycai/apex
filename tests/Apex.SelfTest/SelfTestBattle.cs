@@ -151,17 +151,21 @@ namespace Apex.Demo
                 }
             }
             Check("[78] 同一输入跑 100 次，摘要逐字节相同", identical,
-                $"(首次 {first.Hash64:x16}）");
+                $"（首次 {first.Hash64:x16}）");
 
             // 临时缓冲按线程复用：唯一可能的错法是「别的线程的中间值漏进来」，单线程跑多少遍都看不见。
-            var (racedRuns, concurrentThreads) = ConcurrentRunsMatchSequential();
+            var (racedRuns, concurrentThreads, racedFailure) = ConcurrentRunsMatchSequential();
+            // 断言的强度：800 场 × 8 线程只是抽样，能漏掉极窄的竞态；它的价值在于「一场串了就红」，
+            // 以及顺带证明线程缓冲真的不共享（线程数 < 2 直接判红，不留假绿）。
             Check("[78] 8 线程同时重算，每场摘要与串行参考值一致（临时缓冲不串线程）",
                 racedRuns == 0 && concurrentThreads >= 2,
-                $"(不一致 {racedRuns} 场，实际并发线程 {concurrentThreads}）");
+                string.IsNullOrEmpty(racedFailure)
+                    ? $"（不一致 {racedRuns} 场，实际并发线程 {concurrentThreads}）"
+                    : $"（不一致 {racedRuns} 场，实际并发线程 {concurrentThreads}；首个失败：{racedFailure}）");
 
             // 摘要必须覆盖结果本身，否则"一致"是废话
             Check("[78] 血量确实被改变（不是空跑）", first.Actions > 0 && first.Ticks > 0,
-                $"(回合 {first.Ticks}，出手 {first.Actions}）");
+                $"（回合 {first.Ticks}，出手 {first.Actions}）");
 
             // 换种子必须换结果：否则种子没接进随机源
             var otherSeed = BattleEngine.Run(BuildSampleSetup(seed: setup.Seed + 1));
@@ -295,7 +299,7 @@ namespace Apex.Demo
         /// 必须同时在场，所以返回值里的线程数小于 2 本身就该红。
         /// </para>
         /// </summary>
-        private static (int Mismatches, int Threads) ConcurrentRunsMatchSequential()
+        private static (int Mismatches, int Threads, string Failure) ConcurrentRunsMatchSequential()
         {
             var setups = ConcurrentSetups();
             var expected = new ulong[setups.Length];
@@ -305,27 +309,46 @@ namespace Apex.Demo
             var threads = new ConcurrentDictionary<int, byte>();
             var start = new Barrier(Workers);
             var mismatches = 0;
+            var failure = new string[Workers];
             var workers = new Thread[Workers];
             for (var w = 0; w < workers.Length; w++)
             {
                 var index = w;
                 workers[w] = new Thread(() =>
                 {
-                    threads[Environment.CurrentManagedThreadId] = 0;
-                    start.SignalAndWait(TimeSpan.FromSeconds(30));
-                    for (var r = 0; r < 200; r++)
+                    try
                     {
-                        var slot = (index + r) % setups.Length;
-                        if (BattleEngine.Run(setups[slot]).Hash64 != expected[slot])
+                        threads[Environment.CurrentManagedThreadId] = 0;
+                        start.SignalAndWait(TimeSpan.FromSeconds(30));
+                        for (var r = 0; r < 200; r++)
+                        {
+                            var slot = (index + r) % setups.Length;
+                            var actual = BattleEngine.Run(setups[slot]).Hash64;
+                            if (actual == expected[slot]) continue;
+                            // 只记第一处：串线程时错误会成片出现，后面的是同一原因的重复
+                            Interlocked.CompareExchange(
+                                ref failure[index], $"线程 {index} 槽位 {slot} 得到 {actual:x16}，串行参考 {expected[slot]:x16}", null);
                             Interlocked.Increment(ref mismatches);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        // 屏障超时、线程池资源不足之类的意外不能直接终止进程：那样报出来的是崩溃，不是它真正的失败
+                        Interlocked.CompareExchange(ref failure[index], $"线程 {index} 抛 {e.GetType().Name}: {e.Message}", null);
+                        Interlocked.Increment(ref mismatches);
                     }
                 })
                 { IsBackground = true };
                 workers[w].Start();
             }
-            foreach (var worker in workers) worker.Join();
+            foreach (var worker in workers)
+            {
+                if (!worker.Join(TimeSpan.FromMinutes(2)))
+                    return (Math.Max(mismatches, 1), threads.Count, "线程未在 2 分钟内退出（死锁或无限循环）");
+            }
 
-            return (mismatches, threads.Count);
+            var first = Array.Find(failure, f => f != null);
+            return (mismatches, threads.Count, first ?? string.Empty);
         }
 
         /// <summary>2/4/6/8/10/12 个单位：缓冲大小各不相同，任何一场都可能踩到另一场的大小。</summary>

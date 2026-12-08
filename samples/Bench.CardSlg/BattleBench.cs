@@ -94,13 +94,14 @@ namespace Apex.Bench
                 Console.WriteLine($"  线程 CPU：读不到（平台不支持或系统调用失败，{cpuSkipped} 轮缺数），只有 wall-clock 数字");
             else
                 Console.WriteLine($"  线程 CPU：p50 {Pc(500):0.000}ms  p99 {Pc(990):0.000}ms  max {cpuSamples[cpuCount - 1] / 1_000_000.0:0.000}ms（排除调度抢占{(cpuSkipped > 0 ? $"，{cpuSkipped} 轮缺数" : "")}）");
-            Console.WriteLine($"  每场分配 {allocated / (double)rounds:0.0}B（{rounds} 轮共 {allocated / 1024.0:0.0}KB）  GC0/1/2 {gen0}/{gen1}/{gen2}");
+            Console.WriteLine($"  每场分配 {allocated / (double)rounds:0.0}B（{rounds} 轮共 {allocated / 1024.0:0.0}KB；不含预热轮与基准自身的样本数组）  GC0/1/2 {gen0}/{gen1}/{gen2}");
             // 单线程:线程数 = 秒/场 → 一个核每秒能仲裁 1000/p99 场
             Console.WriteLine($"  单核吞吐 ≈ {1000.0 / p99:0} 场/s（按 p99 保守估）");
             Console.WriteLine($"  1000 场/s 需要的核数 ≈ {Math.Ceiling(1000 * p99 / 1000.0):0} 个");
 
-            // 判据：p99 < 5ms，即单核能仲裁 200 场/s 以上，跨服服才不需要专门为战斗开一组机器；
-            // 且 %d 轮里摘要必须一致——耗时不稳还能接受，结果不唯一等于整个校验机制失效。
+            // 判据：摘要必须一致——耗时不稳还能接受，结果不唯一等于整个校验机制失效。
+            // 耗时阈值只当哨兵（p99 < 5ms ≈ 单核 200 场/s 以上）：本机负载会把同一份代码的
+            // wall p99 抬高几十倍，拿它当引擎指标等于在优化别的进程（见 CpuClock 的说明）。
             var ok = p99 < 5.0 && mismatches == 0;
             Console.WriteLine(mismatches == 0
                 ? "  结果一致性：全部轮次摘要相同"

@@ -52,9 +52,6 @@ namespace Apex.Bench
             }
         }
 
-        /// <summary>当前平台能否读到线程 CPU 时间。</summary>
-        public static bool Available => ProbeOk;
-
         /// <summary>
         /// 当前线程累计 CPU 时间（纳秒）。读不到时返回 <b>-1</b>：返回 0 会和「运算几乎不花时间」
         /// 混成一回事，而两者结论正好相反。
