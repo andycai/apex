@@ -275,6 +275,51 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 - 不可破坏：Mongo 乐观锁的两条分支（`InsertOne` 撞 `_id`、`ReplaceOne` 带 `Version`）；MySQL 的 `UseAffectedRows=true` 与 `utf8mb4_bin` 前提；围栏字段的 `$set` 语义；分区写的赋值顺序。
 - 判据：`verify.sh` 输出 0；`./scripts/verify_mongo.sh`、`./scripts/verify_mysql.sh` 都输出 `== 仓储实测通过 ==`。
 
+#### 阶段 5 执行记录（2026-12-08，第一片：只读调查）
+
+调查只跑 `grep`/`sed`/`wc`，未改 `src/`。先把「五组同构 Store 各写一遍什么」逐段量出来。
+
+**1. 键集分页壳 `LoadAllChunkedAsync`（重复 2 份，最大的一块）**
+
+| 位置 | 行数 |
+| --- | --- |
+| `src/Apex.Persistence.Mongo/MongoTimerStore.cs:161-205` | 45 |
+| `src/Apex.Persistence.MySql/MySqlTimerStore.cs:173-243` | 71 |
+
+`实测`：两份的控制流逐句对应——`chunkSize <= 0` 抛、游标状态、`page.Count == 0` 终止、逐条 `seen > limit` 抛**同一句话**、`page.Count < chunkSize` 终止、推进游标。真正的方言只有「按游标取一页」（Mongo：`(due_at, _id)` 复合过滤；MySql：`(due_at, owner_kind, owner_key, timer_id)` 行比较）与文档/行→`TimerOwner` 的映射。共同骨架约 25 行 × 2 份 = **50 行**。
+
+**2. 超时壳（`CreateLinkedTokenSource` + `CancelAfter`）：同一语义 8 份实现、38 个调用点**
+
+| 位置 | 形态 |
+| --- | --- |
+| `MongoTimerStore.cs:242-246`、`MongoStateRepository.cs:410-414`、`MongoPartitionedStateRepository.cs:461-465` | 私有 `LinkedTimeout` 各 5 行（3 份，15 行），调用点 8+5+4 |
+| `MongoAuditSink.cs:81-82`、`MongoOutboxStore.cs:124-125`、`131-132`、`142-143` | 内联 4 处（8 行） |
+| `MySqlOptions.cs:107-112`（`MySqlSession.LinkedTimeout`） | 已集中 1 份，21 个调用点 |
+
+`推断`：Mongo 侧 7 份是「同一个 3 行函数被抄了 7 次」；MySql 侧早已收成一份，说明这条收敛在项目里本来就成立，只是没跨工程落。
+
+**3. 容量守卫（取 `limit + 1` → 超限抛而不是截断）**
+
+- 定时器：4 处（`MongoTimerStore.cs:139-146`、`MongoTimerStore.cs:186-193`、`MySqlTimerStore.cs:136-161`、`MySqlTimerStore.cs:173-219`），四处用**同一句** `定时器总数超过上限 {limit}：…（调大 TimerOptions.RecoveryLimit 或分批迁移）`。
+- outbox：2 处（`MongoOutboxStore.cs:140-149`、`MySqlOutboxStore.cs:101-127`），另一句同一文案。
+- 参数校验 `limit/chunkSize/batch <= 0`：10 处，两种文案（`上限必须为正数` ×8、`分页大小必须为正数` ×2、`批量必须为正数` ×1 中的前两类落入两侧适配器）。
+
+**4. 序列化：不可合并（格式不同，不是壳）**
+
+Mongo 走驱动 `ToBsonDocument/ToBson`（`MongoStateRepository.cs:215`、`MongoPartitionedStateRepository.cs:203/225/275/375`），MySql 走 `JsonSerializer`（`MySqlPartitionedStateRepository.cs:97-111`、`MySqlStateRepository.cs:109-116`）。两边落库字节完全不同，抽公共层只会把「两种格式」变成「一种格式 + 一层 if」——直接排除。
+
+**5. 重试与指标：已经统一，本阶段无事可做**
+
+`Apex.Core/Persistence/ResilientStateRepository.cs`（`ResilienceKernel`，`Interlocked` 计数在 `:84`、`:103`）与 `ResilientStores.cs`（批写 / outbox / 定时器三个装饰器）已经是唯一实现，适配器里没有任何重试或计数代码。计划里「重试、指标」这两项在动手前就已经是零重复（`实测`：`grep -rn "Interlocked.Increment|Metric|Counter" src/Apex.Persistence.*` 无命中）。
+
+**6. 其余实现盘点**
+
+内存实现四处（`InMemoryTimerStore`、`Outbox.cs:95` 的 `InMemoryOutboxStore`、`AuditLog.cs:96` 的 `InMemoryAuditSink`、`IStateRepository.cs:146` 的 `InMemoryStateRepository`）不含超时与分页，只有 `Outbox.cs:120` 一处 `limit <= 0`；`Apex.Persistence.Redis/RedisCrossNodeStores.cs` 的三个 store（去重/绑定/配额）不在这五组同构 Store 里。两者都不进入骨架。
+
+结论先行：这一阶段的真实可抽量比计划小一个数量级。 可抽的重复 = 分页壳 50 行 + 超时壳 8 份实现 23 行 + 容量守卫 6 处约 18 行 ≈ **90 行**，扣掉骨架自身约 50 行，净省 **−40 至 −60 行**，而计划写的是 **−600 至 −1k 行**。差额不是没找对地方，是「五组同构」里只有三组真的同构：SchemaVersion 两侧只共享 2 行参数校验，BattleRecording 两侧的差异在表结构/文档形状而不在壳。这条和阶段 4 一样，属于计划里的估算被实测推翻——记下来，不悄悄改口。
+
+下一步（顺序即提交顺序）：①骨架落 `Apex.Core/Persistence/`（`internal` + `InternalsVisibleTo`，见 Agent Note）；②Mongo/MySql 各自改为调骨架，方言层只留查询文本与映射。
+
 ### 阶段 6：低风险精简（预计 −2.7k 至 −4.5k 行）
 
 - 拆分 `ServerHost.cs`（2119 行）、`Actor.cs`（1124 行）、`Session.cs`（841 行），同时找出并删除死分支。
