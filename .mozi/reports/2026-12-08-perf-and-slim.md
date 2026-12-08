@@ -357,6 +357,60 @@ Mongo 走驱动 `ToBsonDocument/ToBson`（`MongoStateRepository.cs:215`、`Mongo
 - 合并 samples 与 Bench 里的重复探针。
 - 判据：`verify.sh` 输出 0；`check_arch.py`、`check_contract.py` 通过。
 
+#### 阶段 6 执行记录之一：`ServerHost.cs` 按职责拆成 partial 文件（2026-12-09）
+
+**范围与提交**（`实测`）：分支 `mozi-perf-slim`，基线 `165709d`，源码提交 `438bcf5`（`refactor(host): ServerHost 按职责拆成 7 个 partial 文件 + ServerOptions 独立成文件`）。只动 `src/Apex.Core/Server/ServerHost.cs` 一个文件的内容；`Actor.cs`、`Session.cs` 未触碰（见本节末尾「未拆部分」）。任务文字里写的路径 `src/Apex.Core/Hosting/ServerHost.cs` 不存在，实际路径是 `src/Apex.Core/Server/ServerHost.cs`，按实际路径执行。
+
+**拆分依据**：按「字段被谁读、方法在什么时机被调用」切，不按行数切。同一份状态只被一组方法使用，就把状态和这组方法一起搬走；跨组共享的字段（`_sessions`、`_metrics`、`_options`、`_stopping`、`_pipeline`、`_claims`、`_ownership` 等）全部留在主文件，所以没有任何字段被提升可见性或改成静态。
+
+| 新文件 | 行数 | 搬走的方法（原文件行号） | 切分依据 |
+| --- | --- | --- | --- |
+| `ServerOptions.cs` | 396 | `ServerOptions` 类型整体（原 19–402） | 独立类型，不是 `ServerHost` 的成员；留在主文件会让主文件 384+527=911 行，判据 7 不可达 |
+| `ServerHost.Cluster.cs` | 173 | 原 480–645：`UpdateCluster` / 归属判定 / `Forwarder` / `MeshObservability` / `AttachMesh` / `OnMeshLinkClosed` / `MeshLinkClosed` / `_meshClosesObserved` / `MeshClosesObserved` | 全部只服务 `_ownership` / `_forwarder` / `_mesh` / `_meshGate` 四个字段——运行期换环与网格观测是同一件事（环变了才有「谁负责谁」） |
+| `ServerHost.Diagnostics.cs` | 71 | 原 647–712：`IsDraining` / `BeginDraining` / `Error` / `Notice` / 三个通知计数 / `Notify` | `_stopping` 的只读出口 + `Error`/`Notice` 事件与「通知抛异常不许外溢」的计数，是宿主对编排系统的唯一观测面 |
+| `ServerHost.Fencing.cs` | 101 | 原 714–806：`FencedWrite` / `FencedWrites` / `_fencedWrites` / `_fencedHandling` / `FencedSettleTimeout` / `OnFencedWriteAsync` / `RaiseFencedWrite` | 围栏拒绝是一组自洽的事件 + 去重 + 结算，与登录/踢人无关 |
+| `ServerHost.LoginClaims.cs` | 135 | 原 1207–1334：`RecordClaimAsync` / `RecordClaimCoreAsync` / `IsCurrent` / `RepairClaimAsync` / `ClaimSweepLoopAsync` / `SweepClaimsAsync` | 只碰 `_claims` / `_claimChain` / `_myClaims`，且只有登录与扫描两个入口 |
+| `ServerHost.Kick.cs` | 170 | 原 1336–1495：`KickDeviceAsync` / `KickUserAsync` / `KickSessionAsync` / `Target` / `SendRedirectAsync` / `KickDuplicateLoginAsync` | 踢人是对外动作面（三个入口一个实现 + 重定向），与入站处理链正交 |
+| `ServerHost.Rpc.cs` | 200 | 原 1532–1719：`ProcessRpcResponse` / `CodeOf` / `Describe` / `RewriteRequestId` / `TerminalAsync` / `DedupeHandle` / `CompleteDedupeAsync` / `ForgetDedupeAsync` / `QuotaAllowsAsync` / `RecordBindingAsync` / `DropBindingAsync` / `LookupPlayerNodeAsync` | 全是入站处理链的叶子：应答解包、去重收尾、配额、绑定/分布表读写，彼此共享 `_dedupe` / `_quotaStore` / `_bindings` |
+| `ServerHost.Process.cs` | 411 | 原 1721–2118：`ProcessAsync` | 单方法 397 行，是整条入站管线的编排；它读上面所有组的状态，放在自己的文件里才不至于把主文件重新撑大 |
+| `ServerHost.cs`（主文件） | 527 | 保留：字段 19–56、属性 58–92、构造 94–229、`RebuildPipeline` 230、`StartAsync` 232、`SweepLoopAsync` 245、`SweepDeadlines` 260–306、`StopAsync` 307、`StopCoreAsync` 325、`DisposeAsync` 352、`DisposeCoreAsync` 361、`CountUnauthenticated` 383、`OnConnected` 391、`OnDisconnected` 462、`CompleteLogin` 472–498、`Detach` 499–522、`OnData` 523 | 「字段 + 构造 + 生命周期编排」这一层：启动/停止/摘流的顺序、以及未认证名额的两端 |
+
+**被迫留在主文件的两个方法（硬约束，不是口味）**（`实测`）：`tools/check_arch.py:73-77` 的「注册表唯一写者」规则把 `\bPlayers\.(Bind|Unbind)\(` 的白名单钉死为 `Server/ServerHost.cs`。全仓 `Players.Bind` 只出现在 `CompleteLogin`（现主文件 486 行）、`Players.Unbind` 只出现在 `Detach`（现主文件 511 行）。要把它们搬走，只有改 `check_arch.py` 白名单一条路——那是**放宽一条架构门禁来迁就文件切分**，违反「零行为变化」的口径，所以选择把这两个生命周期入口留在主文件，并在提交信息里写明原因。
+
+**结构等价性证明**（`实测`）：拆分用脚本按显式行范围整块搬运，搬完对原始 2119 行与新的 9 个文件做行级多重集比对——`only-original = 1`（只有旧类声明那一行：`public sealed class ServerHost : ...`），`only-new = 66`（8 份文件头的 `using`/`namespace`/类声明/括号）。**没有任何一行方法体、注释、字段被改写**：总行数 2119 → 2184，净增 65 行全部是文件头。
+
+判据实测原文（`实测`，全部在 `438bcf5` 的工作树上跑，工作区干净；`uptime` 为 8 核 Mac，同机另有他人在跑 Unity 批量构建与一台虚拟机，load 因此偏高——这是本机常态，按任务要求只记录、不改断言）：
+
+1. `bash scripts/verify.sh` → `== 全部通过 ==`（第二次运行；load averages: 11.27 13.74 8.63）。**第一次运行有 1 条红**，原文与处置：
+   - 第一次（load 9.90 8.25 5.06）：`FAIL [42] 只连不发的连接被服务端断开 (ServerCounters { Connections = 1, Accepted = 1, ... })`，`[tcp] 断言 expected=1467 actual=1460（失败 1 条）`。
+   - 该用例在 `tests/Apex.SelfTest/SelfTestConnectionDeadlines.cs:62-90` 用 `ManualClock` + 显式 `SweepDeadlines()`，判据只看时钟，理论上与负载无关；`SweepDeadlines`（主文件 260–306）逐字未动，`Detach` 未动，行级多重集比对也证明没有改写到这些行。
+   - 处置：**没有改任何断言**。先单独重跑 tcp 全量自测（load 20.93 14.31 8.09）：`[42]` 的 14 条断言全部 `PASS`；再跑完整 `verify.sh`（load 11.27）：三传输全绿。两次重跑都没有复现，因此把它记为**一次未复现的环境性假红**，不是本次拆分引入的回归（同时也承认：未能定位到确切成因）。
+2. 三传输：`[tcp] 断言 expected=1467 actual=1467（失败 0 条）`、`[ws] 断言 expected=1467 actual=1467（失败 0 条）`、`[kcp] 断言 expected=1467 actual=1467（失败 0 条）`。
+3. `dotnet build samples/Bench.CardSlg -c Release` 后跑 `--battle-bench 20000 --battle-units 12`（load 110.85 42.48 21.74）：`每场分配 168.0B（20000 轮共 3281.3KB…）`、`GC0/1/2 0/0/0`、`20000 轮摘要与首轮相同`（摘要 `d8f11a8694b22897`）、`线程 CPU p50 0.010ms ≤ 0.025ms`，四条判据全 ✓，`== 战斗重算基准通过 ==`。
+4. `dotnet run --project samples/Server.Host -c Debug --no-build -- --ask-outcome-only`（load 126.38 50.34 25.04）：退出码 0，`^  PASS` 19 行、`^  FAIL` 0 行（阶段 2 的等待器池回归面原样通过）。
+5. `python3 tools/check_arch.py` → `=== 架构检查通过（10 项 / 281 个源文件） ===`。文件数 281 相对基线 273 的 +8 **就是本次新增的 8 个文件**（`git ls-tree -r 165709d --name-only src/ | grep -c '\.cs$'` = 146 → `HEAD` = 154，+8）；规则条数不变（7 条文本 RULES + 1 条 PROJECT_RULES + 依赖方向/零依赖 2 项 = 10）。
+6. `git diff -U0 165709d..HEAD -- src/ | grep -E "^[+-].*public (interface|record|class|sealed|abstract)"` 原文（10 行，全部是移动/加 `partial`，没有一行是新增或删除的公开成员）：
+   ```text
+   +public sealed partial class ServerHost            （×8：8 份 partial 文件头）
+   -public sealed class ServerOptions
+   -public sealed class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthenticator
+   +public sealed partial class ServerHost : ITransportSink, IAsyncDisposable, ISessionAuthenticator
+   +public sealed class ServerOptions
+   ```
+   两对 `-`/`+` 是「同一个类型换了个文件 / 加了个 `partial`」的字面配对：`ServerOptions` 的成员逐个都留在 `ServerOptions.cs` 里、`ServerHost` 的接口实现列表逐字未变。公开 API 的净变化为 0。
+7. `wc -l`：主文件 `527`（目标 ≤700 ✓）；新文件 173 / 71 / 101 / 170 / 135 / 200 / 411 / 396。
+
+**Agent Note 判定**（`实测`，按 `docs/mozi/agent-notes/README.md:70-89` 的闭集逐条判）：`skip: 不在闭集`。四条命中条件逐条不成立——没有改对外契约（判据 6）；没有放弃真实备选（本片真正的取舍只有一条：`Players.Bind`/`Unbind` 搬走并放宽 `check_arch.py` 白名单，还是留在主文件；选后者的理由在提交信息与本节，而「改门禁」才是需要记录的决策级变更，本片没有改）；没有移除或取代既有决策（文件位置不是决策）；没有形成新的归属/依赖约束（切分不新增跨包引用，`check_arch.py` 的既有约束反而决定了切法）。另外按 README「明确不写的三类」，纯文件搬运也正属于「无取舍的跨文件修改」。
+
+未拆的部分及位置（`实测`）：
+- `src/Apex.Core/Actors/Actor.cs` 1396 行、`src/Apex.Core/Sessions/Session.cs` 841 行——方案第 3 节列的三文件拆分只做了 `ServerHost.cs` 一个。任务给定的硬约束是「一个文件一个切片」：它们更热（`Actor.cs` 承载 Actor 生命周期与邮箱、`Session.cs` 承载拆包与串行队列），混在同一片里一旦判据变红就无法归因。**这两个文件的行数与内容本轮零改动**。
+- `ServerHost.cs` 内没有再往上抽的职责：剩余 527 行里 136 行是构造（94–229，字段赋值的顺序本身是契约），其余是生命周期编排与未认证名额的两端，再拆就得把「先摘流再排空」的顺序拆到两个文件里——那会让顺序不可读，收益为负。
+- 方案第 3 节阶段 6 的另外三项（注释叙事收敛到 ARCHITECTURE、合并 samples/Bench 重复探针、删死分支）本轮未动，留给后续切片。
+
+风险与口径：
+- 净行数是 **+65 行**，不是减少。这与阶段 5 同一种偏差：文件切分的目的是可读性与归因面，不是行数；别把它记进「精简战绩」。
+- 拆分的可维护性代价：`partial` 之间的字段可见性对读者是隐式的（读 `Process.cs` 时要回主文件看 `_dedupe` 的定义）。缓解是文件名即职责 + 主文件保留全部字段，字段没有散落。
+
 ## 4. 预期合计
 
 | 项 | 预期 |
