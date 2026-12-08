@@ -61,11 +61,15 @@
   `ActorSystem` 还活着，这个网恒为 0，等于没测）+ `OnHandlerError` 恰好一次。同一文件的 `AskTimeoutSemantics` / `OutcomeUnknownIsNotReplayed` /
   `CommitFailureIsUnknown` / `SealedActorRejectsQueued` / `ShedReleasesDedupeKey` 锁住四态语义。
 - `EveryAskHasItsOwnTimerAsync`（同文件）证明上一条最后那句：连续 200 轮「同一 Actor 排队 + 1~3ms 超时」，
-  每轮都必须在 `APEX_WAIT_MS`（至少 15s）内以 `TimeoutException` 结束。**先让它变红过**：把「补炮」退回旧语义，
-  200 轮里 4~7 轮丢计时器（`预期 0，实际 4`，宽限 15s）；换回新语义 0 轮。宽限最初写的 `timeout+2000ms`
-  不足以区分「丢计时器」和「线程池饿」，改口径后重做才站得住。**它钉不到 `Disarm` 的代号守卫**：
-  清空时长里 200 轮各自是新实例新 `Clock`，只删守卫整套 1467 条仍全绿（实测）——那行守卫是防御性的，
-  目前只有锁序推理（`_timerSync` 最内层、`RentAsk` 出锁后才 `Arm`、`ReturnAsk` 在 `Detach` 返回之后），没有测试证据。
+  每轮都必须在 `APEX_WAIT_MS`（至少 15s）内以 `TimeoutException` 结束，**首次丢就停**。**先让它变红过**：把「补炮」
+  退回旧语义 → `预期 0，实际 1`（宽限 15s，整轮 33s）；换回新语义 0 轮。宽限最初写的 `timeout+2000ms`
+  不足以区分「丢计时器」和「线程池饿」，改口径后重做才站得住。
+  **补炮不是只给跨代交错用的**：探针实测每次 `--ask-outcome-only` 进入 54 次，`late` 落在 `-0.7 ~ -0.3ms`——
+  `CancelAfter` 只收整毫秒而 `DeadlineAfter` 保留亚毫秒，计时器会比截止时刻早零点几毫秒响，`Fire` 看到
+  「没到点」就 return 的话这一代就再无计时器。把这条叫「迟到的炮」容易让人以为它只给池复用善后。
+  **它钉不到 `Disarm` 的代号守卫**：清空时长里 200 轮各自是新实例新 `Clock`（超时路径不回池），
+  只删守卫整套 1467 条仍全绿（实测）——那行守卫是防御性的，目前只有锁序推理（`_timerSync` 最内层、
+  `RentAsk` 出锁后才 `Arm`、`ReturnAsk` 在 `Detach` 返回之后），没有测试证据。
   GC 网也自带阳性对照（先故意漏读一条失败的 `Task`，同一套扫描必须报到 `UnobservedTaskException`），
   不再靠 `WeakReference` 猜网活没活。
 - `dotnet run --project samples/Server.Host --no-build` 连跑两次均 `PASS=1464 FAIL=0`（断言账本等值比对）；
