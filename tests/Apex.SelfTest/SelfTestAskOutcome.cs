@@ -42,6 +42,7 @@ public static partial class SelfTestSuite
         await CommitFailureIsUnknownAsync().ConfigureAwait(false);
         await SealedActorRejectsQueuedAsync().ConfigureAwait(false);
         await LateFailureIsReportedAsync().ConfigureAwait(false);
+        await EveryAskHasItsOwnTimerAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -58,11 +59,18 @@ public static partial class SelfTestSuite
     {
         const string marker = "late-failure-probe";
 
+        // 先证明这张网自己是会红的：故意漏读一条失败的 Task，同一套 GC 扫一遍必须抓到它。
+        // 没有这一条，「0 次未观察异常」也可能是装置失灵（旧版本就踩过：GC 时 system 还被探针抓着）。
+        DropFaultedTask();
+        var controlCaught = ForceGcSweep();
+
         // 整个探针放在不进内联的辅助方法里，返回值只有结论：用例自己不留 system→actor→mailbox 的链。
         var (outcome, reported) = await RunLateFailureProbeAsync(marker).ConfigureAwait(false);
         // 探针返回后 system 与等待器才真正没有强引用，GC 才有资格把「没人读的故障任务」报出来。
         // 放在探针内部跑等于什么都没测（那时 system 还活着）。
         var unobserved = ForceGcSweep();
+        Check("[RAsk] GC 网自检：故意漏读的失败 Task 会被报到 UnobservedTaskException",
+            controlCaught >= 1, $"自检抓到 {controlCaught} 条");
         // 结构性检查：等待器类型里没有 Task，就没有「没人读的故障任务」这种东西。
         var (waiterFound, noTask) = WaiterHasNoTask();
 
@@ -86,6 +94,11 @@ public static partial class SelfTestSuite
             $"等待器内无 Task={noTask}、OnHandlerError {reported} 次、未观察异常 {unobserved} 次");
     }
 
+    /// <summary>漏读一条失败的 Task：只用来验证下面那张 GC 网真的会红。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DropFaultedTask()
+        => _ = Task.FromException(new InvalidOperationException("gc-net-self-test"));
+
     /// <summary>在探针返回之后跑：三轮 GC + 终结器，数一数 TaskScheduler 报出的未观察异常。</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int ForceGcSweep()
@@ -103,6 +116,59 @@ public static partial class SelfTestSuite
             return Volatile.Read(ref unobserved);
         }
         finally { TaskScheduler.UnobservedTaskException -= OnUnobserved; }
+    }
+
+    /// <summary>
+    /// 每一条排队中的请求都必须真的挂着自己的计时器：等待器是池化的，上一发的 <c>Detach</c> 可能迟到，
+    /// 它撤计时器时若不看代号，就会把后来那一发刚排上的 timer 一起拆掉——那条请求从此永远等不到超时，
+    /// 调用方（重试表、宿主）就被一条永不返回的 Ask 钉住。
+    /// 用一条被占住的处理队列把这个竞态连跑几百轮：任何一轮丢计时器都会在宽限时间内等不到结局，断言变红。
+    /// </summary>
+    private static async Task EveryAskHasItsOwnTimerAsync()
+    {
+        var repo = new InMemoryStateRepository<PlayerState>();
+        var system = new ActorSystem((id, clock) => new AskProbeActor(id, repo, clock));
+        var id = new ActorId("askprobe", "timer");
+        try
+        {
+            var entered = NewSignal();
+            var release = NewSignal();
+            // 摆着不动的这一发要给足时间：下面几百轮真的在等超时（定时器粒度 ~15ms），跑完可能要几秒。
+            var holding = system.AskAsync<string>(id, new HoldProbe(entered, release), TimeSpan.FromMinutes(5));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+            var lost = 0;
+            var wrong = 0;
+            for (var i = 0; i < 200; i++)
+            {
+                var timeoutMs = 1 + (i % 3);
+                var pending = system.AskAsync<string>(id, new HoldProbe(NewSignal(), NewSignal()),
+                    TimeSpan.FromMilliseconds(timeoutMs));
+                // 宽限给到 timeout+2000ms：只有「计时器根本没挂上」才会跨过它，慢机器不会误报。
+                var grace = TimeSpan.FromMilliseconds(timeoutMs + 2000);
+                Exception? failure = null;
+                try
+                {
+                    failure = await FailureOf(pending).WaitAsync(grace).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // 宽限内没结束 = 这一发的计时器丢了，不是「超时被正确上报」。
+                }
+                if (failure is null) lost++;
+                else if (failure is not TimeoutException) wrong++;
+            }
+
+            CheckEq("[RAsk] 排队的请求都以 TimeoutException 结束（不是别的失败）", wrong, 0);
+            CheckEq("[RAsk] 没有一条请求因为计时器被迟到的 Detach 拆掉而永不返回", lost, 0);
+
+            release.TrySetResult();
+            await holding.AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { await system.DisposeAsync().ConfigureAwait(false); } catch (Exception) { }
+        }
     }
 
     /// <summary>
@@ -126,9 +192,10 @@ public static partial class SelfTestSuite
                     handed.TrySetResult();
                 }));
         string? outcome;
+        var pending = default(ValueTask<string>);
         try
         {
-            var pending = system.AskAsync<string>(id, new HoldThenThrowProbe(entered, release, marker),
+            pending = system.AskAsync<string>(id, new HoldThenThrowProbe(entered, release, marker),
                 TimeSpan.FromMilliseconds(150));
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             outcome = (await FailureOf(pending).ConfigureAwait(false))?.GetType().Name;
@@ -139,6 +206,10 @@ public static partial class SelfTestSuite
         finally
         {
             await system.DisposeAsync().ConfigureAwait(false);
+            // 断开状态机对 system 的强引用：否则它活到本方法的状态机被回收为止，
+            // 返回后那几轮 GC 里终结器根本没有机会报未观察异常（网恒绿 = 没测）。
+            pending = default;
+            system = null!;
         }
         return (outcome, Volatile.Read(ref reported));
     }

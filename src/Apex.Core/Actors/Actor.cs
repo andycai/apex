@@ -133,6 +133,8 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         // 而等待器是池化的——没有这个代号，一次迟到的超时就会打在下一个请求头上。
         private long _arm;
         private long _nextArm;
+        // 这一代武装用的代号：Detach 靠它判断「现在挂着的 timer 还是我这一发吗」。
+        private long _curGen;
 
         public object Message { get; private set; } = null!;
 
@@ -149,8 +151,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         /// </summary>
         public void Reject(Exception error)
         {
-            // 异常先落地再改状态：等待方看到 <see cref="WasRejected"/> 时一定能读到它，
-            // 而不是被迫报「结果未知」。被拒绝的实例不回池（见 Release），所以这里不必担心被复用抹掉。
+            // 异常先落地再改状态：等待方看到 <see cref="WasRejected"/> 时一定能读到它，而不是被迫报「结果未知」。
+            // 实例可能被复用（Reject 赢了 SetException 就照常回池），下一轮 Prepare 会把状态与这条原因一起复位，
+            // 所以这里不必担心被抹掉。
             _rejection = error;
             if (Interlocked.CompareExchange(ref _state, Rejected, Queued) == Queued) SetException(error);
         }
@@ -203,9 +206,23 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             _core.Reset();
             var gen = Interlocked.Increment(ref _nextArm);
             Volatile.Write(ref _arm, gen);
+            Volatile.Write(ref _curGen, gen);
             // 上一个 Clock 已经放过炮：它永久处于已取消态，只能换一个（异常路径，不是快路）。
             if (_clock is null || _clock.IsBroken) _clock = new Clock(this);
-            _clock.Arm(gen, timeout);
+            try
+            {
+                _clock.Arm(gen, timeout);
+            }
+            catch
+            {
+                // 负数的 timeout 会让 CancelAfter 抛 ArgumentOutOfRangeException：
+                // 这时订阅已经挂着、实例也已经从池里取走了，不清掉就每犯一次漏一条。
+                _callerReg.Dispose();
+                _callerReg = default;
+                _owner = null;
+                owner.ReturnAsk(this);
+                throw;
+            }
             if (ct.CanBeCanceled)
                 _callerReg = ct.Register(static (s, token) =>
                 {
@@ -230,7 +247,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         {
             _callerReg.Dispose();
             _callerReg = default;
-            _clock?.Disarm();
+            _clock?.Disarm(Volatile.Read(ref _curGen));
         }
 
         /// <summary>
@@ -276,9 +293,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             private CancellationTokenSource _cts = new();
             private readonly AskItem _item;
             private long _gen;
+            // Arm 与 Disarm 都改同一个 CTS 的 timer，必须串行：一次迟到的 Disarm 会把
+            // 后来的请求刚排上的 timer 一起拆掉，那个请求就永远等不到超时。
+            // 每实例一把（不跨请求共享），成本只是两次无竞争的 Monitor 进出。
+            private readonly object _timerSync = new();
             // 这一次武装的截止时刻（MonotonicTimer 时间戳）。
             // 计时器回调不会告诉我们是哪一代排的队，只能靠时刻判断：「现在还没到点」就说明这一炮属于上一代。
             private long _deadline;
+            // 这一次武装是「不会超时」：补炮时不能再把 long.MaxValue 换成毫秒。
+            private bool _infinite;
 
             public Clock(AskItem item)
             {
@@ -295,29 +318,55 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 var infinite = timeout == Timeout.InfiniteTimeSpan || timeout.TotalMilliseconds >= MaxTimeoutMs;
                 // 先写截止时刻、再写代号：Fire 读到新代号时截止时刻一定已经是新的，
                 // 于是迟到的一炮不会被当成这一代的判决。
-                Volatile.Write(ref _deadline, infinite ? long.MaxValue : MonotonicTimer.DeadlineAfter(timeout));
-                Volatile.Write(ref _gen, gen);
-                // 上一炮已经放过了：CancelAfter 在已取消的 CTS 上是空操作，这一代就没有计时器了。
-                // 只能换一个（只发生在迟到炮与复用相撞的窄窗口里，不是快路）。
-                if (_cts.IsCancellationRequested)
+                lock (_timerSync)
                 {
-                    _cts = new CancellationTokenSource();
-                    Hook();
+                    Volatile.Write(ref _deadline, infinite ? long.MaxValue : MonotonicTimer.DeadlineAfter(timeout));
+                    _infinite = infinite;
+                    Volatile.Write(ref _gen, gen);
+                    // 这个 CTS 只可能被它自己的计时器取消；已被取消说明上一代的炮放过了，
+                    // 在已取消的 CTS 上 CancelAfter 是空操作——这一代就没有计时器了，只能换一个。
+                    if (_cts.IsCancellationRequested)
+                    {
+                        _cts = new CancellationTokenSource();
+                        Hook();
+                    }
+                    _cts.CancelAfter(infinite ? Timeout.InfiniteTimeSpan : timeout);
                 }
-                _cts.CancelAfter(infinite ? Timeout.InfiniteTimeSpan : timeout);
             }
 
-            public void Disarm()
+            /// <summary>撤掉计时器。<paramref name="gen"/> 不是当前武装者时什么都不做——那个 timer 已经属于后来的请求。</summary>
+            public void Disarm(long gen)
             {
-                if (!_cts.IsCancellationRequested) _cts.CancelAfter(Timeout.InfiniteTimeSpan);
+                lock (_timerSync)
+                {
+                    if (Volatile.Read(ref _gen) != gen) return;
+                    if (!_cts.IsCancellationRequested) _cts.CancelAfter(Timeout.InfiniteTimeSpan);
+                }
             }
 
             private void Fire()
             {
-                var gen = Volatile.Read(ref _gen);
-                // 没到点 = 这一炮是上一代排的队：扔掉。这一代自己的计时器还在，不丢超时。
-                if (MonotonicTimer.ElapsedMs(Volatile.Read(ref _deadline), MonotonicTimer.GetTimestamp()) < 0) return;
-                _item.TimeOut(gen, this);
+                var due = false;
+                lock (_timerSync)
+                {
+                    var late = MonotonicTimer.ElapsedMs(Volatile.Read(ref _deadline), MonotonicTimer.GetTimestamp());
+                    if (late >= 0)
+                    {
+                        due = true;
+                    }
+                    else if (_cts.IsCancellationRequested)
+                    {
+                        // 没到点 = 这一炮是上一代排的队。但它已经取消了这个 CTS —— 而 Cancel() 会先拆掉
+                        // 本 CTS 上排着的 timer，也就是说这一代刚排上的那一发已经被它带走了。
+                        // 只 return 就等于「这一代没有计时器」：等待器只有超时这一个出口，丢了就是挂死。
+                        // 所以必须在这里补一发；新 CTS 的取消源只有它自己的计时器，补完就收敛。
+                        _cts = new CancellationTokenSource();
+                        Hook();
+                        _cts.CancelAfter(_infinite ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(-late));
+                    }
+                }
+                // 回调放在锁外：它会一路走到 SetException 与续体调度，不该被计时器锁罩住。
+                if (due) _item.TimeOut(Volatile.Read(ref _gen), this);
             }
         }
     }

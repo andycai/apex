@@ -21,5 +21,8 @@ public static class MonotonicTimer
 
     /// <summary>「从现在起再过 <paramref name="timeout"/>」对应的时间戳，可直接与 <see cref="GetTimestamp"/> 比较。</summary>
     public static long DeadlineAfter(TimeSpan timeout)
-        => GetTimestamp() + (long)(timeout.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+        // 「永不超时」不能算成「几纳秒后」：它必须是一个比任何时间戳都大的值。
+        => timeout == Timeout.InfiniteTimeSpan
+            ? long.MaxValue
+            : GetTimestamp() + (long)(timeout.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
 }
