@@ -1,0 +1,103 @@
+# 2026-12-08 性能与精简方案
+
+> 本文件是**方案**，不是验收证据。文中的数字分为三类：`实测`（本次跑过）、`实测（他人）`（引自 README）、`推断`（由数据推得）。每一阶段是否完成，只看独立角色实际运行判据命令后的输出。
+
+## 0. 目标（已与任务发起人确认）
+
+原始目标是「速度提升 100 倍」和「在不破坏功能的前提下代码减半」。基线数据表明这两个目标不可达（见第 2 节），发起人已同意改为下面三项：
+
+| 目标 | 判据 |
+| --- | --- |
+| 战斗内核 p99 提升 ≥ 50 倍（0.733ms → ≤ 0.015ms 量级） | `Bench.CardSlg --battle-bench 20000 --battle-units 12` 的 p99；全部轮次摘要一致；`--battle-vectors` 与 `src/NextBattle.Core/battle-vectors.gold.txt` 逐字节无 diff |
+| RPC 每帧服务端分配降低 60%（约 850B → ≤ 340B） | `./scripts/alloc.sh` 的服务端每帧分配；`--alloc-attr` 中空 Actor 往返 ≤ 300B |
+| `.cs` 总行数减少 15–25%（57.5k → 43k–49k），功能不减 | `find src tests samples -name '*.cs' -not -path '*/obj/*' -not -path '*/bin/*' \| xargs cat \| wc -l`；`./scripts/verify.sh >/tmp/v.log 2>&1; echo $?` 输出 0，且 tcp / ws / kcp 三条传输的 PASS 条数一致 |
+
+发起人同时确认：**允许打破「Mongo / MySQL 两个持久化适配器不共享代码」这条约束**（只用于第 5 阶段）。
+
+## 1. 基线
+
+| 维度 | 数据 | 来源 |
+| --- | --- | --- |
+| 传输天花板（分进程，服务端入站） | 约 52 万 msg/s，服务端每帧 829–866B | 实测（他人），README `alloc.sh` 表 |
+| 传输（同进程，8–64 连接） | 8.6 万–10.3 万 msg/s | 实测（他人），README 容量表 |
+| 业务基准 | 4444 msg/s（压测给定速率为 5000，这是负载值，不是饱和值） | 实测（他人）；「非上限」为推断 |
+| 战斗内核（12 单位 × 20000 轮，Release） | p50 0.010ms / p99 0.733ms / max 178.8ms / 均值 0.116ms；按 p99 估单核 ≈ 1364 场/s | 实测 |
+| Ask 往返分配 | 空 Actor 792.5B；读 1210.3B；写 1568.0B；直连 actor 读 864.6B / 写 1197.6B（ActorSystem 一层约多 350B） | 实测 `--alloc-attr` |
+| 发送 CTS | 每次 144B；复用后 0B | 实测 `--alloc-attr` |
+| 帧编码、Channel 入站、已完成 ValueTask | 0B | 实测 `--alloc-attr` |
+| `.cs` 行数 | src 29,450 / tests 21,504 / samples 6,564 | 实测 |
+| src 注释与空行 | 注释 8,167 + 空行 3,248（约 39%） | 实测 |
+| 跨文件逐字重复 | 6,877 个 20 行窗口中有 4 个重复（约 20 行，TCP 与 WebSocket 传输之间） | 实测（滑动窗口哈希扫描） |
+| 第三方代码 kcp2k | 3,444 行（vendored，含本仓补丁，不在精简范围内） | 实测 |
+
+## 2. 为什么原始目标不成立
+
+- **100 倍**：传输层已经做到零拷贝读、池化写、Channel 零分配。52 万 msg/s 再乘 100 是 5200 万 msg/s，单机 socket 的系统调用开销先封顶（推断）。持久化写放大已经降过 366 倍，剩余 0.30 MB/s，没有再压两个数量级的空间（实测（他人））。
+- **减半**：逐字重复约为 0。注释承载的是不变式说明，LESSONS 与 ARCHITECTURE 都依赖它们。要直接砍掉一半，只能删功能面（Mongo / MySQL 二选一、Redis、KCP、CrossServer、NextBattle），与「不破坏功能」冲突。
+
+## 3. 分阶段执行
+
+每个阶段是一个或多个小切片，每片结束时都必须可验证；本地逐片提交，用 `git add <精确路径>`，不用 `git add -A`（见 LESSONS 2026-11-27）。push 前先由发起人确认。
+
+### 阶段 1：战斗内核长尾
+
+- 先拆分长尾来源：基准加预热轮再计时，并分别报告「含首轮」和「预热后」的 p99。如果长尾主要来自 JIT 或分层编译，这一步就能看出来。
+- 打开 `TieredPGO`，比较 ReadyToRun 与 Native AOT（`scripts/aot.sh` 已验证过）两种发布形态。
+- 消除回合内分配：单位列表、出手队列、事件缓冲改为每场复用，并用 `GC.GetAllocatedBytesForCurrentThread` 量出每场分配。
+- 约束：零 `float`、零 `System.Random`、零包引用；只要规则行为改变就升 `BattleSetup.Version`；黄金向量只追加不修改。
+- 判据：见第 0 节第一行；另加 `python3 tools/check_arch.py` 通过。
+
+### 阶段 2：Ask 与发送路径去分配
+
+- 把 `AskItem` 与 `TaskCompletionSource<object>` 换成每个 Actor 池化的 `IValueTaskSource`（`ManualResetValueTaskSourceCore`）。必须保留 Queued / Started / Abandoned / Rejected 四态语义，以及「排队中超时 → 普通 `TimeoutException`；已开始 → `ActorOutcomeUnknownException`」（ARCHITECTURE「Ask 的超时语义」）。
+- 定位 ActorSystem 那一层约 350B 的来源（闭包、查找或 linked CTS），然后去掉。
+- `Session` 发送路径复用 CTS（实测可从 144B 降到 0B）。
+- 去掉应答路径上的 `object` 装箱。
+- 判据：`--alloc-attr` 中空 Actor 往返 ≤ 300B；`alloc.sh` 服务端每帧分配 ≤ 340B；`verify.sh` 输出 0；`[109]`、Ask 超时 / 结果未知相关自测全绿。
+
+### 阶段 3：测量方法修正（不改产品代码）
+
+- 业务基准加一档不限速的饱和跑法，给出真实上限。
+- 吞吐类判据一律分进程测量（README 自己的数据：同进程 8.6 万 vs 分进程 51 万）。
+- 判据：脚本能输出饱和吞吐，并且连续 3 轮的波动范围写进报告。
+
+### 阶段 4：自测表驱动化（预计 −5k 至 −8k 行）
+
+- 把「起服 → 连接 → 登录 → 发送 → `Check`」样板抽成 fixture 或 DSL，单条用例只保留差异部分。
+- 硬约束：每条迁移过的用例都必须保留「改错期望值就会变红」的性质。每迁移一批就抽样做一次反向检查，把命令和变红输出记进提交信息。
+- 用例编号与 `SelfTestSuite.RunAsync` 的挂载顺序保持不变；三条传输的 PASS 条数前后必须一致（基线：每条传输 1207 条，以 README 为准；动手前实跑一次，用实测值替换这个数）。
+- 判据：`verify.sh` 输出 0；PASS 条数不变；行数下降。
+
+### 阶段 5：持久化适配器公共骨架（预计 −600 至 −1k 行）
+
+- Outbox / Timer / Audit / SchemaVersion / BattleRecording 五组同构 Store，抽出 `Apex.Core` 内的公共骨架，只保留方言层。
+- 动手前先写 Agent Note，记录这次架构决策（打破「两个适配器互不共享代码」），并在同一变更里更新 `docs/mozi/local/ARCHITECTURE.md` 的「依赖方向」条目。
+- 不可破坏：Mongo 乐观锁的两条分支（`InsertOne` 撞 `_id`、`ReplaceOne` 带 `Version`）；MySQL 的 `UseAffectedRows=true` 与 `utf8mb4_bin` 前提；围栏字段的 `$set` 语义；分区写的赋值顺序。
+- 判据：`verify.sh` 输出 0；`./scripts/verify_mongo.sh`、`./scripts/verify_mysql.sh` 都输出 `== 仓储实测通过 ==`。
+
+### 阶段 6：低风险精简（预计 −2.7k 至 −4.5k 行）
+
+- 拆分 `ServerHost.cs`（2119 行）、`Actor.cs`（1124 行）、`Session.cs`（841 行），同时找出并删除死分支。
+- 代码里重复出现的长篇注释叙事收敛到 ARCHITECTURE，代码里只留一行引用。约束：**承载不变式的注释必须保留到能找到的位置**，不得直接删除。
+- 合并 samples 与 Bench 里的重复探针。
+- 判据：`verify.sh` 输出 0；`check_arch.py`、`check_contract.py` 通过。
+
+## 4. 预期合计
+
+| 项 | 预期 |
+| --- | --- |
+| 战斗内核 p99 | 50–70 倍（推断，前提是长尾主要来自 JIT / GC） |
+| 每帧服务端分配 | −60% 左右；吞吐提升 1.2–1.5 倍（推断） |
+| 端到端 RPC 吞吐 | 1.3–2 倍（推断） |
+| `.cs` 行数 | −8k 至 −13k 行，约 15–23%（推断） |
+
+## 5. 风险与前置条件
+
+- 两个 `verify.sh` 并发运行会因 3s 等待而假红（LESSONS 2026-11-26）。判定回归之前，先确认没有并发的自测在跑。
+- 本机有多个 checkout：杀进程只按 PID，不用 `pkill -f`（LESSONS 2026-11-27）。
+- 沙箱环境的怪癖（本次实测）：沙箱内解析不到用户主目录，`project.assets.json` 的包路径退化成相对的 `.nuget/packages/`，解决方案级 restore / build 会静默失败，还会在各工程目录里生成 `.nuget/`、`Library/`、`.local/` 垃圾目录。restore 与 build 需要在沙箱外运行。是否写进 `docs/mozi/local/MEMORY.md` 待发起人决定。
+- 吞吐数字受机器负载影响很大（README 记录过同条件 6.1 万 vs 8.6 万）。基准测试前要先确认机器上没有别的构建在跑。
+
+## 6. 执行顺序
+
+1 → 2 → 3 → 4 → 5 → 6。阶段 1、2 收益最大且有判据兜底；阶段 5 必须先写 Agent Note 再动代码。
