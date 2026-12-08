@@ -36,19 +36,25 @@ namespace Apex.Bench
             var warmupSamples = new long[WarmupRounds];
             for (var i = 0; i < WarmupRounds; i++) warmupSamples[i] = Timed(setup, out _);
 
+            // 快照必须取得比样本数组更晚：`new long[rounds]` 也是分配，
+            // 放在前面会把基准自己的 16B/轮算进「每场分配」。
+            var samples = new long[rounds];
+            var cpuSamples = new long[rounds];
             var allocBefore = GC.GetAllocatedBytesForCurrentThread();
             var gen0Before = GC.CollectionCount(0);
             var gen1Before = GC.CollectionCount(1);
             var gen2Before = GC.CollectionCount(2);
 
-            var samples = new long[rounds];
-            var cpuSamples = new long[rounds];
+            var cpuCount = 0;
+            var cpuSkipped = 0;
             var mismatches = 0;
             for (var i = 0; i < rounds; i++)
             {
                 var cpuBefore = CpuClock.Nanoseconds();
                 samples[i] = Timed(setup, out var outcome);
-                cpuSamples[i] = CpuClock.Nanoseconds() - cpuBefore;
+                var cpuAfter = CpuClock.Nanoseconds();
+                if (cpuBefore >= 0 && cpuAfter >= cpuBefore) cpuSamples[cpuCount++] = cpuAfter - cpuBefore;
+                else cpuSkipped++;
                 // 每轮都比一下摘要：既避免"整段被优化掉"这个基准经典事故，
                 // 又顺手把"同一输入必须同一结果"在这台机器上再验一遍。
                 if (outcome.Hash64 != baseline.Hash64) mismatches++;
@@ -60,12 +66,14 @@ namespace Apex.Bench
             var gen2 = GC.CollectionCount(2) - gen2Before;
 
             Array.Sort(samples);
-            Array.Sort(cpuSamples);
+            Array.Sort(cpuSamples, 0, cpuCount);
             var warmupSorted = (long[])warmupSamples.Clone();
             Array.Sort(warmupSorted);
             double P(int permille) => samples[Math.Clamp((int)((long)samples.Length * permille / 1000), 0, samples.Length - 1)] / 1000.0;
             double Pw(int permille) => warmupSorted[Math.Clamp((int)((long)warmupSorted.Length * permille / 1000), 0, warmupSorted.Length - 1)] / 1000.0;
-            double Pc(int permille) => cpuSamples[Math.Clamp((int)((long)cpuSamples.Length * permille / 1000), 0, cpuSamples.Length - 1)] / 1_000_000.0;
+            double Pc(int permille) => cpuCount == 0
+                ? 0
+                : cpuSamples[Math.Clamp((int)((long)cpuCount * permille / 1000), 0, cpuCount - 1)] / 1_000_000.0;
 
             var p50 = P(500);
             var p99 = P(990);
@@ -75,13 +83,17 @@ namespace Apex.Bench
             mean /= samples.Length;
 
             Console.WriteLine();
-            Console.WriteLine($"== 战斗重算基准（{units} 个单位，{rounds} 轮） ==");
+            // 单体数会被阵容构造取整（一半对一半），报告实际参战数而不是请求值。
+            Console.WriteLine($"== 战斗重算基准（{setup.Units.Length} 个单位，{rounds} 轮） ==");
+            if (setup.Units.Length != units)
+                Console.WriteLine($"  （请求 {units} 个单位，实际 {setup.Units.Length}：阵营要成对）");
             Console.WriteLine($"  回合 {baseline.Ticks}、出手 {baseline.Actions}、摘要 {baseline.Hash64:x16}");
             Console.WriteLine($"  p50 {p50:0.000}ms  p99 {p99:0.000}ms  max {max:0.000}ms  均值 {mean:0.000}ms");
             Console.WriteLine($"  首轮（冷启动） {cold / 1000.0:0.000}ms  预热 {WarmupRounds} 轮内 p99 {Pw(990):0.000}ms  预热后 p99 {p99:0.000}ms");
-            Console.WriteLine(CpuClock.Available
-                ? $"  线程 CPU：p50 {Pc(500):0.000}ms  p99 {Pc(990):0.000}ms  max {cpuSamples[^1] / 1_000_000.0:0.000}ms（排除调度抢占）"
-                : "  线程 CPU：当前平台不支持，只有 wall-clock 数字");
+            if (cpuCount == 0)
+                Console.WriteLine($"  线程 CPU：读不到（平台不支持或系统调用失败，{cpuSkipped} 轮缺数），只有 wall-clock 数字");
+            else
+                Console.WriteLine($"  线程 CPU：p50 {Pc(500):0.000}ms  p99 {Pc(990):0.000}ms  max {cpuSamples[cpuCount - 1] / 1_000_000.0:0.000}ms（排除调度抢占{(cpuSkipped > 0 ? $"，{cpuSkipped} 轮缺数" : "")}）");
             Console.WriteLine($"  每场分配 {allocated / (double)rounds:0.0}B（{rounds} 轮共 {allocated / 1024.0:0.0}KB）  GC0/1/2 {gen0}/{gen1}/{gen2}");
             // 单线程:线程数 = 秒/场 → 一个核每秒能仲裁 1000/p99 场
             Console.WriteLine($"  单核吞吐 ≈ {1000.0 / p99:0} 场/s（按 p99 保守估）");
@@ -97,12 +109,12 @@ namespace Apex.Bench
             return Task.FromResult(ok);
         }
 
-        /// <summary>测一场，返回微秒的千分之一（即纳秒量纲的整数），与 <c>samples</c> 的单位一致。</summary>
+        /// <summary>测一场，返回微秒（与下面 p50/p99/max 的打印口径一致）。</summary>
         private static long Timed(BattleSetup setup, out BattleOutcome outcome)
         {
             var started = Stopwatch.GetTimestamp();
             outcome = BattleEngine.Run(setup);
-            // 先算成人微秒再乘 1000：Stopwatch 的频率在 1e9 量级，直接乘 1_000_000 会溢出。
+            // 换成微秒再取整：Stopwatch 的频率在 1e9 量级，直接乘 1_000_000 会溢出。
             return (long)((Stopwatch.GetTimestamp() - started) * 1_000_000.0 / Stopwatch.Frequency);
         }
 

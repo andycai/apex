@@ -63,7 +63,8 @@ namespace NextBattle
         }
 
         private static BattleOutcome RunCore(BattleSetup setup, Scratch scratch)
-        {            var units = setup.Units;
+        {
+            var units = setup.Units;
             var count = units.Length;
 
             var hp = scratch.Hp;

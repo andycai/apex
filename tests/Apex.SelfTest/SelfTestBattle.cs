@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using NextBattle;
@@ -153,8 +154,10 @@ namespace Apex.Demo
                 $"(首次 {first.Hash64:x16}）");
 
             // 临时缓冲按线程复用：唯一可能的错法是「别的线程的中间值漏进来」，单线程跑多少遍都看不见。
-            Check("[78] 8 线程并发重算，每场摘要与串行参考值一致（临时缓冲不串线程）",
-                ConcurrentRunsMatchSequential());
+            var (racedRuns, concurrentThreads) = ConcurrentRunsMatchSequential();
+            Check("[78] 8 线程同时重算，每场摘要与串行参考值一致（临时缓冲不串线程）",
+                racedRuns == 0 && concurrentThreads >= 2,
+                $"(不一致 {racedRuns} 场，实际并发线程 {concurrentThreads}）");
 
             // 摘要必须覆盖结果本身，否则"一致"是废话
             Check("[78] 血量确实被改变（不是空跑）", first.Actions > 0 && first.Ticks > 0,
@@ -285,21 +288,44 @@ namespace Apex.Demo
         /// <summary>
         /// 线程缓冲的错法只会在并发时出现：某场运行读到另一场写下的血量。
         /// 大小不同的几场战斗各跑若干轮，逐场与串行参考值比对。
+        ///
+        /// <para>
+        /// 用真实线程 + 屏障而不是 <c>Parallel.For</c>：单核机器上它可能只开一条线程，
+        /// 那样这条断言只能证明「串行跑得对」，恰好漏掉它要抓的那类缺陷。屏障让 8 条线程
+        /// 必须同时在场，所以返回值里的线程数小于 2 本身就该红。
+        /// </para>
         /// </summary>
-        private static bool ConcurrentRunsMatchSequential()
+        private static (int Mismatches, int Threads) ConcurrentRunsMatchSequential()
         {
             var setups = ConcurrentSetups();
             var expected = new ulong[setups.Length];
             for (var i = 0; i < setups.Length; i++) expected[i] = BattleEngine.Run(setups[i]).Hash64;
 
+            const int Workers = 8;
+            var threads = new ConcurrentDictionary<int, byte>();
+            var start = new Barrier(Workers);
             var mismatches = 0;
-            Parallel.For(0, 8 * setups.Length * 20, new ParallelOptions { MaxDegreeOfParallelism = 8 }, k =>
+            var workers = new Thread[Workers];
+            for (var w = 0; w < workers.Length; w++)
             {
-                var index = k % setups.Length;
-                var outcome = BattleEngine.Run(setups[index]);
-                if (outcome.Hash64 != expected[index]) Interlocked.Increment(ref mismatches);
-            });
-            return mismatches == 0;
+                var index = w;
+                workers[w] = new Thread(() =>
+                {
+                    threads[Environment.CurrentManagedThreadId] = 0;
+                    start.SignalAndWait(TimeSpan.FromSeconds(30));
+                    for (var r = 0; r < 200; r++)
+                    {
+                        var slot = (index + r) % setups.Length;
+                        if (BattleEngine.Run(setups[slot]).Hash64 != expected[slot])
+                            Interlocked.Increment(ref mismatches);
+                    }
+                })
+                { IsBackground = true };
+                workers[w].Start();
+            }
+            foreach (var worker in workers) worker.Join();
+
+            return (mismatches, threads.Count);
         }
 
         /// <summary>2/4/6/8/10/12 个单位：缓冲大小各不相同，任何一场都可能踩到另一场的大小。</summary>

@@ -45,7 +45,8 @@
 - **引擎里不许出现** `DateTime.Now`、`System.Random`、`float`，也不许依赖 `Dictionary` 的迭代顺序。
 - **静态状态只允许每线程临时缓冲**：`BattleEngine` 里唯一的静态可变量是 `[ThreadStatic]` 的
   `Scratch`。它只影响速度不影响结果（每次运行全量写满要读的位置），按线程隔离所以并发调用不共享——
-  别把它改成全局单例，那会让两个线程同时算时互相踩。
+  别把它改成全局单例，那会让两个线程同时算时互相踩。缓冲只增不减：`Units` 侧上限由 `MaxUnits`（1024）
+  封死，`Commands` 侧不设上限（畸形输入会让该线程长期持有一份大缓冲，但不影响结果）。
 - **黄金向量只许追加，不许改**：改一个已发布的向量等于改了战斗规则，那应该通过 `BattleSetup.Version` 升版本。
 - 双端编译的两个理由：`netstandard2.1` 守「别写 net6+ 的 API」；`net10.0` 供 AOT——
   ILC 无法编 `netstandard2.1`，会报 `NETSDK1207`。
@@ -53,12 +54,12 @@
 ## 验证
 
 ```bash
-./scripts/verify.sh                                           # 第 7、8 步
+./scripts/verify.sh                                           # 第 8、9 步
 ./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-bench 20000 --battle-units 12
 ./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-vectors | diff - src/NextBattle.Core/battle-vectors.gold.txt
 ```
 
-第 7 步断言 `mismatches == 0`（2 万轮重算摘要一致）；第 8 步把黄金向量输出与
+第 8 步断言 `mismatches == 0`（2 万轮重算摘要一致）；第 9 步把黄金向量输出与
 `battle-vectors.gold.txt` 逐字节 diff。向量集：
 
 | 向量 | 覆盖点 |

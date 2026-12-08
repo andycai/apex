@@ -36,16 +36,35 @@ namespace Apex.Bench
             OperatingSystem.IsMacOS() ? ThreadCpuTimeIdMacOs :
             OperatingSystem.IsLinux() ? ThreadCpuTimeIdLinux : -1;
 
-        /// <summary>当前平台能否读到线程 CPU 时间。</summary>
-        public static bool Available => ThreadClockId >= 0;
+        private static readonly bool ProbeOk = Probe();
 
-        /// <summary>当前线程累计 CPU 时间（纳秒）。平台不支持时返回 0。</summary>
+        /// <summary>一次真实的调用试探：符号缺失时 DllImport 抛异常而不是返回码，只看平台名会把「不支持」变成进程崩。</summary>
+        private static bool Probe()
+        {
+            if (ThreadClockId < 0) return false;
+            try
+            {
+                return ClockGetTime(ThreadClockId, out _) == 0;
+            }
+            catch (Exception e) when (e is DllNotFoundException || e is EntryPointNotFoundException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>当前平台能否读到线程 CPU 时间。</summary>
+        public static bool Available => ProbeOk;
+
+        /// <summary>
+        /// 当前线程累计 CPU 时间（纳秒）。读不到时返回 <b>-1</b>：返回 0 会和「运算几乎不花时间」
+        /// 混成一回事，而两者结论正好相反。
+        /// </summary>
         public static long Nanoseconds()
         {
-            if (ThreadClockId < 0) return 0;
+            if (!ProbeOk) return -1;
             return ClockGetTime(ThreadClockId, out var ts) == 0
                 ? ts.Seconds * 1_000_000_000L + ts.Nanoseconds
-                : 0;
+                : -1;
         }
     }
 }
