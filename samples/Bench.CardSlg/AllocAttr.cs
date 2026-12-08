@@ -53,7 +53,7 @@ internal static class AllocAttr
             ("每次请求：AddCoinsReq 反序列化", MeasureDeserialize(), "业务"),
             ("每次响应：AddCoinsRes 序列化", MeasureSerialize(), "业务"),
             ("每次请求：new MessageContext（Items 惰性）", MeasureContext(), "框架"),
-            ("每次发送：TaskCompletionSource + WaitAsync（Ask 的最小成本）", await MeasureTcsWaitAsync().ConfigureAwait(false), "框架"),
+            ("每次发送：TaskCompletionSource + WaitAsync（对照：Ask 已不再走这条）", await MeasureTcsWaitAsync().ConfigureAwait(false), "框架"),
             ("每次 Ask：Actor 只读往返（GetProfile，不落库）", await MeasureActorAskAsync("读").ConfigureAwait(false), "框架"),
             ("每次 Ask：Actor 写往返（AddCoins，含 CommitAsync）", await MeasureActorAskAsync("写").ConfigureAwait(false), "框架"),
             ("每次 Ask：直接调 actor.AskAsync（绕过 ActorSystem，读）", await MeasureDirectAskAsync("读").ConfigureAwait(false), "框架"),
@@ -74,10 +74,15 @@ internal static class AllocAttr
         Console.WriteLine("  与 alloc.sh 的「服务端每帧分配」对照：那个数含业务序列化 + 整条管线；" +
                           "两边对齐说明账本完整，差得多说明还有没点名的大头。");
 
-        bool ok = framework < 400;
+        // 阶段 2 的两条判据（`.mozi/reports/2026-12-08-perf-and-slim.md`）：
+        // 空 Actor 往返 ≤ 600B 是「Ask 等待器池化」这一刀的目标；框架侧合计只打印不判——
+        // 它把入站/编码/反序列化这些各管一段的项加在一起，不是一个能单独负责的数字。
+        double echoAsk = rows.First(r => r.Name.Contains("空 Actor 往返", StringComparison.Ordinal)).Bytes;
+        bool ok = echoAsk <= 600;
+        Console.WriteLine($"  判据：空 Actor 往返 {echoAsk:0.0} B ≤ 600B → {(ok ? "✓" : "✗")}");
         Console.WriteLine(ok
-            ? "== 归因完成（框架侧构造项合计 < 400B） =="
-            : "== 归因完成：框架侧单项合计已超 400B，先压这些 ==");
+            ? "== 归因完成 =="
+            : "== 归因完成：空 Actor 往返超过 600B（阶段 2 判据） ==");
         return ok;
     }
 
