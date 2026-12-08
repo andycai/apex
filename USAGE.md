@@ -633,6 +633,7 @@ grep -E '^==|^  FAIL' /tmp/v.log
 ./scripts/soak.sh 120 8                 # 分钟级浸泡：容器/表会不会随请求数涨
 ./scripts/capacity.sh /tmp/capacity.md  # 容量基线（CAPACITY_CLIENTS / CAPACITY_SECONDS）
 ./scripts/bench-cardslg.sh --runs 5 --actors 2000 --rate 5000 --seconds 30
+./scripts/bench-cardslg.sh --saturate --split --runs 3   # 容量判据用这一条（见 README 三档口径）
 ./scripts/mesh.sh                       # 两进程网格 + 双双优雅退出
 ./scripts/aot.sh                        # Native AOT 发布件跑同一套自测
 ./scripts/pack.sh 1.0.1                 # NuGet 包 + 用包冒烟编译
