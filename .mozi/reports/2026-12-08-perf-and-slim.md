@@ -170,7 +170,9 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 | B `--alloc-attr` 在 `Server.Host` 上被静默忽略（报告里的命令实际什么都没量） | 成立 | 报告里的命令改为 `samples/Bench.CardSlg --alloc-attr` |
 | B 反向检查里「只删 `Disarm` 代号守卫」仍全绿 | 成立 | 保留守卫，但在报告里声明它**没有测试证据**，只有锁序推理 |
 
-`实测`（`b68311a`）：`--ask-outcome-only` 19 条全 PASS；`/tmp` 干净副本里把补炮退回旧语义、宽限 15s → `FAIL … 实际 4`；删 `Disarm` 代号守卫 → 19 条全 PASS（守卫当前无覆盖）；`--alloc-attr` 空 Actor 往返 399.5B 不变。
+`实测`（`b68311a`）：`--ask-outcome-only` 19 条全 PASS；`/tmp` 干净副本里把补炮退回旧语义、宽限 15s → `FAIL … 实际 4`；删 `Disarm` 代号守卫 → `--ask-outcome-only` 19 条全 PASS（守卫当前无覆盖）；`--alloc-attr` 空 Actor 往返 399.5B 不变。
+
+**门禁终绿（`实测`，`973b04e`，21:40，load 2.17/5.82/26.35）**：`bash scripts/verify.sh` → `== 全部通过 ==` / `VERIFY_EXIT=0`。步骤 4 三传输均 `expected=1467 actual=1467（失败 0 条）`，战斗基准 `每场分配 168.0B`、`GC0/1/2 0/0/0`、`线程 CPU p50 0.005ms`，黄金向量 6/6 逐字节一致。
 
 **第四轮（回答 C 的 P1）**：C 据代码结构判定「补炮分支在这条用例里一次也不会进」，因此「脱炮 → 实际 4」不是证据。这条判断被探针推翻（`实测`）：在 `Fire` 的补炮分支加一行日志后跑 `--ask-outcome-only`，**每次运行进入 54 次**，`late` 落在 `-0.7 ~ -0.3ms`——计时器比单调截止时刻**提前零点几毫秒**响（`CancelAfter` 只收整毫秒，`DeadlineAfter` 保留亚毫秒）。所以补炮在快路上真的跑，它不只是「跨代救援」，也是「计时器提前响」的兜底；脱炮后丢的那几轮就是这个。C 对 P2-3（账本 `+3` 归属）的怀疑也不成立：`git diff 9cf8d64 511fb24 -- tests/ | grep -c '^\+\s*Check'` = 3，三条都是新增的 `Check` 行。
 
@@ -188,7 +190,7 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 `实测`（commit `511fb24`）：`python3 tools/check_arch.py` 10 项通过；`--ask-outcome-only` 19 条全 PASS；`--tcp`/`--ws`/`--kcp` 各 `PASS=1467 FAIL=0`（1464 + 新增 3 条断言）；`--alloc-attr` 空 Actor 往返 399.5B、只读 817.2B、写 1191.2B、直连读 471.4B、直连写 787.6B、框架侧 4131B——加锁与代号守卫都在快路之外，一处分配都没多。
 
-`已知缺口`（留给下一轮或用户决定）：① `scripts/verify.sh` 仍未在安静机器上跑过完整绿色（本机 load 48→129，端到端 3000ms 断言整片超时；同一份代码在 load 8 以下跑过 `EXIT=0`）。第三轮验收另外查出它**必然**红在步骤 4：`expected-assertions.txt` 还是 1464 而实际 1467（等值比较），已在 `b68311a` 补上；② `tests/Apex.SelfTest/SelfTestAuthz.cs:195` 的 `[39] 篡改签名在轮换窗口内同样被拒` 用 `token.Substring(0, len-2) + "AA"` 伪造篡改，MAC 末两位本来就是 `AA` 时（约 1/4096）这条断言会假红——与本次改动无关，未修；③ Ask 池是 `Stack<AskItem>` 且无上限，LIFO 让同一个实例被连续复用，是这轮竞态的放大器，暂按「峰值并发受 `MaxConcurrentHandlers` 约束」接受。
+`已知缺口`（留给下一轮或用户决定）：① ~~`scripts/verify.sh` 未在安静机器上跑过完整绿色~~ **已关闭**：`973b04e` 在 load 2.17 时 `VERIFY_EXIT=0`（见上）。但它之前**必然**红在步骤 4：`expected-assertions.txt` 还是 1464 而实际 1467（等值比较），已在 `b68311a` 补上；② `tests/Apex.SelfTest/SelfTestAuthz.cs:195` 的 `[39] 篡改签名在轮换窗口内同样被拒` 用 `token.Substring(0, len-2) + "AA"` 伪造篡改，MAC 末两位本来就是 `AA` 时（约 1/4096）这条断言会假红——与本次改动无关，未修；③ Ask 池是 `Stack<AskItem>` 且无上限，LIFO 让同一个实例被连续复用，是这轮竞态的放大器，暂按「峰值并发受 `MaxConcurrentHandlers` 约束」接受。
 
 ### 阶段 3：测量方法修正（不改产品代码）
 
