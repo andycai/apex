@@ -74,7 +74,18 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 保留的两个未采纳方向：**B** 空闲机/CI 槽位上按 wall p99 判；**C** 改哈希（升 `BattleSetup.Version` + 追加向量），那是行为契约变更，属阶段 3。
 
-**阶段 1 剩余项未做**：`TieredPGO`、ReadyToRun、Native AOT 三种发布形态的对比。
+**阶段 1 剩余项（JIT / 发布形态对比）已测，结论是不引入：**
+
+| 形态 | 线程 CPU p50 | 冷启动首场 |
+| --- | --- | --- |
+| 默认（分层编译，TieredPGO 开） | 9–11µs | 0.068–0.102ms |
+| `DOTNET_TieredPGO=0` | 9–11µs | 同量级 |
+| `DOTNET_TieredPGO=1` | 9–10µs | 同量级 |
+| ReadyToRun（`-p:PublishReadyToRun=true`） | 12–14µs | **0.016–0.024ms** |
+
+`实测`，静置默认配置 3 次重复。PGO 开关在噪声内无差异（哈希占大头，PGO 无处使力）；R2R 用热路径约 20% 的 CPU 时间换 4–5 倍的冷启动，而基准的主体是热路径，所以**不纳入**。Native AOT 未能测：`NextBattle.Core` 同时 `target netstandard2.1`，直接 `-p:PublishAot=true` 报 `NETSDK1207`；而它的收益与 R2R 同向（启动/体积），在「热路径 9–11µs、哈希占 2/3」的前提下不可能赢——阶段 1 原本假设的「长尾来自 JIT」已被冷启动那列否定（一次 0.07–0.1ms，摊到 20000 轮里等于零）。
+
+阶段 1 到此闭环。
 
 ### 阶段 2：Ask 与发送路径去分配
 
