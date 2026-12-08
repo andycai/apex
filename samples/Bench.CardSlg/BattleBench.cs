@@ -29,22 +29,43 @@ namespace Apex.Bench
             if (baseline.Actions == 0)
                 throw new InvalidOperationException("基准用的阵容一场都没打起来，量出来的耗时没有意义");
 
-            for (var i = 0; i < WarmupRounds; i++) BattleEngine.Run(setup);
+            // 长尾归因：把首轮（JIT 冷启动）、预热轮、预热后的计时分开报，
+            // 否则「p99 很高」分不清是编译、GC 还是真的慢。
+            var cold = Timed(setup, out _);
+
+            var warmupSamples = new long[WarmupRounds];
+            for (var i = 0; i < WarmupRounds; i++) warmupSamples[i] = Timed(setup, out _);
+
+            var allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            var gen0Before = GC.CollectionCount(0);
+            var gen1Before = GC.CollectionCount(1);
+            var gen2Before = GC.CollectionCount(2);
 
             var samples = new long[rounds];
+            var cpuSamples = new long[rounds];
             var mismatches = 0;
             for (var i = 0; i < rounds; i++)
             {
-                var started = Stopwatch.GetTimestamp();
-                var outcome = BattleEngine.Run(setup);
-                samples[i] = (long)((Stopwatch.GetTimestamp() - started) * 1_000_000.0 / Stopwatch.Frequency);
+                var cpuBefore = CpuClock.Nanoseconds();
+                samples[i] = Timed(setup, out var outcome);
+                cpuSamples[i] = CpuClock.Nanoseconds() - cpuBefore;
                 // 每轮都比一下摘要：既避免"整段被优化掉"这个基准经典事故，
                 // 又顺手把"同一输入必须同一结果"在这台机器上再验一遍。
                 if (outcome.Hash64 != baseline.Hash64) mismatches++;
             }
 
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            var gen0 = GC.CollectionCount(0) - gen0Before;
+            var gen1 = GC.CollectionCount(1) - gen1Before;
+            var gen2 = GC.CollectionCount(2) - gen2Before;
+
             Array.Sort(samples);
+            Array.Sort(cpuSamples);
+            var warmupSorted = (long[])warmupSamples.Clone();
+            Array.Sort(warmupSorted);
             double P(int permille) => samples[Math.Clamp((int)((long)samples.Length * permille / 1000), 0, samples.Length - 1)] / 1000.0;
+            double Pw(int permille) => warmupSorted[Math.Clamp((int)((long)warmupSorted.Length * permille / 1000), 0, warmupSorted.Length - 1)] / 1000.0;
+            double Pc(int permille) => cpuSamples[Math.Clamp((int)((long)cpuSamples.Length * permille / 1000), 0, cpuSamples.Length - 1)] / 1_000_000.0;
 
             var p50 = P(500);
             var p99 = P(990);
@@ -57,6 +78,11 @@ namespace Apex.Bench
             Console.WriteLine($"== 战斗重算基准（{units} 个单位，{rounds} 轮） ==");
             Console.WriteLine($"  回合 {baseline.Ticks}、出手 {baseline.Actions}、摘要 {baseline.Hash64:x16}");
             Console.WriteLine($"  p50 {p50:0.000}ms  p99 {p99:0.000}ms  max {max:0.000}ms  均值 {mean:0.000}ms");
+            Console.WriteLine($"  首轮（冷启动） {cold / 1000.0:0.000}ms  预热 {WarmupRounds} 轮内 p99 {Pw(990):0.000}ms  预热后 p99 {p99:0.000}ms");
+            Console.WriteLine(CpuClock.Available
+                ? $"  线程 CPU：p50 {Pc(500):0.000}ms  p99 {Pc(990):0.000}ms  max {cpuSamples[^1] / 1_000_000.0:0.000}ms（排除调度抢占）"
+                : "  线程 CPU：当前平台不支持，只有 wall-clock 数字");
+            Console.WriteLine($"  每场分配 {allocated / (double)rounds:0.0}B（{rounds} 轮共 {allocated / 1024.0:0.0}KB）  GC0/1/2 {gen0}/{gen1}/{gen2}");
             // 单线程:线程数 = 秒/场 → 一个核每秒能仲裁 1000/p99 场
             Console.WriteLine($"  单核吞吐 ≈ {1000.0 / p99:0} 场/s（按 p99 保守估）");
             Console.WriteLine($"  1000 场/s 需要的核数 ≈ {Math.Ceiling(1000 * p99 / 1000.0):0} 个");
@@ -69,6 +95,15 @@ namespace Apex.Bench
                 : $"  结果一致性：{mismatches} 轮摘要与首轮不同（确定性已被破坏）");
             Console.WriteLine(ok ? "  == 战斗重算基准通过 ==" : "  == 战斗重算基准失败 ==");
             return Task.FromResult(ok);
+        }
+
+        /// <summary>测一场，返回微秒的千分之一（即纳秒量纲的整数），与 <c>samples</c> 的单位一致。</summary>
+        private static long Timed(BattleSetup setup, out BattleOutcome outcome)
+        {
+            var started = Stopwatch.GetTimestamp();
+            outcome = BattleEngine.Run(setup);
+            // 先算成人微秒再乘 1000：Stopwatch 的频率在 1e9 量级，直接乘 1_000_000 会溢出。
+            return (long)((Stopwatch.GetTimestamp() - started) * 1_000_000.0 / Stopwatch.Frequency);
         }
 
         /// <summary>
