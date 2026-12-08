@@ -87,7 +87,7 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
 
     public async Task<IReadOnlyList<ScheduledTimer>> LoadAsync(ActorId owner, CancellationToken ct)
     {
-        using var cts = LinkedTimeout(ct);
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var docs = await _collection
             .Find(OwnerFilter(owner))
             .SortBy(d => d.DueAtUtc)
@@ -97,7 +97,7 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
 
     public async Task SaveAsync(ActorId owner, ScheduledTimer timer, CancellationToken ct)
     {
-        using var cts = LinkedTimeout(ct);
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var doc = new TimerDocument
         {
             Id = DocId(owner, timer.TimerId),
@@ -118,7 +118,7 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
 
     public async Task DeleteAsync(ActorId owner, string timerId, CancellationToken ct)
     {
-        using var cts = LinkedTimeout(ct);
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         // DeleteOne 对不存在的文档也返回成功（DeletedCount=0），正好是我们要的幂等语义。
         await _collection.DeleteOneAsync(
             Builders<TimerDocument>.Filter.Eq(d => d.Id, DocId(owner, timerId)),
@@ -127,7 +127,7 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
 
     public async Task<IReadOnlyList<TimerOwner>> ScanAsync(DateTimeOffset upToUtc, int limit, CancellationToken ct)
     {
-        using var cts = LinkedTimeout(ct);
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var docs = await _collection
             .Find(Builders<TimerDocument>.Filter.Lte(d => d.DueAtUtc, upToUtc.UtcDateTime))
             .SortBy(d => d.DueAtUtc)
@@ -138,7 +138,7 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
 
     public async Task<IReadOnlyList<TimerOwner>> LoadAllAsync(int limit, CancellationToken ct)
     {
-        using var cts = LinkedTimeout(ct);
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         // 多取一条用来判定是否超限：比起先 Count 再取，少一次往返，也不会在两查之间被写穿。
         var docs = await _collection
             .Find(Builders<TimerDocument>.Filter.Empty)
@@ -147,67 +147,59 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
             .ToListAsync(cts.Token).ConfigureAwait(false);
 
         // 超限拒绝而不是截断：静默截断等于永久丢掉超出部分，而调用方从返回值上看不出来。
-        if (docs.Count > limit)
-            throw new InvalidOperationException(
-                $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
+        PersistenceSkeleton.EnsureCapacity(docs.Count, limit, TimerRecoveryLimits.OverLimit(limit));
 
         return docs.Select(d => new TimerOwner(new ActorId(d.OwnerKind, d.OwnerKey), ToTimer(d))).ToArray();
     }
 
     /// <summary>
     /// 按键集（keyset）分页，不用 Skip：Skip 要服务端跳过前 N 条，页码一大就退化成全表扫，
-    /// 而恢复的页数正是「定时器总数 / 1000」这个量级。
+    /// 而恢复的页数正是「定时器总数 / 1000」这个量级。壳在 <see cref="PersistenceSkeleton"/>，
+    /// 这里只剩「按游标取一页」这一件方言事。
     /// </summary>
-    public async IAsyncEnumerable<TimerOwner> LoadAllChunkedAsync(
-        int chunkSize, int limit, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    public IAsyncEnumerable<TimerOwner> LoadAllChunkedAsync(int chunkSize, int limit, CancellationToken ct)
+        => PersistenceSkeleton.ReadByKeysetAsync<TimerOwner, TimerCursor>(
+            chunkSize, limit, TimerRecoveryLimits.OverLimit(limit), FetchPageAsync, ct);
+
+    /// <summary>取一页，并给出下一页的游标；<paramref name="cursor"/> 为 null 表示第一页。</summary>
+    private async Task<(IReadOnlyList<TimerOwner> Items, TimerCursor? Next)> FetchPageAsync(
+        TimerCursor? cursor, int chunkSize, CancellationToken ct)
     {
-        if (chunkSize <= 0) throw new ArgumentOutOfRangeException(nameof(chunkSize), "分页大小必须为正数");
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
 
-        DateTime? lastDue = null;
-        string? lastId = null;
-        int seen = 0;
-
-        while (true)
+        var filter = Builders<TimerDocument>.Filter.Empty;
+        if (cursor is { } after)
         {
-            using var cts = LinkedTimeout(ct);
-
-            FilterDefinition<TimerDocument> filter = Builders<TimerDocument>.Filter.Empty;
-            if (lastDue is { } due && lastId is { } id)
-            {
-                // 同一毫秒到期的定时器很多：只比 due 会漏掉或者重复，必须带 _id 做决胜。
-                filter = Builders<TimerDocument>.Filter.Or(
-                    Builders<TimerDocument>.Filter.Gt(d => d.DueAtUtc, due),
-                    Builders<TimerDocument>.Filter.And(
-                        Builders<TimerDocument>.Filter.Eq(d => d.DueAtUtc, due),
-                        Builders<TimerDocument>.Filter.Gt(d => d.Id, id)));
-            }
-
-            var docs = await _collection
-                .Find(filter)
-                .SortBy(d => d.DueAtUtc).ThenBy(d => d.Id)
-                .Limit(chunkSize)
-                .ToListAsync(cts.Token).ConfigureAwait(false);
-
-            if (docs.Count == 0) yield break;
-
-            foreach (var d in docs)
-            {
-                seen++;
-                // 与 LoadAllAsync 同一条规则：超限拒绝而不是静默截断。
-                if (seen > limit)
-                    throw new InvalidOperationException(
-                        $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
-                yield return new TimerOwner(new ActorId(d.OwnerKind, d.OwnerKey), ToTimer(d));
-            }
-
-            lastDue = docs[^1].DueAtUtc;
-            lastId = docs[^1].Id;
+            // 同一毫秒到期的定时器很多：只比 due 会漏掉或者重复，必须带 _id 做决胜。
+            filter = Builders<TimerDocument>.Filter.Or(
+                Builders<TimerDocument>.Filter.Gt(d => d.DueAtUtc, after.DueAtUtc),
+                Builders<TimerDocument>.Filter.And(
+                    Builders<TimerDocument>.Filter.Eq(d => d.DueAtUtc, after.DueAtUtc),
+                    Builders<TimerDocument>.Filter.Gt(d => d.Id, after.Id)));
         }
+
+        var docs = await _collection
+            .Find(filter)
+            .SortBy(d => d.DueAtUtc).ThenBy(d => d.Id)
+            .Limit(chunkSize)
+            .ToListAsync(cts.Token).ConfigureAwait(false);
+
+        if (docs.Count == 0) return ([], null);
+
+        var items = new TimerOwner[docs.Count];
+        for (var i = 0; i < docs.Count; i++)
+            items[i] = new TimerOwner(new ActorId(docs[i].OwnerKind, docs[i].OwnerKey), ToTimer(docs[i]));
+
+        var last = docs[^1];
+        return (items, new TimerCursor(last.DueAtUtc, last.Id));
     }
+
+    /// <summary>分页游标：排序键 due 加决胜键 _id，两者一起才能跨页不重不漏。</summary>
+    private sealed record TimerCursor(DateTime DueAtUtc, string Id);
 
     public async Task<int> CountAsync(CancellationToken ct)
     {
-        using var cts = LinkedTimeout(ct);
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         // 用 CountDocuments 而不是 EstimatedDocumentCount：后者读元数据，可能落后于真实值。
         var count = await _collection.CountDocumentsAsync(
             Builders<TimerDocument>.Filter.Empty, cancellationToken: cts.Token).ConfigureAwait(false);
@@ -221,7 +213,7 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
     public async Task<IReadOnlyList<ScheduledTimer>> LoadOverdueAsync(
         ActorId owner, DateTimeOffset nowUtc, CancellationToken ct)
     {
-        using var cts = LinkedTimeout(ct);
+        using var cts = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var filter = Builders<TimerDocument>.Filter.And(
             OwnerFilter(owner),
             Builders<TimerDocument>.Filter.Lte(d => d.DueAtUtc, nowUtc.UtcDateTime));
@@ -238,11 +230,4 @@ public sealed class MongoTimerStore : ITimerStore, IChunkedTimerStore
 
     private static ScheduledTimer ToTimer(TimerDocument d)
         => new() { TimerId = d.TimerId, DueAtUtc = d.DueAtUtc, Payload = d.Payload };
-
-    private CancellationTokenSource LinkedTimeout(CancellationToken ct)
-    {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(_operationTimeout);
-        return cts;
-    }
 }

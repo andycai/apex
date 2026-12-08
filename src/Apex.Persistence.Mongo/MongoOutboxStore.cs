@@ -121,15 +121,13 @@ public sealed class MongoOutboxStore : IOutboxStore
             { IsUpsert = true };
         }
 
-        using var timeout = new CancellationTokenSource(_operationTimeout);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+        using var linked = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         await _collection.BulkWriteAsync(models, cancellationToken: linked.Token).ConfigureAwait(false);
     }
 
     public async Task DeleteAsync(ActorId owner, OpId id, CancellationToken ct)
     {
-        using var timeout = new CancellationTokenSource(_operationTimeout);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+        using var linked = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         await _collection
             .DeleteOneAsync(Builders<OutboxDocument>.Filter.Eq(d => d.Id, id.ToString()), linked.Token)
             .ConfigureAwait(false);
@@ -139,8 +137,7 @@ public sealed class MongoOutboxStore : IOutboxStore
     {
         if (limit <= 0) throw new ArgumentOutOfRangeException(nameof(limit), "上限必须为正数");
 
-        using var timeout = new CancellationTokenSource(_operationTimeout);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+        using var linked = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         // 多取一条判超限：截断意味着「有一批副作用被静默忘了」，而忘了的那批永远不会有人发现。
         var documents = await _collection
             .Find(FilterDefinition<OutboxDocument>.Empty)
@@ -148,9 +145,7 @@ public sealed class MongoOutboxStore : IOutboxStore
             .Limit(limit + 1)
             .ToListAsync(linked.Token).ConfigureAwait(false);
 
-        if (documents.Count > limit)
-            throw new InvalidOperationException(
-                $"outbox 里待投递超过 {limit} 笔：拒绝启动而不是静默丢弃一批副作用（先查为什么没有投递成功）");
+        PersistenceSkeleton.EnsureCapacity(documents.Count, limit, OutboxLimits.OverLimit(limit));
 
         var result = new List<PendingOutboxOp>(documents.Count);
         foreach (var document in documents)

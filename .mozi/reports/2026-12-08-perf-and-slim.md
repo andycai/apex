@@ -320,6 +320,36 @@ Mongo 走驱动 `ToBsonDocument/ToBson`（`MongoStateRepository.cs:215`、`Mongo
 
 下一步（顺序即提交顺序）：①骨架落 `Apex.Core/Persistence/`（`internal` + `InternalsVisibleTo`，见 Agent Note）；②Mongo/MySql 各自改为调骨架，方言层只留查询文本与映射。
 
+#### 阶段 5 执行记录（2026-12-08，第二片：骨架抽取与迁移，实测）
+
+三个 commit：`b411df5`（调查 + Agent Note + ARCHITECTURE，3 文件 +83/−1）、`09b7f63`（骨架，4 文件 +119）、本片（迁移，8 文件 +113/−168）。
+
+**改造前后逐项量化（`实测`，行数由 `git show` / `awk` 现算）**
+
+| 重复点 | 改前 | 改后 |
+| --- | --- | --- |
+| 超时壳实现份数 | 8（`git grep -c CreateLinkedTokenSource`：AuditSink 1、OutboxStore 3、PartitionedState 1、StateRepository 1、TimerStore 1、MySqlOptions 1） | 1（`PersistenceSkeleton.LinkedTimeout`；`MySqlSession.LinkedTimeout` 只留 1 行转调） |
+| 超时壳调用点 | 38（Mongo 17 / MySql 21） | 38（不变，签名同形） |
+| 定时器超限文案副本 | 4（Mongo 2 + MySql 2） | 1（`TimerRecoveryLimits.OverLimit`） |
+| outbox 超限文案副本 | 2 | 1（`OutboxLimits.OverLimit`） |
+| 容量守卫抛出点 | 6（定时器 4 + outbox 2） | 6 个调用点 / 1 份判定（`EnsureCapacity`） |
+| 分页壳方法体 | Mongo 51 行 + MySql 75 行 = 126 | Mongo 43 + MySql 58 = 101，另加 `PersistenceSkeleton.ReadByKeysetAsync` 1 份 |
+| 适配器总行数（8 文件） | — | +113 / −168 = **净 −55 行** |
+| Core 侧新增 | 0 | +119 行（骨架 91 + 两个文案助手 21 + csproj IVT 7） |
+
+**这里要纠正第一片自己的估算**（和阶段 4 同一种偏差）：第一片估「净省 −40 至 −60 行」，实测是**净增 +64 行**（−55 适配器 / +119 Core）。原因写清楚，不留模糊：骨架的 91 行里有 40 行是文档注释与泛型签名（`ReadByKeysetAsync<TItem, TCursor>` 的形状比两份具体实现更长），而「省行数」本来就不是这次的目的——目的是把「超时取先到者」「超限拒绝而不是截断」「分页不重不漏」三条不变式从 8 份 / 6 处 / 2 份手抄副本收成 1 份。净增 64 行换掉 16 处不变式副本，这个交换成立，但**不能拿它当精简战绩记**。
+
+**真库实测（MongoDB，`实测`）**
+
+`verify.sh` 的 5/9 步跑的是真库（本机 `mongod` 在跑），`dotnet build` 用新代码构建后全绿；但探针**不覆盖** `LoadAllChunkedAsync`（`grep -rn LoadAllChunkedAsync` 全仓只有内存实现的自测与 `TimerService.cs:164` 一个调用点）。迁移后的键集壳因此另外用一次性探针在 `mongodb://127.0.0.1:27017` 的临时库 `apex_skelprobe` 上验过（跑完即 drop，探针未入库）：
+
+- 7 条定时器（两条 `owner`，**全部同一 `due`**：只比 `due` 的游标必然重读或漏读），`chunkSize ∈ {1,2,3,6,7,8}` 六种取法，每种都读到 7 条、去重后 7 条、全中；`chunkSize=7`（正好满页）与 `chunkSize=8`（大于总数）都覆盖到了「满页 → 再查一次 → 空页」这条路径。
+- `chunkSize=2, limit=5` → `InvalidOperationException: 定时器总数超过上限 5：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）`，文案与迁移前逐字相同。
+- `chunkSize=0` → `ArgumentOutOfRangeException: 分页大小必须为正数 (Parameter 'chunkSize')`。
+- `LoadAllAsync(6)` → 同一句超限文案；`LoadAllAsync(7)` 读回 7 条。
+
+**MySQL 侧的实测缺口（`实测`/`推断`）**：本机没有 `mysqld`，`verify.sh` 第 6 步 skip，`MySqlTimerStore.FetchPageAsync` 的键集 SQL 只经过编译没经过执行。SQL 文本与迁移前逐字相同（只是把四个 `lastXxx` 变量换成 `after.Xxx`），风险在「参数绑定顺序 / 行比较仍未变」这层；这一点和迁移前一样没有任何自动化覆盖（自测只测内存实现），不是这次新增的缺口，但现在它是新代码。
+
 ### 阶段 6：低风险精简（预计 −2.7k 至 −4.5k 行）
 
 - 拆分 `ServerHost.cs`（2119 行）、`Actor.cs`（1124 行）、`Session.cs`（841 行），同时找出并删除死分支。

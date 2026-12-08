@@ -78,8 +78,7 @@ public sealed class MongoAuditSink : IAuditSink
 
     public async ValueTask WriteAsync(AuditEntry entry, CancellationToken ct = default)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(_operationTimeout);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
 
         // 只有 Insert。用 Replace/Update 会让「同一条记录被改两次」成为可能，
         // 那恰好是审计要防的事。
