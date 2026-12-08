@@ -80,7 +80,7 @@ public static partial class SelfTestSuite
         if (!waiterFound)
         {
             // 装置对不上（等待器改了名或搬了家）：直接红，不静默通过。
-            Check("[RAsk] 「结果未知」之后那条消息的失败不会变成 UnobservedTaskException",
+            Check("[RAsk] 装置自检：找得到 Ask 的等待器类型",
                 false, "自测装置找不到 Ask 的等待器类型：它被改名或搬家了，这条断言需要跟着改");
             return;
         }
@@ -119,11 +119,14 @@ public static partial class SelfTestSuite
     }
 
     /// <summary>
-    /// 每一条排队中的请求都必须真的挂着自己的计时器。上一代的炮可能在这一代的 <c>Arm</c> 之前就把 CTS 取消掉，
-    /// 而 <c>Cancel()</c> 会顺手拆掉本 CTS 上排着的 timer——只 return 就等于这一代没有计时器，
-    /// 等待器只有超时这一个出口，丢了就是一条永不返回的 Ask 钉在调用方（重试表、宿主）。
-    /// 用一条被占住的处理队列连续跑几百轮短超时：任何一轮丢计时器都会在宽限时间内等不到结局，断言变红。
-    /// 宽限与全仓同口径（APEX_WAIT_MS，至少 15s）：满负载下「慢」不会被算成「丢」，只有真的没有计时器才会红。
+    /// 每一条排队中的请求都必须真的挂着自己的计时器。两条路会把它弄丢：
+    /// ① 计时器比单调钟的截止时刻提前零点几毫秒响（<c>CancelAfter</c> 只收整毫秒，<c>DeadlineAfter</c> 不收），
+    ///    <c>Fire</c> 看到「没到点」就 return 的话，这一代再无计时器；
+    /// ② 上一代的炮真的取消了 CTS，而 <c>Cancel()</c> 会顺手拆掉本 CTS 上排着的 timer。
+    /// 两条路都会让等待器失去唯一出口（超时），调用方被一条永不返回的 Ask 钉住。
+    /// 用一条被占住的处理队列连续跑短超时，任何一轮丢计时器都会在宽限内等不到结局。
+    /// 宽限与全仓同口径（APEX_WAIT_MS，至少 15s）：满负载下「慢」不会被算成「丢」。
+    /// 第一次丢就停（丢计时器是持续性故障，再等 199 轮只是把 CI 拖到小时级）。
     /// </summary>
     private static async Task EveryAskHasItsOwnTimerAsync()
     {
@@ -140,13 +143,14 @@ public static partial class SelfTestSuite
 
             var lost = 0;
             var wrong = 0;
+            var graceMs = WaitGraceMs();
             for (var i = 0; i < 200; i++)
             {
                 var timeoutMs = 1 + (i % 3);
                 var pending = system.AskAsync<string>(id, new HoldProbe(NewSignal(), NewSignal()),
                     TimeSpan.FromMilliseconds(timeoutMs));
                 // 宽限与全仓同口径：只有「计时器根本没挂上」才会跨过它，慢机器不会误报。
-                var grace = TimeSpan.FromMilliseconds(timeoutMs + WaitGraceMs());
+                var grace = TimeSpan.FromMilliseconds(timeoutMs + graceMs);
                 Exception? failure = null;
                 try
                 {
@@ -156,7 +160,7 @@ public static partial class SelfTestSuite
                 {
                     // 宽限内没结束 = 这一发的计时器丢了，不是「超时被正确上报」。
                 }
-                if (failure is null) lost++;
+                if (failure is null) { lost++; break; }   // 丢计时器是持续性故障，第一轮就够定案
                 else if (failure is not TimeoutException) wrong++;
             }
 
@@ -176,7 +180,7 @@ public static partial class SelfTestSuite
     {
         var raw = Environment.GetEnvironmentVariable("APEX_WAIT_MS");
         var configured = int.TryParse(raw, out var ms) ? ms : 0;
-        return Math.Max(configured, 15000);
+        return Math.Min(Math.Max(configured, 15000), 60000);
     }
 
     /// <summary>
