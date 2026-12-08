@@ -119,10 +119,11 @@ public static partial class SelfTestSuite
     }
 
     /// <summary>
-    /// 每一条排队中的请求都必须真的挂着自己的计时器：等待器是池化的，上一发的 <c>Detach</c> 可能迟到，
-    /// 它撤计时器时若不看代号，就会把后来那一发刚排上的 timer 一起拆掉——那条请求从此永远等不到超时，
-    /// 调用方（重试表、宿主）就被一条永不返回的 Ask 钉住。
-    /// 用一条被占住的处理队列把这个竞态连跑几百轮：任何一轮丢计时器都会在宽限时间内等不到结局，断言变红。
+    /// 每一条排队中的请求都必须真的挂着自己的计时器。上一代的炮可能在这一代的 <c>Arm</c> 之前就把 CTS 取消掉，
+    /// 而 <c>Cancel()</c> 会顺手拆掉本 CTS 上排着的 timer——只 return 就等于这一代没有计时器，
+    /// 等待器只有超时这一个出口，丢了就是一条永不返回的 Ask 钉在调用方（重试表、宿主）。
+    /// 用一条被占住的处理队列连续跑几百轮短超时：任何一轮丢计时器都会在宽限时间内等不到结局，断言变红。
+    /// 宽限与全仓同口径（APEX_WAIT_MS，至少 15s）：满负载下「慢」不会被算成「丢」，只有真的没有计时器才会红。
     /// </summary>
     private static async Task EveryAskHasItsOwnTimerAsync()
     {
@@ -144,8 +145,8 @@ public static partial class SelfTestSuite
                 var timeoutMs = 1 + (i % 3);
                 var pending = system.AskAsync<string>(id, new HoldProbe(NewSignal(), NewSignal()),
                     TimeSpan.FromMilliseconds(timeoutMs));
-                // 宽限给到 timeout+2000ms：只有「计时器根本没挂上」才会跨过它，慢机器不会误报。
-                var grace = TimeSpan.FromMilliseconds(timeoutMs + 2000);
+                // 宽限与全仓同口径：只有「计时器根本没挂上」才会跨过它，慢机器不会误报。
+                var grace = TimeSpan.FromMilliseconds(timeoutMs + WaitGraceMs());
                 Exception? failure = null;
                 try
                 {
@@ -160,7 +161,7 @@ public static partial class SelfTestSuite
             }
 
             CheckEq("[RAsk] 排队的请求都以 TimeoutException 结束（不是别的失败）", wrong, 0);
-            CheckEq("[RAsk] 没有一条请求因为计时器被迟到的 Detach 拆掉而永不返回", lost, 0);
+            CheckEq("[RAsk] 短超时连发 200 轮，没有一条请求丢掉计时器而永不返回", lost, 0);
 
             release.TrySetResult();
             await holding.AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
@@ -169,6 +170,13 @@ public static partial class SelfTestSuite
         {
             try { await system.DisposeAsync().ConfigureAwait(false); } catch (Exception) { }
         }
+    }
+
+    private static int WaitGraceMs()
+    {
+        var raw = Environment.GetEnvironmentVariable("APEX_WAIT_MS");
+        var configured = int.TryParse(raw, out var ms) ? ms : 0;
+        return Math.Max(configured, 15000);
     }
 
     /// <summary>
