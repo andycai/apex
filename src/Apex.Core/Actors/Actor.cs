@@ -347,12 +347,16 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             private void Fire()
             {
                 var due = false;
+                long gen = 0;
                 lock (_timerSync)
                 {
                     var late = MonotonicTimer.ElapsedMs(Volatile.Read(ref _deadline), MonotonicTimer.GetTimestamp());
                     if (late >= 0)
                     {
                         due = true;
+                        // 代号在这里取：一旦出锁，_gen 可能已经被下一代的 Arm 改写，
+                        // 那时候拿新代号去 TimeOut 就会用上一代的炮判死下一代（CAS 拦不住）。
+                        gen = Volatile.Read(ref _gen);
                     }
                     else if (_cts.IsCancellationRequested)
                     {
@@ -366,7 +370,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                     }
                 }
                 // 回调放在锁外：它会一路走到 SetException 与续体调度，不该被计时器锁罩住。
-                if (due) _item.TimeOut(Volatile.Read(ref _gen), this);
+                if (due) _item.TimeOut(gen, this);
             }
         }
     }
