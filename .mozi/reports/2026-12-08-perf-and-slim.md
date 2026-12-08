@@ -47,6 +47,30 @@
 - 约束：零 `float`、零 `System.Random`、零包引用；只要规则行为改变就升 `BattleSetup.Version`；黄金向量只追加不修改。
 - 判据：见第 0 节第一行；另加 `python3 tools/check_arch.py` 通过。
 
+#### 阶段 1 执行记录（2026-12-08）
+
+分支 `mozi-perf-slim`，三个本地提交（未 push）：`a4e0e32` 测量装置 → `7784ed9` 每线程临时缓冲 → `aea11ee` 修正测量口径。
+
+**先拆分长尾，结论推翻了第 1 节的一行基线。** 原 `--battle-bench` 把 2000 轮冷启动也算进分位数，而冷启动的代价是 JIT 而不是规则运算；本机当时 load average 24–143（8 核），p99 更是单次调度抢占就能顶到毫秒级。同一提交上同口径重测基线（Release、20000 轮、12 单位）：
+
+| 指标 | 基线 e375b40 | 现在 |
+| --- | --- | --- |
+| 每场分配 | 664.0B | **168.0B** |
+| GC0/1/2 | 1/0/0 | **0/0/0** |
+| 线程 CPU max | 0.482ms | 0.053–0.129ms |
+| 线程 CPU p50 | 10–11µs | 9–16µs |
+| 线程 CPU p99 | 21–23µs | 24–96µs |
+
+`实测`。所有数字都是 `dotnet samples/Bench.CardSlg/bin/Release/net10.0/Bench.CardSlg.dll --battle-bench 20000 --battle-units 12` 三次重复的区间；摘要一致性（`全部轮次摘要相同`）与 `--battle-vectors` 对 `src/NextBattle.Core/battle-vectors.gold.txt` 无 diff 每次都成立。
+
+**判据未闭环。** 「p99 ≤ 0.015ms」这条在本机不可判定：改动后 CPU p50 仍在 9–16µs 之间抖，p99 随负载在 24–96µs 之间跳，而占单场约 2/3 的哈希（`NextBattle.Core/Fix.cs`）本阶段按约束不动，剩下 1/3 即使全部消掉也只能到 1.5 倍。三个改写方向待发起人拍板：
+
+- **A（推荐）** 判据换成噪声无关的硬指标：「每场分配 ≤ 200B 且 GC0 = 0」+「线程 CPU p50 ≤ 16µs、CPU max ≤ 0.2ms」+ 黄金向量与 2 万轮摘要一致，并在脚本里加前置检查（load average > 2×核数 直接报不可判定）；理由：分配与 GC 是确定性计数，CPU p50 在 143 的负载下仍稳定，而 wall p99 测的是机器不是引擎。
+- **B** 保留 p99 ≤ 15µs，但只在独占/空闲机上判定（本机永远判不了）；需要一台干净的机器或 CI 槽位。
+- **C** 真要 50 倍，只能改哈希（升 `BattleSetup.Version` 并追加新向量）——那改的是行为契约，与「零行为变化」冲突，属于阶段 3 的规则变更，需单独决定。
+
+**阶段 1 剩余项未做**：`TieredPGO`、ReadyToRun、Native AOT 三种发布形态的对比。
+
 ### 阶段 2：Ask 与发送路径去分配
 
 - 把 `AskItem` 与 `TaskCompletionSource<object>` 换成每个 Actor 池化的 `IValueTaskSource`（`ManualResetValueTaskSourceCore`）。必须保留 Queued / Started / Abandoned / Rejected 四态语义，以及「排队中超时 → 普通 `TimeoutException`；已开始 → `ActorOutcomeUnknownException`」（ARCHITECTURE「Ask 的超时语义」）。
