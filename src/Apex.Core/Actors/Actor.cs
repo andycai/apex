@@ -1,4 +1,5 @@
 using System.Threading.Channels;
+using System.Threading.Tasks.Sources;
 using Apex.Diagnostics;
 using Apex.Persistence;
 using Apex.Time;
@@ -104,10 +105,35 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 {
     private abstract record WorkItem;
     private sealed record TellItem(object Message) : WorkItem;
-    private sealed record AskItem(object Message, TaskCompletionSource<object> Tcs) : WorkItem
+    /// <summary>
+    /// 一次 Ask 的等待器：既是邮箱里的工作项，又是结果通道。用后回池。
+    /// <para>
+    /// 以前每个请求要一份 <see cref="AskItem"/> + 一份 <see cref="TaskCompletionSource{T}"/> +
+    /// <c>Task.WaitAsync</c> 的 promise，实测合计约 455B（`.mozi/reports/2026-12-08-perf-and-slim.md`）。
+    /// 现在只剩「超时计时器」这一层：CTS 与它的回调都在构造时建一次，之后只做 <c>CancelAfter</c> 重排（实测 0B）
+    /// 与撤销，每次请求不再新造 promise。
+    /// </para>
+    /// <para>
+    /// 四态语义（Queued / Started / Abandoned / Rejected）原样保留：它决定超时能不能安全重试，与结果通道无关。
+    /// </para>
+    /// </summary>
+    private sealed record AskItem : WorkItem, IValueTaskSource<object?>
     {
         private const int Queued = 0, Started = 1, Abandoned = 2, Rejected = 3;
+
         private int _state;
+        private int _completed;
+        private ManualResetValueTaskSourceCore<object?> _core = new() { RunContinuationsAsynchronously = true };
+        private Clock? _clock;
+        private CancellationTokenRegistration _callerReg;
+        private ActorBase<TState>? _owner;
+        // 这次武装的代号：只有「还是这一代」的超时/取消才有权结束请求。0 = 已经结束。
+        // 计时器回调可能在 disarm 之后才真正跑起来（TimerQueueTimer 不保证反过来），
+        // 而等待器是池化的——没有这个代号，一次迟到的超时就会打在下一个请求头上。
+        private long _arm;
+        private long _nextArm;
+
+        public object Message { get; private set; } = null!;
 
         /// <summary>主循环取到它时调用；等待方已经放弃（超时/取消）就返回 false，消息不执行。</summary>
         public bool TryStart() => Interlocked.CompareExchange(ref _state, Started, Queued) == Queued;
@@ -122,10 +148,149 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         /// </summary>
         public void Reject(Exception error)
         {
-            if (Interlocked.CompareExchange(ref _state, Rejected, Queued) == Queued) Tcs.TrySetException(error);
+            if (Interlocked.CompareExchange(ref _state, Rejected, Queued) == Queued) SetException(error);
         }
 
         public bool WasRejected => Volatile.Read(ref _state) == Rejected;
+
+        /// <summary>
+        /// 结果（或失败）是这个 Actor 给的，而不是我们自己超时/取消给的。
+        /// 超时之后靠它区分「结果未知，可能做过」和「恰好做完，照常交出结果」。
+        /// </summary>
+        public bool DeliveredByActor => Volatile.Read(ref _delivered) != 0;
+
+        private int _delivered;
+
+        public void SetResult(object? result) => Complete(result, null, fromActor: true);
+
+        /// <summary>第二个人来设结果时静默丢弃，语义等同于原来的 <c>TrySetResult</c>/<c>TrySetException</c>。</summary>
+        public void SetException(Exception error) => Complete(null, error, fromActor: true);
+
+        /// <summary>超时或调用方取消：结果不是 Actor 给的，但这次等待结束了。</summary>
+        private void Abort(Exception error) => Complete(null, error, fromActor: false);
+
+        private void Complete(object? result, Exception? error, bool fromActor)
+        {
+            if (Interlocked.Exchange(ref _completed, 1) != 0) return;
+            if (fromActor) Volatile.Write(ref _delivered, 1);
+            Interlocked.Exchange(ref _arm, 0);
+            if (error is null) _core.SetResult(result);
+            else _core.SetException(error);
+        }
+
+        public ValueTask<object?> WaitAsync() => new(this, _core.Version);
+
+        /// <summary>
+        /// 已经落地时同步取结果（有异常就抛原异常）。只给「超时之后才发现其实做完了」那条路用：
+        /// 那里不能再 <c>await</c> 一次——同一个版本只能被消费一次，重复消费会读到重置后的脏版本。
+        /// </summary>
+        public object? Consume()
+        {
+            // 被拒绝时异常由 Reject 紧接着放进来的；这里自旋等它落地，而不是当成未完成去报「结果未知」。
+            var spin = new SpinWait();
+            while (Volatile.Read(ref _completed) == 0) spin.SpinOnce();
+            try { return _core.GetResult(_core.Version); }
+            finally { Release(); }
+        }
+
+        /// <summary>从池里取出后重新装配。</summary>
+        public void Prepare(object message, TimeSpan timeout, CancellationToken ct, ActorBase<TState> owner)
+        {
+            Message = message;
+            _owner = owner;
+            _state = Queued;
+            _completed = 0;
+            _delivered = 0;
+            _core.Reset();
+            var gen = Interlocked.Increment(ref _nextArm);
+            Volatile.Write(ref _arm, gen);
+            // 上一个 Clock 已经放过炮：它永久处于已取消态，只能换一个（异常路径，不是快路）。
+            if (_clock is null || _clock.IsBroken) _clock = new Clock(this);
+            _clock.Arm(gen, timeout);
+            if (ct.CanBeCanceled)
+                _callerReg = ct.Register(static (s, token) =>
+                {
+                    var (item, armed) = ((AskItem, long))s!;
+                    if (Interlocked.CompareExchange(ref item._arm, 0, armed) != armed) return;
+                    item.Abort(new OperationCanceledException("调用方取消了这次 Ask", token));
+                }, (this, gen));
+        }
+
+        /// <summary>超时回调。消息在这里现建：快路上一次都不跑，不能为它每次请求拼字符串。</summary>
+        private void TimeOut(long gen, Clock clock)
+        {
+            // 已经换过时钟 / 早就结束了：这次超时属于上一个请求，丢掉
+            if (!ReferenceEquals(Volatile.Read(ref _clock), clock)) return;
+            if (Interlocked.CompareExchange(ref _arm, 0, gen) != gen) return;
+            Abort(new TimeoutException(
+                $"Actor {_owner?.Id} 在超时内没有处理这条 {Message?.GetType().Name ?? "消息"}"));
+        }
+
+        /// <summary>撤销计时器与调用方取消订阅。等待方放弃但消息还在邮箱里时只做这一步。</summary>
+        public void Detach()
+        {
+            _callerReg.Dispose();
+            _callerReg = default;
+            _clock?.Disarm();
+        }
+
+        /// <summary>
+        /// 把实例还给池子——<b>只有确定它已经离开邮箱时才能做</b>。
+        /// 「确定」的判据只有两个：结果由 Actor/拒绝逻辑交付（那时工作项已经被主循环取走），
+        /// 或者它是被拒绝的（清空邮箱时取走的）。超时/取消不是判据：那两条路上它还躺在邮箱里，
+        /// 回池会让主循环下一次弹出时看到一条被复用的旧工作项（`Message` 已被清空）。
+        /// </summary>
+        public void Release()
+        {
+            Detach();
+            if (!DeliveredByActor && !WasRejected) return;   // 还在邮箱里：交给 GC，不回池
+            Message = null!;
+            _owner?.ReturnAsk(this);
+            _owner = null;
+        }
+
+        public object? GetResult(short token)
+        {
+            try { return _core.GetResult(token); }
+            finally { Release(); }
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+
+        /// <summary>
+        /// 一次武装的计时器。CTS 与它的回调只建一次，之后每次请求只 <c>CancelAfter</c> 重排（实测 0B）；
+        /// 真的放过炮以后这个对象作废，下一次请求换一个新的。
+        /// </summary>
+        private sealed class Clock
+        {
+            private readonly CancellationTokenSource _cts = new();
+            private readonly AskItem _item;
+            private long _gen;
+
+            public Clock(AskItem item)
+            {
+                _item = item;
+                _cts.Token.Register(static s => ((Clock)s!).Fire(), this);
+            }
+
+            public bool IsBroken => _cts.IsCancellationRequested;
+
+            public void Arm(long gen, TimeSpan timeout)
+            {
+                Volatile.Write(ref _gen, gen);
+                _cts.CancelAfter(timeout);
+            }
+
+            public void Disarm()
+            {
+                if (!_cts.IsCancellationRequested) _cts.CancelAfter(Timeout.InfiniteTimeSpan);
+            }
+
+            private void Fire() => _item.TimeOut(Volatile.Read(ref _gen), this);
+        }
     }
     // 定时落库也排进邮箱：State 的读写全部收敛到单 reader，避免定时器与业务并发
     private sealed record FlushItem : WorkItem;
@@ -133,6 +298,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private readonly IStateRepository<TState> _repository;
     private readonly IClock _clock;
     private readonly Channel<WorkItem> _mailbox;
+    // Ask 等待器的池：一个 Actor 同时只有少数几条在飞，池子大小就跟着并发度走。
+    // 用 lock 而不是无锁栈：这块只在请求头尾进一次，锁竞争比分配更便宜。
+    private readonly Stack<AskItem> _askPool = new();
     private Task? _runTask;
     private readonly object _startGate = new();
     private readonly SemaphoreSlim _stopGate = new(1, 1);
@@ -806,7 +974,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                     return;
                 default:
                     object? result = await HandleAsync(GetMessage(item), ct).ConfigureAwait(false);
-                    if (item is AskItem ask) ask.Tcs.TrySetResult(result ?? null!);
+                    if (item is AskItem ask) ask.SetResult(result ?? null!);
                     return;
             }
         }
@@ -814,11 +982,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         {
             if (item is AskItem failed)
             {
-                failed.Tcs.TrySetException(ex);
-                // 等的人可能已经走了：AskAsync 超时以后，WaitAsync 的 completion action 已经从这条任务上摘掉
-                // （见 AskAsync 里那两段注释），此后再没有任何读者来读它的异常。当场标记成已观察，
-                // 否则它会在终结时冒成进程级的 UnobservedTaskException；失败本身照旧交给下面的 OnHandlerError。
-                _ = failed.Tcs.Task.Exception;
+                // 结果通道不再是一份 Task：异常存在 ManualResetValueTaskSourceCore 里，
+                // 没读者就没人读，不会冒成进程级 UnobservedTaskException。
+                // （以前这里必须 `_ = tcs.Task.Exception;` 手动标已观察，因为 WaitAsync 超时后会把续体摘掉。）
+                failed.SetException(ex);
             }
             // Tell 的异常不吞掉业务问题，交给 Error 钩子由宿主记录
             OnHandlerError(ex);
@@ -1032,13 +1199,25 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
             ApexTelemetry.MailboxDepth.Record(_mailbox.Reader.Count);
     }
 
+    private AskItem RentAsk(object message, TimeSpan timeout, CancellationToken ct)
+    {
+        AskItem item;
+        lock (_askPool) item = _askPool.Count > 0 ? _askPool.Pop() : new AskItem();
+        item.Prepare(message, timeout, ct, this);
+        return item;
+    }
+
+    private void ReturnAsk(AskItem item)
+    {
+        lock (_askPool) _askPool.Push(item);
+    }
+
     public async ValueTask<TResp> AskAsync<TResp>(
         object message, TimeSpan? timeout = null, CancellationToken ct = default)
     {
         EnsureStarted();
         ThrowIfUnavailable();
-        var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var item = new AskItem(message, tcs);
+        var item = RentAsk(message, timeout ?? _askTimeout, ct);
         RecordMailboxDepth();
         try
         {
@@ -1046,36 +1225,43 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         }
         catch (ChannelClosedException)
         {
+            // 没投进邮箱：它在队列里根本不存在，还池安全
+            item.Release();
             throw new ObjectDisposedException($"Actor {Id} 已停止");
+        }
+        catch
+        {
+            item.Release();
+            throw;
         }
 
         object? result;
         try
         {
-            // 必须用 WaitAsync，不要换成 WhenAny(tcs.Task, Delay)：WhenAny 只给出「谁先完成」，从不读源任务的异常，
-            // 换出去等于把「失败已落地」这件事丢掉。
-            //
-            // WaitAsync 分两段，异常是否被观察跟着时间点走（.NET 10，Task.cs 的 CancellationPromise）：
-            //   · 故障早于超时：promise 的 completion action 还挂在源任务上，它读取并提交源任务的异常，
-            //     已观察；这条路径不需要额外动作。
-            //   · 故障晚于超时：超时回调 Cleanup() 会把 completion action 从源任务上 RemoveContinuation 摘掉，
-            //     源任务此后再失败就一个读者也没有了。所以 RunItemAsync 的 catch 必须自己
-            //     `_ = tcs.Task.Exception;` 标成已观察——这是本方法的契约，不是可选优化。
-            // 别把上面第二段当成「WaitAsync 都会读异常」：那样会有人把 WaitAsync 换回 WhenAny，也会有人删掉那行标记。
-            result = await tcs.Task.WaitAsync(timeout ?? _askTimeout, ct).ConfigureAwait(false);
+            // 超时/取消由等待器自己的计时器与 <paramref name="ct"/> 订阅完成，不再包一层 Task.WaitAsync：
+            // 那一层每个请求要多一份 promise + 定时器节点（实测 ~231B），而且超时之后要额外操心
+            // 「源任务的异常还有没有人观察」。这里的异常直接进 ManualResetValueTaskSourceCore，
+            // 没人读也不会变成进程级 UnobservedTaskException。
+            result = await item.WaitAsync().ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
             // 还在排队：撤回它，消息永远不会执行，调用方可以放心重试。
-            if (item.TryAbandon()) throw;
+            // 不还池：它还在邮箱里，回池会让「旧队列项」和「新请求」共用一个实例。
+            // 这一条就交给 GC（超时是异常路径，不值得为它引入所有权协议）。
+            if (item.TryAbandon())
+            {
+                item.Detach();   // 还躺在邮箱里：撤订阅即可，回池要等主循环真的取走它（它已经不会执行了）
+                throw;
+            }
             // 撤回失败 = 主循环已经取走它。还没做完：可能成功也可能失败，
             // 当成「没发生」去重试就是扣两次款——必须让调用方知道「结果未知」。
             // 例外是被拒绝的那条（激活失败清空邮箱的空档）：它没有执行，失败是确定的，
-            // 等拒绝的异常落地后原样抛出。
-            if (!item.WasRejected && !tcs.Task.IsCompleted)
+            // 原样抛出那里存下的异常。
+            if (!item.DeliveredByActor)
                 throw new ActorOutcomeUnknownException(Id, message, ex);
             // 恰好在这一瞬间做完（或 handler 自己抛了超时/取消）：结果是确定的，照常交出去。
-            result = await tcs.Task.ConfigureAwait(false);
+            result = item.Consume();
         }
         return result switch
         {
