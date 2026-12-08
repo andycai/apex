@@ -100,6 +100,17 @@ public interface IChunkedTimerStore
 public readonly record struct TimerOwner(ActorId Owner, ScheduledTimer Timer);
 
 /// <summary>
+/// 恢复上限的拒绝文案。文案是契约语义的一部分（拒绝启动而不是静默截断），
+/// 所以它跟着接口住在这里，而不是在两个适配器里各写一份——两份文案里先改的那一份
+/// 会让另一侧的用户看到不同的指导。
+/// </summary>
+internal static class TimerRecoveryLimits
+{
+    internal static string OverLimit(int limit) =>
+        $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）";
+}
+
+/// <summary>
 /// 业务侧排定时器的入口。<see cref="Apex.Actors.ActorBase{TState}"/> 持有一个，
 /// 实现放在 <c>Apex.Timers</c>——Core 不引实现，实现引 Core，方向与 Diagnostics 一致。
 /// </summary>
