@@ -1,4 +1,6 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using NextBattle;
 
 namespace Apex.Demo
@@ -150,6 +152,10 @@ namespace Apex.Demo
             Check("[78] 同一输入跑 100 次，摘要逐字节相同", identical,
                 $"(首次 {first.Hash64:x16}）");
 
+            // 临时缓冲按线程复用：唯一可能的错法是「别的线程的中间值漏进来」，单线程跑多少遍都看不见。
+            Check("[78] 8 线程并发重算，每场摘要与串行参考值一致（临时缓冲不串线程）",
+                ConcurrentRunsMatchSequential());
+
             // 摘要必须覆盖结果本身，否则"一致"是废话
             Check("[78] 血量确实被改变（不是空跑）", first.Actions > 0 && first.Ticks > 0,
                 $"(回合 {first.Ticks}，出手 {first.Actions}）");
@@ -274,6 +280,51 @@ namespace Apex.Demo
             };
             var draw = BattleEngine.Run(new BattleSetup(1, 3, mirrored, null, maxTicks: 50));
             CheckEq("[78] 双方同阵容同种子在回合耗尽时判平局", draw.WinnerSide, -1);
+        }
+
+        /// <summary>
+        /// 线程缓冲的错法只会在并发时出现：某场运行读到另一场写下的血量。
+        /// 大小不同的几场战斗各跑若干轮，逐场与串行参考值比对。
+        /// </summary>
+        private static bool ConcurrentRunsMatchSequential()
+        {
+            var setups = ConcurrentSetups();
+            var expected = new ulong[setups.Length];
+            for (var i = 0; i < setups.Length; i++) expected[i] = BattleEngine.Run(setups[i]).Hash64;
+
+            var mismatches = 0;
+            Parallel.For(0, 8 * setups.Length * 20, new ParallelOptions { MaxDegreeOfParallelism = 8 }, k =>
+            {
+                var index = k % setups.Length;
+                var outcome = BattleEngine.Run(setups[index]);
+                if (outcome.Hash64 != expected[index]) Interlocked.Increment(ref mismatches);
+            });
+            return mismatches == 0;
+        }
+
+        /// <summary>2/4/6/8/10/12 个单位：缓冲大小各不相同，任何一场都可能踩到另一场的大小。</summary>
+        private static BattleSetup[] ConcurrentSetups()
+        {
+            var sets = new BattleSetup[6];
+            for (var n = 0; n < sets.Length; n++)
+            {
+                var count = 2 * (n + 1);
+                var units = new BattleUnitDef[count];
+                for (var i = 0; i < count; i++)
+                {
+                    units[i] = new BattleUnitDef(
+                        100 + i, i % 2,
+                        Fix.FromInt(300 + i * 97), Fix.FromInt(50 + i * 13),
+                        Fix.FromInt(10 + i * 4), Fix.FromInt(12 + i * 2), 60 + i * 30);
+                }
+
+                var commands = new BattleCommand[count / 2];
+                for (var c = 0; c < commands.Length; c++)
+                    commands[c] = new BattleCommand(c + 1, 100 + c * 2, 100 + c * 2 + 1);
+
+                sets[n] = new BattleSetup(1, 0x41C0 + (ulong)n, units, commands);
+            }
+            return sets;
         }
 
         private static BattleSetup BuildSampleSetup(ulong seed = 20260101, int version = 1)
