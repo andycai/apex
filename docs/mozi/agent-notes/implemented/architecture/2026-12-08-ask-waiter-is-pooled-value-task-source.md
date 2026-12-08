@@ -20,6 +20,11 @@
    计时器回调读到的是「当前代号」而不是「排这一炮的那一代」，于是会误杀下一个请求；在已取消的 CTS 上
    `CancelAfter` 又是空操作，新请求还会彻底失去计时器。所以 `Clock` 还要记 `_deadline`（`MonotonicTimer.DeadlineAfter`），
    `Arm` 先写 `_deadline` 再写 `_gen`，`Fire` 先读 `_gen` 再判「到点没有」，CTS 已取消时换一个新的。
+   **而「迟到的炮不误杀」和「这一代还有计时器」是两件事**：`Cancel()` 会先拆掉本 CTS 上正挂着的 timer 再跑回调，
+   所以那一炮就算被正确丢弃，也会把新一代排上的 timer 一起带走——等待器唯一的出口没了，`AskAsync` 永不返回，
+   槽位与去重键一起卡住。规矩因此是两条：`Fire` 判定「没到点」且本 CTS 已被取消时必须**补一发**
+   （换新 CTS + `Hook()` + 按剩余量重排），`Disarm(long gen)` 只在「挂着的还是我这一代」时才动手；
+   `Arm`/`Disarm`/`Fire` 用每实例一把锁串行，别指望「谁先谁后都能过」的凭据。
 2. **`DeliveredByActor` 是语义判据，不是调试字段**。`Complete(result, error, fromActor)` 是唯一出口：
    Actor 交结果时 `fromActor: true`，超时/取消时 `false`。`AskAsync` 的 `catch` 只在 `!DeliveredByActor`
    时才翻译成 `ActorOutcomeUnknownException`——否则会把「恰好做完」错报成「结果未知」，去重表随之把一次成功的
@@ -54,7 +59,12 @@
   运行时兜底（**探针返回之后**强制 GC 三轮，`TaskScheduler.UnobservedTaskException` 计数为 0；跑在探针内部时
   `ActorSystem` 还活着，这个网恒为 0，等于没测）+ `OnHandlerError` 恰好一次。同一文件的 `AskTimeoutSemantics` / `OutcomeUnknownIsNotReplayed` /
   `CommitFailureIsUnknown` / `SealedActorRejectsQueued` / `ShedReleasesDedupeKey` 锁住四态语义。
-- `dotnet run --project samples/Server.Host --no-build` 连跑两次均 `PASS=1464 FAIL=0`（断言账本等值比对）。
+- `EveryAskHasItsOwnTimerAsync`（同文件）证明上一条最后那句：连续 200 轮「同一 Actor 排队 + 1~3ms 超时」，
+  每轮都必须在 `timeout+2000ms` 内以 `TimeoutException` 结束。**先让它变红过**：把「补炮」与「代号化 `Disarm`」
+  临时退回旧语义，200 轮里 7 轮丢计时器（`预期 0，实际 7`）；换回新语义 0 轮。GC 网也自带阳性对照
+  （先故意漏读一条失败的 `Task`，同一套扫描必须报到 `UnobservedTaskException`），不再靠 `WeakReference` 猜网活没活。
+- `dotnet run --project samples/Server.Host --no-build` 连跑两次均 `PASS=1464 FAIL=0`（断言账本等值比对）；
+  加了上面那条用例之后是 `PASS=1467 FAIL=0`，三条传输（tcp/ws/kcp）各一次一致。
 - 分配：`dotnet run --project samples/Server.Host --no-build -- --alloc-attr`，见
   `.mozi/reports/2026-12-08-perf-and-slim.md` 阶段 2 执行记录（空 Actor 往返 790.3B → 400.0B）。
 
