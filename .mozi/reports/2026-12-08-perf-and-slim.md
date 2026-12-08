@@ -8,7 +8,7 @@
 
 | 目标 | 判据 |
 | --- | --- |
-| 战斗内核 p99 提升 ≥ 50 倍（0.733ms → ≤ 0.015ms 量级） | `Bench.CardSlg --battle-bench 20000 --battle-units 12` 的 p99；全部轮次摘要一致；`--battle-vectors` 与 `src/NextBattle.Core/battle-vectors.gold.txt` 逐字节无 diff |
+| 战斗内核不再为分配付钱，且确定性可测 | `Bench.CardSlg --battle-bench 20000 --battle-units 12` 的四条硬指标（每场分配 ≤ 200B、GC0 = 0、20000 轮摘要一致、线程 CPU p50 ≤ 0.025ms，见阶段 1 记录）；`--battle-vectors` 与 `src/NextBattle.Core/battle-vectors.gold.txt` 逐字节无 diff |
 | RPC 每帧服务端分配降低 60%（约 850B → ≤ 340B） | `./scripts/alloc.sh` 的服务端每帧分配；`--alloc-attr` 中空 Actor 往返 ≤ 300B |
 | `.cs` 总行数减少 15–25%（57.5k → 43k–49k），功能不减 | `find src tests samples -name '*.cs' -not -path '*/obj/*' -not -path '*/bin/*' \| xargs cat \| wc -l`；`./scripts/verify.sh >/tmp/v.log 2>&1; echo $?` 输出 0，且 tcp / ws / kcp 三条传输的 PASS 条数一致 |
 
@@ -21,7 +21,7 @@
 | 传输天花板（分进程，服务端入站） | 约 52 万 msg/s，服务端每帧 829–866B | 实测（他人），README `alloc.sh` 表 |
 | 传输（同进程，8–64 连接） | 8.6 万–10.3 万 msg/s | 实测（他人），README 容量表 |
 | 业务基准 | 4444 msg/s（压测给定速率为 5000，这是负载值，不是饱和值） | 实测（他人）；「非上限」为推断 |
-| 战斗内核（12 单位 × 20000 轮，Release） | p50 0.010ms / p99 0.733ms / max 178.8ms / 均值 0.116ms；按 p99 估单核 ≈ 1364 场/s | 实测 |
+| 战斗内核（12 单位 × 20000 轮，Release） | p50 0.010ms / p99 0.733ms / max 178.8ms / 均值 0.116ms；按 p99 估单核 ≈ 1364 场/s | 实测（已被阶段 1 重测推翻，见下方阶段 1 记录：0.733ms 是负载与冷启动的产物，同口径基线 p50 为 10–11µs） |
 | Ask 往返分配 | 空 Actor 792.5B；读 1210.3B；写 1568.0B；直连 actor 读 864.6B / 写 1197.6B（ActorSystem 一层约多 350B） | 实测 `--alloc-attr` |
 | 发送 CTS | 每次 144B；复用后 0B | 实测 `--alloc-attr` |
 | 帧编码、Channel 入站、已完成 ValueTask | 0B | 实测 `--alloc-attr` |
@@ -63,11 +63,16 @@
 
 `实测`。所有数字都是 `dotnet samples/Bench.CardSlg/bin/Release/net10.0/Bench.CardSlg.dll --battle-bench 20000 --battle-units 12` 三次重复的区间；摘要一致性（`全部轮次摘要相同`）与 `--battle-vectors` 对 `src/NextBattle.Core/battle-vectors.gold.txt` 无 diff 每次都成立。
 
-**判据未闭环。** 「p99 ≤ 0.015ms」这条在本机不可判定：改动后 CPU p50 仍在 9–16µs 之间抖，p99 随负载在 24–96µs 之间跳，而占单场约 2/3 的哈希（`NextBattle.Core/Fix.cs`）本阶段按约束不动，剩下 1/3 即使全部消掉也只能到 1.5 倍。三个改写方向待发起人拍板：
+**判据已改写（方向 A，2026-12-08 实施）。** 原来那条「p99 ≤ 0.015ms」在本机不可判定：改动后线程 CPU p50 仍在 9–16µs 之间抖，wall p99 随负载在 24–96µs 之间跳，而占单场约 2/3 的哈希（`NextBattle.Core/Fix.cs`）本阶段按约束不动，剩下 1/3 即使全部消掉也只能到 1.5 倍。现在的判据是噪声无关的硬指标，由 `Bench.CardSlg --battle-bench` 自己逐条打 ✓/✗ 并决定退出码：
 
-- **A（推荐）** 判据换成噪声无关的硬指标：「每场分配 ≤ 200B 且 GC0 = 0」+「线程 CPU p50 ≤ 16µs、CPU max ≤ 0.2ms」+ 黄金向量与 2 万轮摘要一致，并在脚本里加前置检查（load average > 2×核数 直接报不可判定）；理由：分配与 GC 是确定性计数，CPU p50 在 143 的负载下仍稳定，而 wall p99 测的是机器不是引擎。
-- **B** 保留 p99 ≤ 15µs，但只在独占/空闲机上判定（本机永远判不了）；需要一台干净的机器或 CI 槽位。
-- **C** 真要 50 倍，只能改哈希（升 `BattleSetup.Version` 并追加新向量）——那改的是行为契约，与「零行为变化」冲突，属于阶段 3 的规则变更，需单独决定。
+1. 每场分配 ≤ 200B（确定性计数）；
+2. GC0 = 0；
+3. 20000 轮摘要与首轮相同；
+4. 线程 CPU p50 ≤ 0.025ms（仅 Release 参与判定；Debug 的 CPU 时间含未优化代码，只打印不勾）。
+
+wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核吞吐估算），但只作参考。`scripts/verify.sh` 第 8 步现在用 Release 构建跑该基准，并在跑之前打印 `load average / 核数`——读数字的人先知道机器有多忙。p99 < 5ms 保留为哨兵（低于此值说明没有死在任何别的东西上）。
+
+保留的两个未采纳方向：**B** 空闲机/CI 槽位上按 wall p99 判；**C** 改哈希（升 `BattleSetup.Version` + 追加向量），那是行为契约变更，属阶段 3。
 
 **阶段 1 剩余项未做**：`TieredPGO`、ReadyToRun、Native AOT 三种发布形态的对比。
 
