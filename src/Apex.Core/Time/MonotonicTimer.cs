@@ -18,4 +18,8 @@ public static class MonotonicTimer
     /// <summary>两个时间戳之间的毫秒数。</summary>
     public static double ElapsedMs(long startTimestamp, long endTimestamp)
         => (endTimestamp - startTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>「从现在起再过 <paramref name="timeout"/>」对应的时间戳，可直接与 <see cref="GetTimestamp"/> 比较。</summary>
+    public static long DeadlineAfter(TimeSpan timeout)
+        => GetTimestamp() + (long)(timeout.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
 }

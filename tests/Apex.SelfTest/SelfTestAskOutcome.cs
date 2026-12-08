@@ -59,7 +59,10 @@ public static partial class SelfTestSuite
         const string marker = "late-failure-probe";
 
         // 整个探针放在不进内联的辅助方法里，返回值只有结论：用例自己不留 system→actor→mailbox 的链。
-        var (outcome, reported, unobserved) = await RunLateFailureProbeAsync(marker).ConfigureAwait(false);
+        var (outcome, reported) = await RunLateFailureProbeAsync(marker).ConfigureAwait(false);
+        // 探针返回后 system 与等待器才真正没有强引用，GC 才有资格把「没人读的故障任务」报出来。
+        // 放在探针内部跑等于什么都没测（那时 system 还活着）。
+        var unobserved = ForceGcSweep();
         // 结构性检查：等待器类型里没有 Task，就没有「没人读的故障任务」这种东西。
         var (waiterFound, noTask) = WaiterHasNoTask();
 
@@ -76,17 +79,37 @@ public static partial class SelfTestSuite
 
         // 一条断言管三件事：等待器类型里没有任何 Task（结构性：没有 Task 就没有可漏的任务），
         // 失败走了 OnHandlerError 恰好一次，且强制 GC 之后 TaskScheduler 没有报出未观察异常（运行时兜底）。
+        // 「没有 Task」这一条只看得见直接字段与一层内联结构体：藏在堆分配的对象或异常里就看不见，
+        // 所以它是必要条件而不是完备证明。
         Check("[RAsk] 「结果未知」之后那条消息的失败不会变成 UnobservedTaskException",
             noTask && reported == 1 && unobserved == 0,
             $"等待器内无 Task={noTask}、OnHandlerError {reported} 次、未观察异常 {unobserved} 次");
     }
 
+    /// <summary>在探针返回之后跑：三轮 GC + 终结器，数一数 TaskScheduler 报出的未观察异常。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ForceGcSweep()
+    {
+        int unobserved = 0;
+        void OnUnobserved(object? _, UnobservedTaskExceptionEventArgs e) => Interlocked.Increment(ref unobserved);
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+            return Volatile.Read(ref unobserved);
+        }
+        finally { TaskScheduler.UnobservedTaskException -= OnUnobserved; }
+    }
+
     /// <summary>
-    /// 跑一次「执行中失败且已超时」，返回（调用方看到的异常名，OnHandlerError 上报次数，
-    /// 等待器里是否没有 Task，强制 GC 期间 TaskScheduler 报出的未观察异常数）。
+    /// 跑一次「执行中失败且已超时」，返回（调用方看到的异常名，OnHandlerError 上报次数）。
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<(string? Outcome, int Reported, int Unobserved)> RunLateFailureProbeAsync(string marker)
+    private static async Task<(string? Outcome, int Reported)> RunLateFailureProbeAsync(string marker)
     {
         var id = new ActorId("askprobe", "late");
         var entered = NewSignal();
@@ -103,8 +126,6 @@ public static partial class SelfTestSuite
                     handed.TrySetResult();
                 }));
         string? outcome;
-        int unobserved = 0;
-        void OnUnobserved(object? _, UnobservedTaskExceptionEventArgs e) => Interlocked.Increment(ref unobserved);
         try
         {
             var pending = system.AskAsync<string>(id, new HoldThenThrowProbe(entered, release, marker),
@@ -114,24 +135,12 @@ public static partial class SelfTestSuite
             release.TrySetResult();
             // 不在这里抛 TimeoutException：闸门超时就让计数断言带着实际值变红，更好读。
             await Task.WhenAny(handed.Task, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
-            // 兜底：真有条没人读的故障任务，终结器会在下面这几轮 GC 里把它报出来。
-            TaskScheduler.UnobservedTaskException += OnUnobserved;
-            try
-            {
-                for (int i = 0; i < 3; i++)
-                {
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                }
-                await Task.Delay(50).ConfigureAwait(false);
-            }
-            finally { TaskScheduler.UnobservedTaskException -= OnUnobserved; }
         }
         finally
         {
             await system.DisposeAsync().ConfigureAwait(false);
         }
-        return (outcome, Volatile.Read(ref reported), Volatile.Read(ref unobserved));
+        return (outcome, Volatile.Read(ref reported));
     }
 
     /// <summary>

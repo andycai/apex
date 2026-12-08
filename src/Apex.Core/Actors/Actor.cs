@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using System.Threading.Tasks.Sources;
 using Apex.Diagnostics;
@@ -148,10 +149,16 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         /// </summary>
         public void Reject(Exception error)
         {
+            // 异常先落地再改状态：等待方看到 <see cref="WasRejected"/> 时一定能读到它，
+            // 而不是被迫报「结果未知」。被拒绝的实例不回池（见 Release），所以这里不必担心被复用抹掉。
+            _rejection = error;
             if (Interlocked.CompareExchange(ref _state, Rejected, Queued) == Queued) SetException(error);
         }
 
         public bool WasRejected => Volatile.Read(ref _state) == Rejected;
+
+        /// <summary>拒绝原因；<see cref="WasRejected"/> 为真时才有意义。</summary>
+        public Exception? Rejection => _rejection;
 
         /// <summary>
         /// 结果（或失败）是这个 Actor 给的，而不是我们自己超时/取消给的。
@@ -160,6 +167,7 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         public bool DeliveredByActor => Volatile.Read(ref _delivered) != 0;
 
         private int _delivered;
+        private Exception? _rejection;
 
         public void SetResult(object? result) => Complete(result, null, fromActor: true);
 
@@ -180,27 +188,18 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
         public ValueTask<object?> WaitAsync() => new(this, _core.Version);
 
-        /// <summary>
-        /// 已经落地时同步取结果（有异常就抛原异常）。只给「超时之后才发现其实做完了」那条路用：
-        /// 那里不能再 <c>await</c> 一次——同一个版本只能被消费一次，重复消费会读到重置后的脏版本。
-        /// </summary>
-        public object? Consume()
-        {
-            // 被拒绝时异常由 Reject 紧接着放进来的；这里自旋等它落地，而不是当成未完成去报「结果未知」。
-            var spin = new SpinWait();
-            while (Volatile.Read(ref _completed) == 0) spin.SpinOnce();
-            try { return _core.GetResult(_core.Version); }
-            finally { Release(); }
-        }
-
         /// <summary>从池里取出后重新装配。</summary>
         public void Prepare(object message, TimeSpan timeout, CancellationToken ct, ActorBase<TState> owner)
         {
+            // 上一个请求的取消订阅必须先撤：覆盖 _callerReg 而不 Dispose 会留下一条永不撤销的订阅。
+            _callerReg.Dispose();
+            _callerReg = default;
             Message = message;
             _owner = owner;
             _state = Queued;
             _completed = 0;
             _delivered = 0;
+            _rejection = null;
             _core.Reset();
             var gen = Interlocked.Increment(ref _nextArm);
             Volatile.Write(ref _arm, gen);
@@ -243,10 +242,15 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         public void Release()
         {
             Detach();
-            if (!DeliveredByActor && !WasRejected) return;   // 还在邮箱里：交给 GC，不回池
+            // 结果不是 Actor/拒绝逻辑给的：它还在邮箱里，回池会让主循环下一次弹出时看到一条被复用的
+            // 旧工作项（Message 已被清空）。交给 GC。
+            if (!DeliveredByActor) return;
+            // 先摘 owner 再入池：入池之后另一个线程随时可能 Rent 走它并写自己的 _owner，
+            // 这时候再把 _owner 置空，抹掉的就是别人的请求。
+            var owner = _owner;
             Message = null!;
-            _owner?.ReturnAsk(this);
             _owner = null;
+            owner?.ReturnAsk(this);
         }
 
         public object? GetResult(short token)
@@ -266,22 +270,41 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
         /// </summary>
         private sealed class Clock
         {
-            private readonly CancellationTokenSource _cts = new();
+            // 24.8 天以上一律当「不会超时」：CancelAfter 只收 int 毫秒。
+            private const long MaxTimeoutMs = int.MaxValue - 1;
+
+            private CancellationTokenSource _cts = new();
             private readonly AskItem _item;
             private long _gen;
+            // 这一次武装的截止时刻（MonotonicTimer 时间戳）。
+            // 计时器回调不会告诉我们是哪一代排的队，只能靠时刻判断：「现在还没到点」就说明这一炮属于上一代。
+            private long _deadline;
 
             public Clock(AskItem item)
             {
                 _item = item;
-                _cts.Token.Register(static s => ((Clock)s!).Fire(), this);
+                Hook();
             }
+
+            private void Hook() => _cts.Token.Register(static s => ((Clock)s!).Fire(), this);
 
             public bool IsBroken => _cts.IsCancellationRequested;
 
             public void Arm(long gen, TimeSpan timeout)
             {
+                var infinite = timeout == Timeout.InfiniteTimeSpan || timeout.TotalMilliseconds >= MaxTimeoutMs;
+                // 先写截止时刻、再写代号：Fire 读到新代号时截止时刻一定已经是新的，
+                // 于是迟到的一炮不会被当成这一代的判决。
+                Volatile.Write(ref _deadline, infinite ? long.MaxValue : MonotonicTimer.DeadlineAfter(timeout));
                 Volatile.Write(ref _gen, gen);
-                _cts.CancelAfter(timeout);
+                // 上一炮已经放过了：CancelAfter 在已取消的 CTS 上是空操作，这一代就没有计时器了。
+                // 只能换一个（只发生在迟到炮与复用相撞的窄窗口里，不是快路）。
+                if (_cts.IsCancellationRequested)
+                {
+                    _cts = new CancellationTokenSource();
+                    Hook();
+                }
+                _cts.CancelAfter(infinite ? Timeout.InfiniteTimeSpan : timeout);
             }
 
             public void Disarm()
@@ -289,7 +312,13 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 if (!_cts.IsCancellationRequested) _cts.CancelAfter(Timeout.InfiniteTimeSpan);
             }
 
-            private void Fire() => _item.TimeOut(Volatile.Read(ref _gen), this);
+            private void Fire()
+            {
+                var gen = Volatile.Read(ref _gen);
+                // 没到点 = 这一炮是上一代排的队：扔掉。这一代自己的计时器还在，不丢超时。
+                if (MonotonicTimer.ElapsedMs(Volatile.Read(ref _deadline), MonotonicTimer.GetTimestamp()) < 0) return;
+                _item.TimeOut(gen, this);
+            }
         }
     }
     // 定时落库也排进邮箱：State 的读写全部收敛到单 reader，避免定时器与业务并发
@@ -1254,14 +1283,18 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
                 item.Detach();   // 还躺在邮箱里：撤订阅即可，回池要等主循环真的取走它（它已经不会执行了）
                 throw;
             }
+            // 被拒绝（激活失败清空邮箱、实例已封死）：它没有执行，失败是确定的，原样抛出那里存下的异常。
+            // 必须判在「结果未知」之前：拒绝与超时相撞时 _delivered 仍是 0，先判未知就会把确定
+            // 没执行的消息报成「可能做过」，让宿主把它钉进去重表。
+            if (item.WasRejected) ExceptionDispatchInfo.Capture(item.Rejection ?? ex).Throw();
             // 撤回失败 = 主循环已经取走它。还没做完：可能成功也可能失败，
             // 当成「没发生」去重试就是扣两次款——必须让调用方知道「结果未知」。
-            // 例外是被拒绝的那条（激活失败清空邮箱的空档）：它没有执行，失败是确定的，
-            // 原样抛出那里存下的异常。
             if (!item.DeliveredByActor)
                 throw new ActorOutcomeUnknownException(Id, message, ex);
-            // 恰好在这一瞬间做完（或 handler 自己抛了超时/取消）：结果是确定的，照常交出去。
-            result = item.Consume();
+            // 恰好做完，或 handler 自己抛了超时/取消：这条异常就是这家 Actor 给的答复，原样交出去。
+            // 不能在这里再 Consume 一次——等待器的 GetResult 已经 Release 过它，再取一次会把同一个
+            // 实例往池里塞两次。
+            throw;
         }
         return result switch
         {
