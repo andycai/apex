@@ -154,6 +154,24 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 `未通过项`：`bash scripts/verify.sh` 在这次修改后没能拿到一次完整绿色——本机 load average 61→129（10 个用户共享的机器），端到端自测的 3000ms 等待类断言整片超时（`等待「G2C_LoginResponse」超时（3000ms）`），加大到 `APEX_WAIT_MS=15000` 仍被 `rate login` 超时挡住。同一批代码在负载 8 以下（当天 19:02 的 `c454941`）跑过完整 `EXIT=0`；改动后的三段自测单独跑均全绿。这不是「验证过」，是「没验证完」，留给下一轮在安静机器上补跑。
 
+**第二轮独立验收（对 `9cf8d64`）与第二轮冷眼审查同时跑，两边的结论不一样，都记下来。**
+
+`实测`（独立验收 agent，三传输串行跑、每条都带 `APEX_WAIT_MS=20000`，跑前记 load）：`python3 tools/check_arch.py` 10 项 / 272 文件通过；`dotnet build samples/Server.Host -c Debug` 0 警告 0 错误；`--tcp` / `--ws` / `--kcp` 各 `PASS=1464 FAIL=0`、退出码 0（load 1 分钟峰值 38.63 / 16.26 / 16.88）。它同时报了一个过程问题：它 19:48 进场时 worktree 只有报告文件是脏的，19:56 之后 `Actor.cs`、`MonotonicTimer.cs`、`SelfTestAskOutcome.cs` 又被人改了（就是下面这一轮的修复），所以它把判据 4 在 `git archive HEAD` 的干净导出里重跑了一遍，并核对三传输用的是 19:49 从干净 HEAD 编出的二进制——**结论只对 `9cf8d64` 负责**。这条经验要留着：**同一个 worktree 上不能一边派独立验收一边改代码**，哪怕改的是「下一轮」。
+
+第二轮冷眼审查判 `P1` 未关：上一代的炮放出来时 `Cancel()` 会先拆掉本 CTS 上正挂着的 timer 再跑回调，回调发现「没到点」就 `return`——这一代从此没有任何计时器。作者上一轮只写了「Fire 丢掉迟到的一炮」，把「误杀」关了却把「丢计时器」留在原地。它也指出上一轮的 GC 网（`WeakReference` + 强引用猜测）仍然可能是装饰品，并把「进程级计数归因」「池无上限 + LIFO」列为 P2/P3。
+
+**第三轮修复（commit `511fb24`）**，三条一起改，缺一条都还会丢计时器：
+
+1. `Fire` 发现「没到点」且本 CTS 已被取消时**补一发**（换新 CTS + `Hook()` + 按剩余量重排），回调放到锁外跑，续体调度不被计时器锁罩住；
+2. `Disarm(long gen)` 只在「现在挂着的 timer 还是我这一代」时才动手，迟到的 `Detach` 不再拆掉别人的 timer；
+3. `Arm` / `Disarm` / `Fire` 用每实例一把 `lock` 串行，替代「谁先谁后都能过」的凭据；顺带补上 `DeadlineAfter` 的 `InfiniteTimeSpan` 分支，并让 `Arm` 失败（负数 `timeout`）时把订阅与实例清干净。
+
+**新用例先证明自己会红，再证明会绿。** `EveryAskHasItsOwnTimerAsync` 连着 200 轮「同一 Actor 排队 + 1~3ms 超时」，每轮都要求在 `timeout+2000ms` 内以 `TimeoutException` 结束。把上面 1、2 两条临时退回旧语义重编重跑：`FAIL [RAsk] 没有一条请求因为计时器被迟到的 Detach 拆掉而永不返回 (预期 0，实际 7)`——20 万分之一都不到的概率在 200 轮里踩到 7 次，说明这条竞态不是理论上的；换回新语义 `PASS`，0 次。同时把 GC 网改成自带**阳性对照**（先故意漏读一条失败的 `Task`，同一套 GC 扫描必须抓到它），不再靠 `WeakReference` 猜「网是不是活的」。
+
+`实测`（commit `511fb24`）：`python3 tools/check_arch.py` 10 项通过；`--ask-outcome-only` 19 条全 PASS；`--tcp`/`--ws`/`--kcp` 各 `PASS=1467 FAIL=0`（1464 + 新增 3 条断言）；`--alloc-attr` 空 Actor 往返 399.5B、只读 817.2B、写 1191.2B、直连读 471.4B、直连写 787.6B、框架侧 4131B——加锁与代号守卫都在快路之外，一处分配都没多。
+
+`已知缺口`（留给下一轮或用户决定）：① `scripts/verify.sh` 仍未在安静机器上跑过完整绿色（本机 load 48→129，端到端 3000ms 断言整片超时；同一份代码在 load 8 以下跑过 `EXIT=0`）；② `tests/Apex.SelfTest/SelfTestAuthz.cs:195` 的 `[39] 篡改签名在轮换窗口内同样被拒` 用 `token.Substring(0, len-2) + "AA"` 伪造篡改，MAC 末两位本来就是 `AA` 时（约 1/4096）这条断言会假红——与本次改动无关，未修；③ Ask 池是 `Stack<AskItem>` 且无上限，LIFO 让同一个实例被连续复用，是这轮竞态的放大器，暂按「峰值并发受 `MaxConcurrentHandlers` 约束」接受。
+
 ### 阶段 3：测量方法修正（不改产品代码）
 
 - 业务基准加一档不限速的饱和跑法，给出真实上限。
