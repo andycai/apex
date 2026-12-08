@@ -134,9 +134,25 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 修法是加一层「武装代号」：`TimeOut(long gen, Clock clock)` 先用 `ReferenceEquals` 认 timer、再用 `Interlocked.CompareExchange(ref _arm, 0, gen)` 丢弃迟到回调；内嵌 `Clock` 只建一次 CTS 与回调、之后用 `CancelAfter` 重排（探针里这条是 0B）；`Complete(result, error, fromActor)` 是唯一出口，超时/取消走 `fromActor: false`，`DeliveredByActor` 由此区分「结果未知」与「恰好做完」。`TryAbandon()` 成功那条**不还池**——它还在邮箱里，回池会让旧队列项和新请求共用一个实例。
 
-**测试装置跟着简化了。** 原来那条 `[RAsk] 「结果未知」之后那条消息的失败被观察` 要靠反射（`ValueTask._obj` → 状态机 box → `AskItem.Tcs.Task` → `Task.m_continuationObject` → `m_isHandled`）去证明「没有没人读的故障任务」。等待器不再是 Task 之后，这套装置失去对象：现在断言两件事——`AskItem` 类型里没有 Task（结构性：没有 Task 就不可能漏）+ 强制 GC 三轮后 `TaskScheduler.UnobservedTaskException` 计数为 0（运行时兜底）。`tests/Apex.SelfTest/SelfTestAskOutcome.cs` 因此删掉 `WaitUntilNoObserverAsync`/`HasObserver`/`PendingAskTask`/`AskTaskOf`/`IsExceptionObserved`/`FaultMessagesOf`/`HolderField` 七个反射方法。断言条数不变（1464），账本无需更新。
+**测试装置跟着简化了。** 原来那条 `[RAsk] 「结果未知」之后那条消息的失败被观察` 要靠反射（`ValueTask._obj` → 状态机 box → `AskItem.Tcs.Task` → `Task.m_continuationObject` → `m_isHandled`）去证明「没有没人读的故障任务」。等待器不再是 Task 之后，这套装置失去对象：现在断言两件事——`AskItem` 类型里没有 Task（结构性：没有 Task 就不可能漏，但它只看直接字段与一层内联结构体，是必要条件）+ 探针返回之后强制 GC 三轮，`TaskScheduler.UnobservedTaskException` 计数为 0（运行时兜底；跑在探针内部时 `system` 还活着，这个网恒为 0，等于没测）。`tests/Apex.SelfTest/SelfTestAskOutcome.cs` 因此删掉 `WaitUntilNoObserverAsync`/`HasObserver`/`PendingAskTask`/`AskTaskOf`/`IsExceptionObserved`/`FaultMessagesOf`/`HolderField` 七个反射方法。断言条数不变（1464），账本无需更新。
 
 `实测`：`dotnet run --project samples/Server.Host --no-build` 连跑两次均 `rc=0 PASS=1464 FAIL=0`。
+
+**冷眼审查（独立 reviewer）判 BLOCK，四条竞态修完才合。** 审查针对 `3a0d2b4`，逐条给的是「哪里会错」而不是「哪里不好看」：
+
+| 编号 | 缺陷 | 修法 | 不修的后果 |
+| --- | --- | --- | --- |
+| P1-1 | `Reject` 与等待方 `Abort` 相撞时 `_delivered` 仍是 0，于是「确定没执行」被报成「结果未知」 | `Reject` 先存原因再改状态；`catch` 里先判 `WasRejected` 抛回那条异常 | 宿主把可以安全重试的失败钉进 2 分钟去重键，那段时间里同一请求永远重发不出去 |
+| P1-2 | `catch` 里再 `Consume()` 一次，而等待器的 `GetResult` 已经 `Release` 过 | 删掉 `Consume`，该分支改 `throw;`（那条异常本来就是 Actor 给的答复） | 同一实例被 `ReturnAsk` 两次，池里出现同一个对象，两条在飞请求共用一个等待器 |
+| P2-1 | `Clock.Fire()` 读的是「当前代号」而不是「这次武装的代号」 | 记截止时刻（`MonotonicTimer.DeadlineAfter`），`Fire` 先判「到点没有」；`_deadline` 先写、`_gen` 后写；CTS 已取消时换一个 | `Disarm` 之后才跑起来的回调会拿到下一代代号并误杀它；另一个窗口让新请求彻底没有计时器 |
+| P2-2 | `Release()` 先 `ReturnAsk` 再 `_owner = null` | 先摘本地 `owner` 再入池 | 入池即刻被别的线程取走时，抹掉的是别人的 `_owner` |
+| P2-3 | 探针内部那三轮 GC 恒为 0 次未观察异常 | 挪到探针返回之后单独跑 | 「运行时兜底」是装饰品：`system` 在 GC 时还活着，终结器根本没机会报 |
+| P2-4 | `WaiterHasNoTask()` 只见直接字段与一层内联结构体 | 注释写清它看得见什么、看不见什么 | 读者会把必要条件当完备性证明 |
+| P3-2 | `Prepare` 覆盖 `_callerReg` 前不 `Dispose` | 补 `Dispose()` | 上一条取消订阅永不撤销 |
+
+`实测`（commit `9cf8d64`）：`python3 tools/check_arch.py` → 10 项通过；tcp / ws / kcp 各一次 `PASS=1464 FAIL=0`；`--alloc-attr` 空 Actor 往返 399.7B（与修竞态前一致，说明守卫都在快路之外）；`Bench.CardSlg --alloc-attr` 判据 ✓。
+
+`未通过项`：`bash scripts/verify.sh` 在这次修改后没能拿到一次完整绿色——本机 load average 61→129（10 个用户共享的机器），端到端自测的 3000ms 等待类断言整片超时（`等待「G2C_LoginResponse」超时（3000ms）`），加大到 `APEX_WAIT_MS=15000` 仍被 `rate login` 超时挡住。同一批代码在负载 8 以下（当天 19:02 的 `c454941`）跑过完整 `EXIT=0`；改动后的三段自测单独跑均全绿。这不是「验证过」，是「没验证完」，留给下一轮在安静机器上补跑。
 
 ### 阶段 3：测量方法修正（不改产品代码）
 

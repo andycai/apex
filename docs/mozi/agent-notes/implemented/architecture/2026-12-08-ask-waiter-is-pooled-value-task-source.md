@@ -12,17 +12,28 @@
 
 配套的不变量（改动任何一条，四态语义就会漏）：
 
-1. **超时/取消必须能被「撤回」**。`WaitAsync` 把这件事外包给了 BCL 的 CancellationPromise；自己实现就得有代号：
-   字段 `_arm` / `_nextArm` 是武装代号，`TimeOut(long gen, Clock clock)` 先用 `ReferenceEquals` 认 timer、
-   再用 `Interlocked.CompareExchange(ref _arm, 0, gen)` 丢弃迟到回调。少了这一步，消息开始执行后自己的超时
-   仍会把结果置成 `TimeoutException`，「排队中超时 → 普通超时；已开始 → `ActorOutcomeUnknownException`」直接崩掉。
+1. **超时/取消必须能被「撤回」，而且迟到的那一炮不能打在下一次请求上**。`WaitAsync` 把这件事外包给了 BCL 的
+   CancellationPromise；自己实现就得有代号：字段 `_arm` / `_nextArm` 是武装代号，`TimeOut(long gen, Clock clock)`
+   先用 `ReferenceEquals` 认 timer、再用 `Interlocked.CompareExchange(ref _arm, 0, gen)` 丢弃迟到回调。少了这一步，
+   消息开始执行后自己的超时仍会把结果置成 `TimeoutException`，「排队中超时 → 普通超时；已开始 →
+   `ActorOutcomeUnknownException`」直接崩掉。**但只有代号不够**：等待器是池化的，`Disarm()` 之后才真正跑起来的
+   计时器回调读到的是「当前代号」而不是「排这一炮的那一代」，于是会误杀下一个请求；在已取消的 CTS 上
+   `CancelAfter` 又是空操作，新请求还会彻底失去计时器。所以 `Clock` 还要记 `_deadline`（`MonotonicTimer.DeadlineAfter`），
+   `Arm` 先写 `_deadline` 再写 `_gen`，`Fire` 先读 `_gen` 再判「到点没有」，CTS 已取消时换一个新的。
 2. **`DeliveredByActor` 是语义判据，不是调试字段**。`Complete(result, error, fromActor)` 是唯一出口：
    Actor 交结果时 `fromActor: true`，超时/取消时 `false`。`AskAsync` 的 `catch` 只在 `!DeliveredByActor`
    时才翻译成 `ActorOutcomeUnknownException`——否则会把「恰好做完」错报成「结果未知」，去重表随之把一次成功的
    结果缓存成失败。
-3. **`TryAbandon()` 成功的那条不能还池**。它还在邮箱里，回池会让旧队列项和新请求共用一个实例；
-   交给 GC 是唯一安全的处理。
+3. **`Release()` 只在 `DeliveredByActor` 时回池**，判据是「它已经离开邮箱」而不是「等待结束了」。
+   `TryAbandon()` 成功那条还在邮箱里；超时/取消那条也还在；被 `Reject` 却输给 `Abort` 的那条同样没被执行过。
+   回池会让旧队列项和新请求共用一个实例（主循环下次弹出时 `Message` 已被清空），交给 GC 是唯一安全的处理。
+   顺带：回池前先把 `_owner` 摘到本地变量——入池之后它随时可能被别的线程 `Rent` 走，再置空抹掉的是别人的请求。
 4. **`Clock` 的 CTS 只建一次**，之后用 `CancelAfter` 重排；放过炮的 Clock 由 `IsBroken` 判出来后换新。
+
+5. **拒绝优先于「结果未知」**。`Reject` 先写下 `_rejection` 再 CAS 状态；`AskAsync` 的 `catch` 里 `WasRejected`
+   必须判在 `DeliveredByActor` 之前。反过来写（第一版就是）会把一次确定没执行的消息报成「可能做过」，
+   宿主于是把可以安全重试的失败钉进 2 分钟去重键。这个分支也绝不能再去 `Consume()` 一次结果：
+   等待器的 `GetResult` 已经 `Release` 过它，再取一次就是把同一个实例往池里塞两次。
 
 ## 为什么不是别的做法
 
@@ -39,8 +50,9 @@
 
 - `tests/Apex.SelfTest/SelfTestAskOutcome.cs`：`LateFailureIsReportedAsync` 证明「结果未知之后，那条消息自己的
   失败仍然有人管」——结构性断言 `WaiterHasNoTask()`（`AskItem` 的字段里没有 Task 或其内联结构体字段，因为
-  没有 Task 就没有「没人读的故障任务」）+ 运行时兜底（强制 GC 三轮后 `TaskScheduler.UnobservedTaskException`
-  计数为 0）+ `OnHandlerError` 恰好一次。同一文件的 `AskTimeoutSemantics` / `OutcomeUnknownIsNotReplayed` /
+  没有 Task 就没有「没人读的故障任务」，但它只看直接字段与一层内联结构体，是必要条件不是完备证明）+
+  运行时兜底（**探针返回之后**强制 GC 三轮，`TaskScheduler.UnobservedTaskException` 计数为 0；跑在探针内部时
+  `ActorSystem` 还活着，这个网恒为 0，等于没测）+ `OnHandlerError` 恰好一次。同一文件的 `AskTimeoutSemantics` / `OutcomeUnknownIsNotReplayed` /
   `CommitFailureIsUnknown` / `SealedActorRejectsQueued` / `ShedReleasesDedupeKey` 锁住四态语义。
 - `dotnet run --project samples/Server.Host --no-build` 连跑两次均 `PASS=1464 FAIL=0`（断言账本等值比对）。
 - 分配：`dotnet run --project samples/Server.Host --no-build -- --alloc-attr`，见
