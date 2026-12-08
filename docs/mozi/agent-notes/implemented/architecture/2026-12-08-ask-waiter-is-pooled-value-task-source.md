@@ -24,7 +24,8 @@
    所以那一炮就算被正确丢弃，也会把新一代排上的 timer 一起带走——等待器唯一的出口没了，`AskAsync` 永不返回，
    槽位与去重键一起卡住。规矩因此是两条：`Fire` 判定「没到点」且本 CTS 已被取消时必须**补一发**
    （换新 CTS + `Hook()` + 按剩余量重排），`Disarm(long gen)` 只在「挂着的还是我这一代」时才动手；
-   `Arm`/`Disarm`/`Fire` 用每实例一把锁串行，别指望「谁先谁后都能过」的凭据。
+   `Arm`/`Disarm`/`Fire` 用每实例一把锁串行，别指望「谁先谁后都能过」的凭据；**代号必须在锁内取**——
+   锁外读 `_gen` 会拿到下一代的号，拿旧炮判死新的一发。
 2. **`DeliveredByActor` 是语义判据，不是调试字段**。`Complete(result, error, fromActor)` 是唯一出口：
    Actor 交结果时 `fromActor: true`，超时/取消时 `false`。`AskAsync` 的 `catch` 只在 `!DeliveredByActor`
    时才翻译成 `ActorOutcomeUnknownException`——否则会把「恰好做完」错报成「结果未知」，去重表随之把一次成功的
@@ -60,12 +61,17 @@
   `ActorSystem` 还活着，这个网恒为 0，等于没测）+ `OnHandlerError` 恰好一次。同一文件的 `AskTimeoutSemantics` / `OutcomeUnknownIsNotReplayed` /
   `CommitFailureIsUnknown` / `SealedActorRejectsQueued` / `ShedReleasesDedupeKey` 锁住四态语义。
 - `EveryAskHasItsOwnTimerAsync`（同文件）证明上一条最后那句：连续 200 轮「同一 Actor 排队 + 1~3ms 超时」，
-  每轮都必须在 `timeout+2000ms` 内以 `TimeoutException` 结束。**先让它变红过**：把「补炮」与「代号化 `Disarm`」
-  临时退回旧语义，200 轮里 7 轮丢计时器（`预期 0，实际 7`）；换回新语义 0 轮。GC 网也自带阳性对照
-  （先故意漏读一条失败的 `Task`，同一套扫描必须报到 `UnobservedTaskException`），不再靠 `WeakReference` 猜网活没活。
+  每轮都必须在 `APEX_WAIT_MS`（至少 15s）内以 `TimeoutException` 结束。**先让它变红过**：把「补炮」退回旧语义，
+  200 轮里 4~7 轮丢计时器（`预期 0，实际 4`，宽限 15s）；换回新语义 0 轮。宽限最初写的 `timeout+2000ms`
+  不足以区分「丢计时器」和「线程池饿」，改口径后重做才站得住。**它钉不到 `Disarm` 的代号守卫**：
+  清空时长里 200 轮各自是新实例新 `Clock`，只删守卫整套 1467 条仍全绿（实测）——那行守卫是防御性的，
+  目前只有锁序推理（`_timerSync` 最内层、`RentAsk` 出锁后才 `Arm`、`ReturnAsk` 在 `Detach` 返回之后），没有测试证据。
+  GC 网也自带阳性对照（先故意漏读一条失败的 `Task`，同一套扫描必须报到 `UnobservedTaskException`），
+  不再靠 `WeakReference` 猜网活没活。
 - `dotnet run --project samples/Server.Host --no-build` 连跑两次均 `PASS=1464 FAIL=0`（断言账本等值比对）；
-  加了上面那条用例之后是 `PASS=1467 FAIL=0`，三条传输（tcp/ws/kcp）各一次一致。
-- 分配：`dotnet run --project samples/Server.Host --no-build -- --alloc-attr`，见
+  加了上面那条用例之后是 `PASS=1467 FAIL=0`，三条传输（tcp/ws/kcp）各一次一致，账本也已跟到 1467。
+- 分配：`dotnet run --project samples/Bench.CardSlg -c Release --no-build -- --alloc-attr`（只有它认这个开关，
+  `Server.Host` 会静默忽略未知参数、跑成整套自测），见
   `.mozi/reports/2026-12-08-perf-and-slim.md` 阶段 2 执行记录（空 Actor 往返 790.3B → 400.0B）。
 
 第一版实现漏了第 1、2 条不变量，自测当场抓出 5 条 FAIL 与两次 `SIGABRT`（定时器线程上给已 `Reset` 的

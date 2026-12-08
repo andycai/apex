@@ -119,7 +119,7 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 改动集中在 `src/Apex.Core/Actors/Actor.cs`：`AskItem` 从 `record AskItem(object Message, TaskCompletionSource<object> Tcs)` 变成 `record AskItem : WorkItem, IValueTaskSource<object?>`（`ManualResetValueTaskSourceCore<object?> _core` + 每 Actor 一个 `Stack<AskItem> _askPool` 的 `RentAsk/ReturnAsk`）；`AskAsync<TResp>` 由 `tcs.Task.WaitAsync(timeout, ct)` 改成 `await item.WaitAsync()`；`RunItemAsync` 的结果出口改为 `SetResult/SetException`；`catch` 里那句 `_ = failed.Tcs.Task.Exception;` 删除（没有 Task，也就没有「没人读的故障任务」）。
 
-分配（`dotnet run --project samples/Server.Host --no-build -- --alloc-attr`，5000 次往返）：
+分配（`dotnet run --project samples/Bench.CardSlg -c Release --no-build -- --alloc-attr`，5000 次往返。只有 `Bench.CardSlg` 认这个开关，`Server.Host` 会静默忽略未知参数）：
 
 | 场景 | 改前 | 改后 |
 | --- | --- | --- |
@@ -160,17 +160,33 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 第二轮冷眼审查判 `P1` 未关：上一代的炮放出来时 `Cancel()` 会先拆掉本 CTS 上正挂着的 timer 再跑回调，回调发现「没到点」就 `return`——这一代从此没有任何计时器。作者上一轮只写了「Fire 丢掉迟到的一炮」，把「误杀」关了却把「丢计时器」留在原地。它也指出上一轮的 GC 网（`WeakReference` + 强引用猜测）仍然可能是装饰品，并把「进程级计数归因」「池无上限 + LIFO」列为 P2/P3。
 
+**第三轮独立验收（B，重跑 `b8fa2e5`）与第三轮冷眼审查（C，审 `9cf8d64..b8fa2e5`）** 共五条 finding，处置如下。
+
+| finding | 判决 | 处置 |
+| --- | --- | --- |
+| C-P1 `expected-assertions.txt:25-27` 仍是 1464，`verify.sh` 第 4 步等值比较必红 | 成立（`实测`：三传输都是 1467，失败 0 条） | `b68311a` 三行改 1467 + 历史行；纯确定性缺口，与负载无关 |
+| C-P2 `Fire` 在锁内判「到点」、锁外读 `_gen`，迟到的炮能打死下一代 | 成立（结构可达：交付→回池→下一请求 `Arm`→旧炮读到新代号，`TimeOut` 的两道闸都拦不住） | `2d8fd31` 代号在锁内取进局部变量，`CAS(_arm,0,gen)` 自然否决跨代误判 |
+| C-P2 新用例结构上碰不到它名字里那条竞态，7/200 可能是宽限超时 | 一半成立：名字确实说错了，宽限确实太紧 | `1d2ff36` 宽限改 `APEX_WAIT_MS`（≥15s）、断言名改成「丢掉计时器」；重做脱炮实验仍是 `实际 4`，脱炮为真 |
+| B `--alloc-attr` 在 `Server.Host` 上被静默忽略（报告里的命令实际什么都没量） | 成立 | 报告里的命令改为 `samples/Bench.CardSlg --alloc-attr` |
+| B 反向检查里「只删 `Disarm` 代号守卫」仍全绿 | 成立 | 保留守卫，但在报告里声明它**没有测试证据**，只有锁序推理 |
+
+`实测`（`b68311a`）：`--ask-outcome-only` 19 条全 PASS；`/tmp` 干净副本里把补炮退回旧语义、宽限 15s → `FAIL … 实际 4`；删 `Disarm` 代号守卫 → 19 条全 PASS（守卫当前无覆盖）；`--alloc-attr` 空 Actor 往返 399.5B 不变。
+
 **第三轮修复（commit `511fb24`）**，三条一起改，缺一条都还会丢计时器：
 
 1. `Fire` 发现「没到点」且本 CTS 已被取消时**补一发**（换新 CTS + `Hook()` + 按剩余量重排），回调放到锁外跑，续体调度不被计时器锁罩住；
 2. `Disarm(long gen)` 只在「现在挂着的 timer 还是我这一代」时才动手，迟到的 `Detach` 不再拆掉别人的 timer；
 3. `Arm` / `Disarm` / `Fire` 用每实例一把 `lock` 串行，替代「谁先谁后都能过」的凭据；顺带补上 `DeadlineAfter` 的 `InfiniteTimeSpan` 分支，并让 `Arm` 失败（负数 `timeout`）时把订阅与实例清干净。
 
-**新用例先证明自己会红，再证明会绿。** `EveryAskHasItsOwnTimerAsync` 连着 200 轮「同一 Actor 排队 + 1~3ms 超时」，每轮都要求在 `timeout+2000ms` 内以 `TimeoutException` 结束。把上面 1、2 两条临时退回旧语义重编重跑：`FAIL [RAsk] 没有一条请求因为计时器被迟到的 Detach 拆掉而永不返回 (预期 0，实际 7)`——20 万分之一都不到的概率在 200 轮里踩到 7 次，说明这条竞态不是理论上的；换回新语义 `PASS`，0 次。同时把 GC 网改成自带**阳性对照**（先故意漏读一条失败的 `Task`，同一套 GC 扫描必须抓到它），不再靠 `WeakReference` 猜「网是不是活的」。
+**新用例先证明自己会红，再证明会绿。** `EveryAskHasItsOwnTimerAsync` 连着 200 轮「同一 Actor 排队 + 1~3ms 超时」，每轮都要求在宽限内以 `TimeoutException` 结束。把上面 1 条（补炮）临时退回旧语义重编重跑：`FAIL [RAsk] 短超时连发 200 轮，没有一条请求丢掉计时器而永不返回 (预期 0，实际 4~7)`；换回新语义 `PASS`，0 次。同时把 GC 网改成自带**阳性对照**（先故意漏读一条失败的 `Task`，同一套 GC 扫描必须抓到它），不再靠 `WeakReference` 猜「网是不是活的」。
+
+**宽限先错过一次，记在这里。** 第一版宽限写的是 `timeout+2000ms`，被冷眼审查指出「线程池饿」与「丢计时器」在 2s 内长得一样，那 7/200 不能单独作为脱炮证据。把宽限改成与全仓同口径（`APEX_WAIT_MS`，至少 15s）后重做脱炮实验：仍然 `FAIL … 实际 4`——丢的请求是真的永不返回（丢失计时器 = 没有出口），不是慢。结论没变，但证据现在站得住。
+
+**这条用例钉不到「代号守卫」本身。** 把它清空时 200 轮各自 `RentAsk` 到的是新实例、新 `Clock`，补炮分支根本不进，`Disarm` 只在已取消的 CTS 上退定时器；所以单独删掉 `Disarm` 的代号判断，整套 1467 条依旧全绿（`实测`，/tmp 干净副本）。那行守卫保留为防御性不变量（`Detach` ≠ 当前武装者时不得动别人的 timer），它的必要性目前**没有测试证据**，只有锁序推理：`_timerSync` 是最内层锁，`RentAsk` 出锁后才 `Arm`，`ReturnAsk` 在 `Detach` 返回之后。
 
 `实测`（commit `511fb24`）：`python3 tools/check_arch.py` 10 项通过；`--ask-outcome-only` 19 条全 PASS；`--tcp`/`--ws`/`--kcp` 各 `PASS=1467 FAIL=0`（1464 + 新增 3 条断言）；`--alloc-attr` 空 Actor 往返 399.5B、只读 817.2B、写 1191.2B、直连读 471.4B、直连写 787.6B、框架侧 4131B——加锁与代号守卫都在快路之外，一处分配都没多。
 
-`已知缺口`（留给下一轮或用户决定）：① `scripts/verify.sh` 仍未在安静机器上跑过完整绿色（本机 load 48→129，端到端 3000ms 断言整片超时；同一份代码在 load 8 以下跑过 `EXIT=0`）；② `tests/Apex.SelfTest/SelfTestAuthz.cs:195` 的 `[39] 篡改签名在轮换窗口内同样被拒` 用 `token.Substring(0, len-2) + "AA"` 伪造篡改，MAC 末两位本来就是 `AA` 时（约 1/4096）这条断言会假红——与本次改动无关，未修；③ Ask 池是 `Stack<AskItem>` 且无上限，LIFO 让同一个实例被连续复用，是这轮竞态的放大器，暂按「峰值并发受 `MaxConcurrentHandlers` 约束」接受。
+`已知缺口`（留给下一轮或用户决定）：① `scripts/verify.sh` 仍未在安静机器上跑过完整绿色（本机 load 48→129，端到端 3000ms 断言整片超时；同一份代码在 load 8 以下跑过 `EXIT=0`）。第三轮验收另外查出它**必然**红在步骤 4：`expected-assertions.txt` 还是 1464 而实际 1467（等值比较），已在 `b68311a` 补上；② `tests/Apex.SelfTest/SelfTestAuthz.cs:195` 的 `[39] 篡改签名在轮换窗口内同样被拒` 用 `token.Substring(0, len-2) + "AA"` 伪造篡改，MAC 末两位本来就是 `AA` 时（约 1/4096）这条断言会假红——与本次改动无关，未修；③ Ask 池是 `Stack<AskItem>` 且无上限，LIFO 让同一个实例被连续复用，是这轮竞态的放大器，暂按「峰值并发受 `MaxConcurrentHandlers` 约束」接受。
 
 ### 阶段 3：测量方法修正（不改产品代码）
 
