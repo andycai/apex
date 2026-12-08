@@ -99,13 +99,33 @@ namespace Apex.Bench
             Console.WriteLine($"  单核吞吐 ≈ {1000.0 / p99:0} 场/s（按 p99 保守估）");
             Console.WriteLine($"  1000 场/s 需要的核数 ≈ {Math.Ceiling(1000 * p99 / 1000.0):0} 个");
 
-            // 判据：摘要必须一致——耗时不稳还能接受，结果不唯一等于整个校验机制失效。
-            // 耗时阈值只当哨兵（p99 < 5ms ≈ 单核 200 场/s 以上）：本机负载会把同一份代码的
-            // wall p99 抬高几十倍，拿它当引擎指标等于在优化别的进程（见 CpuClock 的说明）。
-            var ok = p99 < 5.0 && mismatches == 0;
-            Console.WriteLine(mismatches == 0
-                ? "  结果一致性：全部轮次摘要相同"
-                : $"  结果一致性：{mismatches} 轮摘要与首轮不同（确定性已被破坏）");
+            // 判据只看噪声无关的硬指标（见 CpuClock 的说明：wall p99 测的是机器不是引擎）：
+            // 分配与 GC 是确定性计数，线程 CPU p50 在本机 load 24–143 之间也只漂 9–16µs。
+            // 耗时阈值只当哨兵（p99 < 5ms ≈ 单核 200 场/s 以上）—— 拿它当目标等于在优化别的进程。
+            const double AllocBudget = 200, CpuP50BudgetMs = 0.025;
+            var perBattle = allocated / (double)rounds;
+            var cpuP50 = Pc(500);
+#if DEBUG
+            // Debug 的 CPU 时间包含未优化代码，拿它卡阈值只会卡住自己
+            const bool timingGated = false;
+#else
+            const bool timingGated = true;
+#endif
+            var gates = new List<(string Name, bool Pass)>
+            {
+                ($"每场分配 {perBattle:0.0}B ≤ {AllocBudget:0}B", perBattle <= AllocBudget),
+                ($"GC0 {gen0} = 0", gen0 == 0),
+                ($"{rounds} 轮摘要与首轮相同", mismatches == 0),
+            };
+            if (cpuCount > 0 && timingGated)
+                gates.Add(($"线程 CPU p50 {cpuP50:0.000}ms ≤ {CpuP50BudgetMs:0.000}ms", cpuP50 <= CpuP50BudgetMs));
+
+            foreach (var gate in gates)
+                Console.WriteLine($"  {(gate.Pass ? "✓" : "✗")} {gate.Name}");
+            var ok = true;
+            foreach (var gate in gates) ok &= gate.Pass;
+            // 哨兵：慢到 5ms/场就不是引擎问题了，是死在别的东西上
+            ok &= p99 < 5.0;
             Console.WriteLine(ok ? "  == 战斗重算基准通过 ==" : "  == 战斗重算基准失败 ==");
             return Task.FromResult(ok);
         }
