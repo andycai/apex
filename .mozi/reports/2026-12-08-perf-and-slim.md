@@ -95,6 +95,21 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 - 去掉应答路径上的 `object` 装箱。
 - 判据：`--alloc-attr` 中空 Actor 往返 ≤ 300B；`alloc.sh` 服务端每帧分配 ≤ 340B；`verify.sh` 输出 0；`[109]`、Ask 超时 / 结果未知相关自测全绿。
 
+**实测底（2026-12-08，`dotnet run -c Release` 微探针，每项 5000 次串行往返）**——这条判据需要重新定义，300B 达不到：
+
+| 形状 | 每次分配 |
+| --- | --- |
+| `new TaskCompletionSource<object>(RunContinuationsAsynchronously)` 单独 | 96.1 B |
+| 现状：TCS + `ch.WaitAsync(5s)` 完整往返 | 455.1 B |
+| TCS + 直接 `await`（无 WaitAsync） | 223.8 B |
+| 池化 `IValueTaskSource` + 直接 `await` | 143.7 B |
+| 池化 `IValueTaskSource` + `ct.Register` 做超时/取消 | 239.9 B |
+| 复用同一 CTS 反复 `CancelAfter` | 0.0 B |
+
+读法：`WaitAsync(timeout, ct)` 本身约 231B（内部 promise + 定时器节点），池化等待器能把它压到 ~144B，但**要保留超时/取消语义就得再加一次 `Register`（+96B）**，落到 ~240B。也就是说等待器这一层最好只能从 455B 压到 240B（≈ −215B），而「空 Actor 往返 790.3B」里另外约 335B 是邮箱循环、`RunItemAsync`、`HandleAsync` 与调用方状态机本身，不在「TCS → 池化等待器」这条路上。300B 低于仅等待器一项的实测底。
+
+三条可选路线见交接讨论（A：只换等待器并把判据调到实测可达；B：再加每 Actor 单 `Timer` 的截止时间轮 + ActorSystem 内联准入去冲 300B；C：阶段 2 只留测量结论）。
+
 ### 阶段 3：测量方法修正（不改产品代码）
 
 - 业务基准加一档不限速的饱和跑法，给出真实上限。
