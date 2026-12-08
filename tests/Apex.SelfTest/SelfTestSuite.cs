@@ -77,6 +77,28 @@ public static partial class SelfTestSuite
             $"(预期 {expected}，实际 {actual})");
 
     /// <summary>
+    /// 表驱动断言：一张表就是一组判据，一行一条，标签 = <paramref name="tag"/> + 行名。
+    /// 它只压行数，不新增判据：标签文字、失败明细与打印顺序都与逐条写 <see cref="Check"/> 一致
+    /// （行按书写顺序求值、按序打印）。单条断言留在原处，不包成一行表。
+    /// </summary>
+    internal static void Rows(string tag, params (string Name, bool Ok)[] rows)
+    {
+        foreach (var (name, ok) in rows) Check($"{tag} {name}", ok);
+    }
+
+    /// <summary>带失败明细的表驱动断言：明细只在 FAIL 时打印，与 <see cref="Check"/> 同一个出口。</summary>
+    internal static void Rows(string tag, params (string Name, bool Ok, string Detail)[] rows)
+    {
+        foreach (var (name, ok, detail) in rows) Check($"{tag} {name}", ok, detail);
+    }
+
+    /// <summary>等值表的行只收 long：同一张表里 int/long 混排，<see cref="CheckEq{T}"/> 就推不出 T。</summary>
+    internal static void Rows(string tag, params (string Name, long Actual, long Expected)[] rows)
+    {
+        foreach (var (name, actual, expected) in rows) CheckEq($"{tag} {name}", actual, expected);
+    }
+
+    /// <summary>
     /// 跑完整自测并返回退出码。宿主只负责把一台已启动的 ServerHost 交进来。
     /// <paramref name="usingDurableStore"/> 为 true 时跳过「内存仓储快照」那几条断言——
     /// 接真库（Mongo / MySQL）时落库不是进程内的字典，时序上不可能在这里同步断言。

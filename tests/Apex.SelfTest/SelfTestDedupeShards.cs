@@ -50,12 +50,11 @@ public static partial class SelfTestSuite
         {
             if (sharded.ShardOfConnection(candidate) != hotShard) cold = candidate;
         }
-        Check("[S0-6] 找得到另一条落在别的分片上的连接", cold > 0, $"(hot 片 {hotShard}，cold 连接 {cold})");
-        Check("[S0-6] 别的分片照常登记（一片满不牵连其他连接）",
-            sharded.TryBegin(
+        SelfTestSuite.Rows("[S0-6]",
+            ("找得到另一条落在别的分片上的连接", cold > 0, $"(hot 片 {hotShard}，cold 连接 {cold})"),
+            ("别的分片照常登记（一片满不牵连其他连接）", sharded.TryBegin(
                 RequestDeduplicator.Key.OfRequest(1, cold, MsgIds.AddCoinsReq, 1), out _, out var coldOutcome, out _)
-            && coldOutcome == DedupeOutcome.First,
-            $"(outcome={coldOutcome})");
+                && coldOutcome == DedupeOutcome.First, $"(outcome={coldOutcome})"));
         CheckEq("[S0-6] 别的分片没有被记成满",
             cold > 0 ? sharded.ShardDropped(sharded.ShardOfConnection(cold)) : -1L, 0L);
         CheckEq("[S0-6] FullShardCount 不会因为别处登记而虚增", sharded.FullShardCount, 1);
@@ -242,15 +241,12 @@ public static partial class SelfTestSuite
             CheckEq("[S0-6] 窗口外被拒让 dedupeExpired 计数 +1（由读数出口读到，不看内部字段）",
                 expiredCount - expiredBaseline, 1L);
             string metricsJson = HealthProbe.MetricsJson(metrics.Snapshot());
-            Check("[S0-6] /metrics 的 JSON 里 dedupeExpired 是 1（一次窗口外拒绝只记一次，编码也通了）",
-                metricsJson.Contains("\"dedupeExpired\":1", StringComparison.Ordinal),
-                $"(读数={expiredCount}, {metricsJson})");
             // 三个出口都读 report.DedupeExpired：快照、JSON、Prometheus。少接一个，
             // 「客户端在窗口外重试」这件事就会在某个出口上恒为 0（这次真的接漏了一处）。
             string prometheus = PrometheusText.Write(metrics.Snapshot());
-            Check("[S0-6] Prometheus 文本里的 apex_dedupe_expired_total 是 1",
-                prometheus.Contains("apex_dedupe_expired_total 1", StringComparison.Ordinal),
-                $"(读数={expiredCount}, {prometheus.Split('\n').FirstOrDefault(l => l.StartsWith("apex_dedupe_expired_total", StringComparison.Ordinal))})");
+            SelfTestSuite.Rows("[S0-6]",
+                ("/metrics 的 JSON 里 dedupeExpired 是 1（一次窗口外拒绝只记一次，编码也通了）", metricsJson.Contains("\"dedupeExpired\":1", StringComparison.Ordinal), $"(读数={expiredCount}, {metricsJson})"),
+                ("Prometheus 文本里的 apex_dedupe_expired_total 是 1", prometheus.Contains("apex_dedupe_expired_total 1", StringComparison.Ordinal), $"(读数={expiredCount}, {prometheus.Split('\n').FirstOrDefault(l => l.StartsWith("apex_dedupe_expired_total", StringComparison.Ordinal))})"));
 
             // 新请求号 = 新幂等键（本连接上）= 照常执行，这证明「拒绝」不是把整条连接关死。
             await client.SendAsync(MakeProto(MsgIds.AddCoinsReq, 3, new AddCoinsReq { Delta = 1 }))

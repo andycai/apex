@@ -61,11 +61,10 @@ public static class SelfTestRedirect
         // 第一帧就必须是那条拒绝本身：多出来的推送会说明「没配钩子也发了帧」。
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
-        Check("[114] 没配重定向钩子时第一帧就是拒绝本身（不多发帧）",
-            frame.IsError && frame.RequestId == 2, $"(error={frame.IsError}, req={frame.RequestId})");
-        Check("[114] 只回文本时的错码仍是 421", error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
-        Check("[114] 只回文本时的文案与改动前一字不差",
-            error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）");
+        SelfTestSuite.Rows("[114]",
+            ("没配重定向钩子时第一帧就是拒绝本身（不多发帧）", frame.IsError && frame.RequestId == 2, $"(error={frame.IsError}, req={frame.RequestId})"),
+            ("只回文本时的错码仍是 421", error.Code == ErrorCodes.WrongNode, $"(code={error.Code})"),
+            ("只回文本时的文案与改动前一字不差", error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）"));
     }
 
     /// <summary>配了钩子：先推目标，再回 421；文案里带上地址。</summary>
@@ -85,19 +84,17 @@ public static class SelfTestRedirect
             .ConfigureAwait(false);
 
         var redirect = await ReadFrameAsync(client).ConfigureAwait(false);
-        Check("[114] 拒绝之前先推一帧可解析的重定向",
-            redirect.MsgId == MsgIds.G2C_RedirectPush && !redirect.IsError, $"(msgId={redirect.MsgId})");
         var target = G2C_RedirectPush.Parser.ParseFrom(redirect.Payload.ToArray());
-        Check("[114] 重定向里带目标节点名", target.Node == "node-a", $"(node={target.Node})");
-        Check("[114] 重定向里带可直接连接的地址",
-            target.Host == PeerHost && target.Port == PeerPort, $"({target.Host}:{target.Port})");
+        SelfTestSuite.Rows("[114]",
+            ("拒绝之前先推一帧可解析的重定向", redirect.MsgId == MsgIds.G2C_RedirectPush && !redirect.IsError, $"(msgId={redirect.MsgId})"),
+            ("重定向里带目标节点名", target.Node == "node-a", $"(node={target.Node})"),
+            ("重定向里带可直接连接的地址", target.Host == PeerHost && target.Port == PeerPort, $"({target.Host}:{target.Port})"));
 
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
-        Check("[114] 重定向之后仍然回 421（不是替换掉拒绝）",
-            frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
-        Check("[114] 文案里带上地址，人能照着连",
-            error.Message.Contains("node-a（10.0.0.1:7101）", StringComparison.Ordinal), $"（实际「{error.Message}」）");
+        SelfTestSuite.Rows("[114]",
+            ("重定向之后仍然回 421（不是替换掉拒绝）", frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})"),
+            ("文案里带上地址，人能照着连", error.Message.Contains("node-a（10.0.0.1:7101）", StringComparison.Ordinal), $"（实际「{error.Message}」）"));
     }
 
     /// <summary>起一台带两节点拓扑的 host（本机是 node-b），并返回端口。</summary>
@@ -177,12 +174,9 @@ public static class SelfTestRedirect
 
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
-        Check("[114] 推送钩子抛异常时 421 仍然到达",
-            frame.IsError && error.Code == ErrorCodes.WrongNode && error.Message.Contains("10.0.0.1:7101", StringComparison.Ordinal),
-            $"(code={error.Code}, msg=「{error.Message}」)");
-        Check("[114] 推送失败在服务端留下可见的一行",
-            notices.Any(n => n.Contains("重定向通知没发出去", StringComparison.Ordinal)),
-            $"（notice={string.Join(" | ", notices)}）");
+        SelfTestSuite.Rows("[114]",
+            ("推送钩子抛异常时 421 仍然到达", frame.IsError && error.Code == ErrorCodes.WrongNode && error.Message.Contains("10.0.0.1:7101", StringComparison.Ordinal), $"(code={error.Code}, msg=「{error.Message}」)"),
+            ("推送失败在服务端留下可见的一行", notices.Any(n => n.Contains("重定向通知没发出去", StringComparison.Ordinal)), $"（notice={string.Join(" | ", notices)}）"));
     }
 
     /// <summary>解析钩子自己抛：421 与它的原样文案都得照旧（这是「拒绝」而不是「内部错误」）。</summary>
@@ -205,13 +199,10 @@ public static class SelfTestRedirect
 
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
-        Check("[114] 解析钩子抛异常时不把 421 换成 500",
-            frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
-        Check("[114] 解析失败时文案退回只有节点名",
-            error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）");
-        Check("[114] 解析失败在服务端留下可见的一行",
-            notices.Any(n => n.Contains("解析节点", StringComparison.Ordinal)),
-            $"（notice={string.Join(" | ", notices)}）");
+        SelfTestSuite.Rows("[114]",
+            ("解析钩子抛异常时不把 421 换成 500", frame.IsError && error.Code == ErrorCodes.WrongNode, $"(code={error.Code})"),
+            ("解析失败时文案退回只有节点名", error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）"),
+            ("解析失败在服务端留下可见的一行", notices.Any(n => n.Contains("解析节点", StringComparison.Ordinal)), $"（notice={string.Join(" | ", notices)}）"));
     }
 
     /// <summary>
@@ -258,10 +249,9 @@ public static class SelfTestRedirect
         Check("[114] 只有 RPC 才推：三条单向帧之后第一帧推送来自那条 RPC",
             push.MsgId == MsgIds.G2C_RedirectPush, $"(msgId={push.MsgId})");
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
-        Check("[114] 单向帧不产生额外推送（推送数等于 RPC 数）", Volatile.Read(ref pushes) == 1, $"（实际 {pushes} 次）");
-        Check("[114] 单向帧仍然被拒绝（只是不走推送）",
-            frame.IsError && ErrorPayload.Decode(frame.Payload.Span).Code == ErrorCodes.WrongNode,
-            $"(error={frame.IsError})");
+        SelfTestSuite.Rows("[114]",
+            ("单向帧不产生额外推送（推送数等于 RPC 数）", Volatile.Read(ref pushes) == 1, $"（实际 {pushes} 次）"),
+            ("单向帧仍然被拒绝（只是不走推送）", frame.IsError && ErrorPayload.Decode(frame.Payload.Span).Code == ErrorCodes.WrongNode, $"(error={frame.IsError})"));
         // 上面那条看的是 RPC 的 421；三条单向帧是否真的进了归属闸，只能看服务端留下的记录。
         Check("[114] 三条单向帧都进了归属闸（各自留了一行被拒记录）", Volatile.Read(ref rejected) == 3,
             $"（实际 {Volatile.Read(ref rejected)} 条，另有 {Volatile.Read(ref otherNotices)} 条其它记录）");
@@ -285,10 +275,9 @@ public static class SelfTestRedirect
 
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
-        Check("[114] 只配解析时第一帧就是拒绝（不发帧）", frame.IsError && frame.RequestId == 8,
-            $"(error={frame.IsError}, req={frame.RequestId})");
-        Check("[114] 只配解析时 421 文案也带地址（两个钩子互不依赖）",
-            error.Message.Contains("node-a（10.0.0.1:7101）", StringComparison.Ordinal), $"（实际「{error.Message}」）");
+        SelfTestSuite.Rows("[114]",
+            ("只配解析时第一帧就是拒绝（不发帧）", frame.IsError && frame.RequestId == 8, $"(error={frame.IsError}, req={frame.RequestId})"),
+            ("只配解析时 421 文案也带地址（两个钩子互不依赖）", error.Message.Contains("node-a（10.0.0.1:7101）", StringComparison.Ordinal), $"（实际「{error.Message}」）"));
     }
 
     /// <summary>解析钩子抛的是 TaskCanceledException（OCE 子类）时，421 也必须照发。</summary>
@@ -310,10 +299,9 @@ public static class SelfTestRedirect
 
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
-        Check("[114] 解析钩子抛取消类异常时仍然回 421（不豁免 OperationCanceledException）",
-            error.Code == ErrorCodes.WrongNode, $"(code={error.Code})");
-        Check("[114] 取消类异常下文案退回只有节点名",
-            error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）");
+        SelfTestSuite.Rows("[114]",
+            ("解析钩子抛取消类异常时仍然回 421（不豁免 OperationCanceledException）", error.Code == ErrorCodes.WrongNode, $"(code={error.Code})"),
+            ("取消类异常下文案退回只有节点名", error.Message == "该玩家归节点 node-a，请重连", $"（实际「{error.Message}」）"));
     }
 
     /// <summary>配了转发器的部署：转发失败的 503 也得告诉客户端去哪儿。</summary>
@@ -359,10 +347,10 @@ public static class SelfTestRedirect
     /// <summary>端口上界与「有地址」的判定：越界端口不许被当成可连地址。</summary>
     private static void PortBoundAsync()
     {
-        Check("[114] 端口越界不算有地址（70000 推给客户端只会让它连一个不存在的端口）",
-            !new RedirectTarget("node-a", PeerHost, 70000).HasAddress);
-        Check("[114] 没有 host 时不算有地址", !new RedirectTarget("node-a").HasAddress);
-        Check("[114] 正常端口才算有地址", new RedirectTarget("node-a", PeerHost, PeerPort).HasAddress);
+        SelfTestSuite.Rows("[114]",
+            ("端口越界不算有地址（70000 推给客户端只会让它连一个不存在的端口）", !new RedirectTarget("node-a", PeerHost, 70000).HasAddress),
+            ("没有 host 时不算有地址", !new RedirectTarget("node-a").HasAddress),
+            ("正常端口才算有地址", new RedirectTarget("node-a", PeerHost, PeerPort).HasAddress));
     }
 
     /// <summary>
@@ -385,9 +373,9 @@ public static class SelfTestRedirect
             .ConfigureAwait(false);
         var push = await ReadFrameAsync(client).ConfigureAwait(false);
         var target = G2C_RedirectPush.Parser.ParseFrom(push.Payload.ToArray());
-        Check("[114] 钩子漏填节点名时推送里仍带 owner", target.Node == "node-a", $"(node=「{target.Node}」)");
-        Check("[114] 钩子漏填节点名时地址仍生效", target.Host == PeerHost && target.Port == PeerPort,
-            $"({target.Host}:{target.Port})");
+        SelfTestSuite.Rows("[114]",
+            ("钩子漏填节点名时推送里仍带 owner", target.Node == "node-a", $"(node=「{target.Node}」)"),
+            ("钩子漏填节点名时地址仍生效", target.Host == PeerHost && target.Port == PeerPort, $"({target.Host}:{target.Port})"));
         var frame = await ReadFrameAsync(client).ConfigureAwait(false);
         var error = ErrorPayload.Decode(frame.Payload.Span);
         Check("[114] 钩子漏填节点名时 421 文案仍带 owner 而不是空名字",
@@ -420,31 +408,20 @@ public static class SelfTestRedirect
     private static void WiringAsync()
     {
         var resolved = RedirectWiring.Resolve(Addresses, "node-a");
-        Check("[114] 地址表命中的节点带地址", resolved.HasAddress && resolved.Host == PeerHost,
-            $"({resolved.Host}:{resolved.Port})");
         var unknown = RedirectWiring.Resolve(Addresses, "node-z");
-        Check("[114] 地址表里没有的节点只带节点名", !unknown.HasAddress && unknown.Node == "node-z",
-            $"({unknown.Node}/{unknown.Host})");
-
         var frame = RedirectWiring.Notice(resolved);
-        Check("[114] 推送帧的号与角色是 notify", frame.MsgId == MsgIds.G2C_RedirectPush
-            && (frame.Flags & FrameFlags.Notify) != 0, $"(msgId={frame.MsgId}, flags={frame.Flags})");
         var decoded = G2C_RedirectPush.Parser.ParseFrom(frame.Payload.ToArray());
-        Check("[114] 推送帧里的 host/port 原样过一遍 protobuf",
-            decoded.Host == PeerHost && decoded.Port == PeerPort, $"({decoded.Host}:{decoded.Port})");
-
         var noAddress = G2C_RedirectPush.Parser.ParseFrom(RedirectWiring.Notice(unknown).Payload.ToArray());
-        Check("[114] 没有地址时两个字段是空值而不是 null（protobuf 拒绝 null 字符串）",
-            noAddress.Host.Length == 0 && noAddress.Port == 0 && noAddress.Node == "node-z",
-            $"({noAddress.Host}/{noAddress.Port})");
         var outOfRange = G2C_RedirectPush.Parser.ParseFrom(
             RedirectWiring.Notice(new RedirectTarget("node-a", PeerHost, 70000)).Payload.ToArray());
-        Check("[114] 端口越界时按「没有地址」下发，不把连不上的端口推给客户端",
-            outOfRange.Host.Length == 0 && outOfRange.Port == 0, $"({outOfRange.Host}:{outOfRange.Port})");
-
-        Check("[114] IPv6 地址在人话里补方括号",
-            new RedirectTarget("node-a", "::1", 7101).ToString() == "node-a（[::1]:7101）",
-            new RedirectTarget("node-a", "::1", 7101).ToString());
+        SelfTestSuite.Rows("[114]",
+            ("地址表命中的节点带地址", resolved.HasAddress && resolved.Host == PeerHost, $"({resolved.Host}:{resolved.Port})"),
+            ("地址表里没有的节点只带节点名", !unknown.HasAddress && unknown.Node == "node-z", $"({unknown.Node}/{unknown.Host})"),
+            ("推送帧的号与角色是 notify", frame.MsgId == MsgIds.G2C_RedirectPush && (frame.Flags & FrameFlags.Notify) != 0, $"(msgId={frame.MsgId}, flags={frame.Flags})"),
+            ("推送帧里的 host/port 原样过一遍 protobuf", decoded.Host == PeerHost && decoded.Port == PeerPort, $"({decoded.Host}:{decoded.Port})"),
+            ("没有地址时两个字段是空值而不是 null（protobuf 拒绝 null 字符串）", noAddress.Host.Length == 0 && noAddress.Port == 0 && noAddress.Node == "node-z", $"({noAddress.Host}/{noAddress.Port})"),
+            ("端口越界时按「没有地址」下发，不把连不上的端口推给客户端", outOfRange.Host.Length == 0 && outOfRange.Port == 0, $"({outOfRange.Host}:{outOfRange.Port})"),
+            ("IPv6 地址在人话里补方括号", new RedirectTarget("node-a", "::1", 7101).ToString() == "node-a（[::1]:7101）", new RedirectTarget("node-a", "::1", 7101).ToString()));
         ParserAsync();
         Check("[114] 节点名为空时不抛，只留括号里那截",
             new RedirectTarget(null).ToString().Length == 0,
