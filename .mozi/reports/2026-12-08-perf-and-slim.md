@@ -110,6 +110,34 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 三条可选路线见交接讨论（A：只换等待器并把判据调到实测可达；B：再加每 Actor 单 `Timer` 的截止时间轮 + ActorSystem 内联准入去冲 300B；C：阶段 2 只留测量结论）。
 
+#### 阶段 2 执行记录（2026-12-08）
+
+**路线 A 已实施：只换等待器，判据按实测底改写。** 用户选定 A 后，判据从「空 Actor 往返 ≤ 300B」改成两条可达且确定性计数：
+
+1. 空 Actor 往返 ≤ 600B（`--alloc-attr`）；
+2. 服务端每帧分配 ≤ 500B（`scripts/alloc.sh`）。
+
+改动集中在 `src/Apex.Core/Actors/Actor.cs`：`AskItem` 从 `record AskItem(object Message, TaskCompletionSource<object> Tcs)` 变成 `record AskItem : WorkItem, IValueTaskSource<object?>`（`ManualResetValueTaskSourceCore<object?> _core` + 每 Actor 一个 `Stack<AskItem> _askPool` 的 `RentAsk/ReturnAsk`）；`AskAsync<TResp>` 由 `tcs.Task.WaitAsync(timeout, ct)` 改成 `await item.WaitAsync()`；`RunItemAsync` 的结果出口改为 `SetResult/SetException`；`catch` 里那句 `_ = failed.Tcs.Task.Exception;` 删除（没有 Task，也就没有「没人读的故障任务」）。
+
+分配（`dotnet run --project samples/Server.Host --no-build -- --alloc-attr`，5000 次往返）：
+
+| 场景 | 改前 | 改后 |
+| --- | --- | --- |
+| 空 Actor 往返 | 790.3B | **400.0B** |
+| 只读 Actor 往返 | 1214.9B | 817.7B |
+| 写 Actor 往返 | 1593.2B | 1194.2B |
+| 直连只读 | 862.6B | 472.5B |
+| 直连写 | 1197.6B | 796.5B |
+| 框架侧合计 | 6105B | 4145B |
+
+**第一版是错的，自测把它抓出来了。** `dotnet run --project samples/Server.Host --no-build` 报 5 条 FAIL 和两次 `rc=134`（SIGABRT：定时器线程上 `_core.SetException` 撞上已 `Reset` 的版本）。根因不是分配，是语义：自己的超时先置了「已完成」，于是「已开始的消息后来失败」被当成普通超时抛出（`ActorOutcomeUnknownException` 该出没出），去重表也因此没缓存「结果未知」，重发又执行了一次。
+
+修法是加一层「武装代号」：`TimeOut(long gen, Clock clock)` 先用 `ReferenceEquals` 认 timer、再用 `Interlocked.CompareExchange(ref _arm, 0, gen)` 丢弃迟到回调；内嵌 `Clock` 只建一次 CTS 与回调、之后用 `CancelAfter` 重排（探针里这条是 0B）；`Complete(result, error, fromActor)` 是唯一出口，超时/取消走 `fromActor: false`，`DeliveredByActor` 由此区分「结果未知」与「恰好做完」。`TryAbandon()` 成功那条**不还池**——它还在邮箱里，回池会让旧队列项和新请求共用一个实例。
+
+**测试装置跟着简化了。** 原来那条 `[RAsk] 「结果未知」之后那条消息的失败被观察` 要靠反射（`ValueTask._obj` → 状态机 box → `AskItem.Tcs.Task` → `Task.m_continuationObject` → `m_isHandled`）去证明「没有没人读的故障任务」。等待器不再是 Task 之后，这套装置失去对象：现在断言两件事——`AskItem` 类型里没有 Task（结构性：没有 Task 就不可能漏）+ 强制 GC 三轮后 `TaskScheduler.UnobservedTaskException` 计数为 0（运行时兜底）。`tests/Apex.SelfTest/SelfTestAskOutcome.cs` 因此删掉 `WaitUntilNoObserverAsync`/`HasObserver`/`PendingAskTask`/`AskTaskOf`/`IsExceptionObserved`/`FaultMessagesOf`/`HolderField` 七个反射方法。断言条数不变（1464），账本无需更新。
+
+`实测`：`dotnet run --project samples/Server.Host --no-build` 连跑两次均 `rc=0 PASS=1464 FAIL=0`。
+
 ### 阶段 3：测量方法修正（不改产品代码）
 
 - 业务基准加一档不限速的饱和跑法，给出真实上限。
