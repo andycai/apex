@@ -245,6 +245,29 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 - 用例编号与 `SelfTestSuite.RunAsync` 的挂载顺序保持不变；三条传输的 PASS 条数前后必须一致（基线：每条传输 1207 条，以 README 为准；动手前实跑一次，用实测值替换这个数）。
 - 判据：`verify.sh` 输出 0；PASS 条数不变；行数下降。
 
+#### 阶段 4 执行记录（2026-12-08，第一片）
+
+`7ef71ac`：`SelfTestSuite.Rows` 三个重载（`(Name,bool)`、`(Name,bool,Detail)`、`(Name,long,long)`），
+把 3 个断言密集文件里成簇的断言收进 22 处表。助手内部仍调原有 `Check`/`CheckEq`，
+所以 tag、失败明细、PASS 打印顺序全部原样。
+
+`实测`（父级独立复跑，不是转述子 agent）：`dotnet run --project samples/Server.Host -c Debug --no-build --transport tcp`
+→ `rc=0`、`PASS=1467 FAIL=0`；`git diff --name-only 25e0a38..7ef71ac -- src/` 为空；
+`python3 tools/check_arch.py` 10 项通过。行数：`SelfTestRedirect.cs` 551→528、
+`SelfTestLease.cs` 532→509、`SelfTestDedupeShards.cs` 461→457、`SelfTestSuite.cs` 1086→1108，
+合计 **2630 → 2602（−28）**。
+
+**这一片推翻了我写在阶段计划里的估算**（必须记下来，不能悄悄改口）：
+阶段计划写的是「−5k~−8k 行」，实测 3 个最密的文件只掉 28 行。原因是结构性的——
+表驱动只在「一条断言占 ≥2 行」时省行；而这些自测里大量断言本来就已经写成单行
+`CheckEq(...)`，转成表反而 +1~2 行（表头 + 元组）。按这个比率外推全部 95 个文件
+（21619 行）大约只掉 **几百行**，不是几千。
+
+所以行数这块的真需求不是「表驱动」，而是**把重复的场景脚手架收掉**：
+每个 `*Probe.cs` 都自己写一遍「起 Host、建连接、等第一个快照、收尾关服务」，
+这才是几万行里的大头。这一项需要先摸清 95 个文件的脚手架重复度，属于下一轮的事，
+本轮只交付了表驱动这一片（它本身仍有价值：簇状断言的可读性、增删一行用例的成本）。
+
 ### 阶段 5：持久化适配器公共骨架（预计 −600 至 −1k 行）
 
 - Outbox / Timer / Audit / SchemaVersion / BattleRecording 五组同构 Store，抽出 `Apex.Core` 内的公共骨架，只保留方言层。
