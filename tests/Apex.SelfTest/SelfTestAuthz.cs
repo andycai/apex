@@ -190,8 +190,12 @@ public static partial class SelfTestSuite
         CheckEq("[39] 新票在轮换结束后继续有效",
             afterRotation.VerifyClaims(tokenFromNewKey).Uid, 7002L);
 
-        // 篡改签名仍是 0：轮换不能顺手把验签放松成「任一密钥算过就算」
-        var tampered = tokenFromNewKey.Substring(0, tokenFromNewKey.Length - 2) + "AA";
+        // 篡改签名仍是 0：轮换不能顺手把验签放松成「任一密钥算过就算」。
+        // 尾巴不能无脑换成 "AA"：原签名本来就有 1/4096 的概率以 "AA" 结尾，那种情况下
+        // 「篡改后的票」就是原票，这条断言会变成在验一张合法票——红得随机、也修不掉。
+        var tampered = tokenFromNewKey.Substring(0, tokenFromNewKey.Length - 2)
+            + (tokenFromNewKey[^2..] == "AA" ? "AB" : "AA");
+        Check("[39] 篡改后的票确实与原票不同（否则这条断言在测原票）", tampered != tokenFromNewKey);
         CheckEq("[39] 篡改签名在轮换窗口内同样被拒",
             duringRotation.VerifyClaims(tampered).Uid, 0L);
 
