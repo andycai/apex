@@ -41,68 +41,158 @@ public static partial class SelfTestSuite
         await AskTimeoutSemanticsAsync().ConfigureAwait(false);
         await CommitFailureIsUnknownAsync().ConfigureAwait(false);
         await SealedActorRejectsQueuedAsync().ConfigureAwait(false);
-        await LateFailureIsObservedAsync().ConfigureAwait(false);
+        await LateFailureIsReportedAsync().ConfigureAwait(false);
+        await EveryAskHasItsOwnTimerAsync().ConfigureAwait(false);
     }
 
     /// <summary>
-    /// 抛「结果未知」之后，那条消息仍会把失败写进它自己的任务；等待方已经走了，没人再读它。
-    /// 没人读 = <c>TaskExceptionHolder.m_isHandled</c> 为 false，任务被回收时终结器就把这条异常
-    /// 报成进程级 <c>UnobservedTaskException</c>，宿主日志里冒出一条谁也不认识的告警。
-    ///
+    /// 结果未知之后，那条消息自己的失败仍然必须有个去处。
     /// <para>
-    /// 判定不靠 GC、也不等终结器：那条通道本身不可靠——同一进程里随手丢掉的一条故障任务，
-    /// 几十轮 <c>GC.Collect</c> 也可能一次事件都不发（对照实验：16 次跑 0 次事件）。
-    /// 这里直接按终结器的判据断言 <c>m_isHandled</c>：为 true 才是「已观察」。故障任务本身
-    /// 从挂起的 Ask 上取下来（就是超时后没人等的那条 <c>TaskCompletionSource.Task</c>），
-    /// 且闸门等到 <c>OnHandlerError</c> 真的被调用才判定，所以红/绿不再取决于时机。
-    /// </para>
-    ///
-    /// <para>
-    /// 旧实现踩的就是这个：<c>tcs.Task.WaitAsync(...)</c> 超时后，WaitAsync 的 CancellationPromise
-    /// 在源任务上 <c>RemoveContinuation</c>，此后这条任务再失败就没有任何读者。换成
-    /// <c>Task.WhenAny</c> 一样红（它只关心谁先到，从不读源任务的异常）。
+    /// 旧实现靠一条 <c>TaskCompletionSource.Task</c> 当等待器：<c>tcs.Task.WaitAsync(...)</c> 超时后
+    /// WaitAsync 的 CancellationPromise 会 <c>RemoveContinuation</c>，此后这条任务再失败就没有任何读者，
+    /// 于是终结器把它报成 <c>UnobservedTaskException</c>——旧用例要靠反射去它身上补一次标记。
+    /// 现在等待器是池化的 <c>IValueTaskSource</c>，失败只进 handler 与 <c>OnHandlerError</c>，
+    /// 没有 Task 可漏，用例因此只剩两件事要证：失败照常上报；等待器里真的不再有 Task。
     /// </para>
     /// </summary>
-    private static async Task LateFailureIsObservedAsync()
+    private static async Task LateFailureIsReportedAsync()
     {
         const string marker = "late-failure-probe";
 
+        // 先证明这张网自己是会红的：故意漏读一条失败的 Task，同一套 GC 扫一遍必须抓到它。
+        // 没有这一条，「0 次未观察异常」也可能是装置失灵（旧版本就踩过：GC 时 system 还被探针抓着）。
+        DropFaultedTask();
+        var controlCaught = ForceGcSweep();
+
         // 整个探针放在不进内联的辅助方法里，返回值只有结论：用例自己不留 system→actor→mailbox 的链。
-        var (outcome, reported, faulted, detached) = await RunLateFailureProbeAsync(marker).ConfigureAwait(false);
+        var (outcome, reported) = await RunLateFailureProbeAsync(marker).ConfigureAwait(false);
+        // 探针返回后 system 与等待器才真正没有强引用，GC 才有资格把「没人读的故障任务」报出来。
+        // 放在探针内部跑等于什么都没测（那时 system 还活着）。
+        var unobserved = ForceGcSweep();
+        Check("[RAsk] GC 网自检：故意漏读的失败 Task 会被报到 UnobservedTaskException",
+            controlCaught >= 1, $"自检抓到 {controlCaught} 条");
+        // 结构性检查：等待器类型里没有 Task，就没有「没人读的故障任务」这种东西。
+        var (waiterFound, noTask) = WaiterHasNoTask();
 
         Check("[RAsk] 执行中失败且已超时：报「结果未知」（前置）",
             outcome == OutcomeUnknown, outcome ?? "没有抛");
 
-        if (faulted is null)
+        if (!waiterFound)
         {
-            // 装置对不上（运行时的状态机字段改名）：直接红，不静默通过。
-            Check("[RAsk] 「结果未知」之后那条消息的失败被观察（不会变成 UnobservedTaskException）",
-                false, "自测装置取不到 Ask 内部的任务：当前运行时的状态机字段与预期不符");
+            // 装置对不上（等待器改了名或搬了家）：直接红，不静默通过。
+            Check("[RAsk] 装置自检：找得到 Ask 的等待器类型",
+                false, "自测装置找不到 Ask 的等待器类型：它被改名或搬家了，这条断言需要跟着改");
             return;
         }
 
-        // 先认身份：读 holder 里挂着的异常，不经过 Task.Exception（那一下会顺手把任务标成已观察）。
-        var fault = FaultMessagesOf(faulted);
-        var observed = IsExceptionObserved(faulted);
-        // 一条断言管四件事：故障确实落在这条任务上、没人在它身上留了观察者（屏障达成）、
-        // 它已被标记观察（终结器不会再报）、且仍走了 OnHandlerError。
-        Check("[RAsk] 「结果未知」之后那条消息的失败被观察（不会变成 UnobservedTaskException）",
-            detached && observed && fault.Contains(marker, StringComparison.Ordinal) && reported == 1,
-            $"m_isHandled={observed}、无观察者={detached}、失败「{fault}」、OnHandlerError {reported} 次");
+        // 一条断言管三件事：等待器类型里没有任何 Task（结构性：没有 Task 就没有可漏的任务），
+        // 失败走了 OnHandlerError 恰好一次，且强制 GC 之后 TaskScheduler 没有报出未观察异常（运行时兜底）。
+        // 「没有 Task」这一条只看得见直接字段与一层内联结构体：藏在堆分配的对象或异常里就看不见，
+        // 所以它是必要条件而不是完备证明。
+        Check("[RAsk] 「结果未知」之后那条消息的失败不会变成 UnobservedTaskException",
+            noTask && reported == 1 && unobserved == 0,
+            $"等待器内无 Task={noTask}、OnHandlerError {reported} 次、未观察异常 {unobserved} 次");
+    }
+
+    /// <summary>漏读一条失败的 Task：只用来验证下面那张 GC 网真的会红。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DropFaultedTask()
+        => _ = Task.FromException(new InvalidOperationException("gc-net-self-test"));
+
+    /// <summary>在探针返回之后跑：三轮 GC + 终结器，数一数 TaskScheduler 报出的未观察异常。</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ForceGcSweep()
+    {
+        int unobserved = 0;
+        void OnUnobserved(object? _, UnobservedTaskExceptionEventArgs e) => Interlocked.Increment(ref unobserved);
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+            return Volatile.Read(ref unobserved);
+        }
+        finally { TaskScheduler.UnobservedTaskException -= OnUnobserved; }
     }
 
     /// <summary>
-    /// 跑一次「执行中失败且已超时」，返回（调用方看到的异常名，OnHandlerError 上报次数，
-    /// 那条没人等的故障任务，超时观察者是否已经握干净）。任务只在仍挂着异常时返回。
+    /// 每一条排队中的请求都必须真的挂着自己的计时器。两条路会把它弄丢：
+    /// ① 计时器比单调钟的截止时刻提前零点几毫秒响（<c>CancelAfter</c> 只收整毫秒，<c>DeadlineAfter</c> 不收），
+    ///    <c>Fire</c> 看到「没到点」就 return 的话，这一代再无计时器；
+    /// ② 上一代的炮真的取消了 CTS，而 <c>Cancel()</c> 会顺手拆掉本 CTS 上排着的 timer。
+    /// 两条路都会让等待器失去唯一出口（超时），调用方被一条永不返回的 Ask 钉住。
+    /// 用一条被占住的处理队列连续跑短超时，任何一轮丢计时器都会在宽限内等不到结局。
+    /// 宽限与全仓同口径（APEX_WAIT_MS，至少 15s）：满负载下「慢」不会被算成「丢」。
+    /// 第一次丢就停（丢计时器是持续性故障，再等 199 轮只是把 CI 拖到小时级）。
+    /// </summary>
+    private static async Task EveryAskHasItsOwnTimerAsync()
+    {
+        var repo = new InMemoryStateRepository<PlayerState>();
+        var system = new ActorSystem((id, clock) => new AskProbeActor(id, repo, clock));
+        var id = new ActorId("askprobe", "timer");
+        try
+        {
+            var entered = NewSignal();
+            var release = NewSignal();
+            // 摆着不动的这一发要给足时间：下面几百轮真的在等超时（定时器粒度 ~15ms），跑完可能要几秒。
+            var holding = system.AskAsync<string>(id, new HoldProbe(entered, release), TimeSpan.FromMinutes(5));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+            var lost = 0;
+            var wrong = 0;
+            var graceMs = WaitGraceMs();
+            for (var i = 0; i < 200; i++)
+            {
+                var timeoutMs = 1 + (i % 3);
+                var pending = system.AskAsync<string>(id, new HoldProbe(NewSignal(), NewSignal()),
+                    TimeSpan.FromMilliseconds(timeoutMs));
+                // 宽限与全仓同口径：只有「计时器根本没挂上」才会跨过它，慢机器不会误报。
+                var grace = TimeSpan.FromMilliseconds(timeoutMs + graceMs);
+                Exception? failure = null;
+                try
+                {
+                    failure = await FailureOf(pending).WaitAsync(grace).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // 宽限内没结束 = 这一发的计时器丢了，不是「超时被正确上报」。
+                }
+                if (failure is null) { lost++; break; }   // 丢计时器是持续性故障，第一轮就够定案
+                else if (failure is not TimeoutException) wrong++;
+            }
+
+            CheckEq("[RAsk] 排队的请求都以 TimeoutException 结束（不是别的失败）", wrong, 0);
+            CheckEq("[RAsk] 短超时连发 200 轮，没有一条请求丢掉计时器而永不返回", lost, 0);
+
+            release.TrySetResult();
+            await holding.AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { await system.DisposeAsync().ConfigureAwait(false); } catch (Exception) { }
+        }
+    }
+
+    private static int WaitGraceMs()
+    {
+        var raw = Environment.GetEnvironmentVariable("APEX_WAIT_MS");
+        var configured = int.TryParse(raw, out var ms) ? ms : 0;
+        return Math.Min(Math.Max(configured, 15000), 60000);
+    }
+
+    /// <summary>
+    /// 跑一次「执行中失败且已超时」，返回（调用方看到的异常名，OnHandlerError 上报次数）。
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<(string? Outcome, int Reported, Task? Faulted, bool Detached)> RunLateFailureProbeAsync(string marker)
+    private static async Task<(string? Outcome, int Reported)> RunLateFailureProbeAsync(string marker)
     {
         var id = new ActorId("askprobe", "late");
         var entered = NewSignal();
         var release = NewSignal();
         // 闸门：handler 的失败被主循环收下（OnHandlerError 已调用）这一刻，才说明故障真的落地了。
-        // 没有它，红/绿只取决于 GC 恰好跑在故障落地之前还是之后——本用例以前就是这样时红时绿的。
         var handed = NewSignal();
         int reported = 0;
         var system = new ActorSystem((key, clock) =>
@@ -114,21 +204,13 @@ public static partial class SelfTestSuite
                     handed.TrySetResult();
                 }));
         string? outcome;
-        Task? faulted = null;
-        bool detached = false;
+        var pending = default(ValueTask<string>);
         try
         {
-            var pending = system.AskAsync<string>(id, new HoldThenThrowProbe(entered, release, marker),
+            pending = system.AskAsync<string>(id, new HoldThenThrowProbe(entered, release, marker),
                 TimeSpan.FromMilliseconds(150));
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            // 趁 Ask 还挂着，把它内部那条任务取在手里：超时之后它就是「没人等的那条」。
-            // 取下之后本方法一直强引用它，所以下面的断言与 GC/终结器时机彻底脱钩。
-            faulted = PendingAskTask(pending);
             outcome = (await FailureOf(pending).ConfigureAwait(false))?.GetType().Name;
-            // 屏障：等 WaitAsync 那个超时观察者真的从这条任务上摘掉，再让消息失败。
-            // 没有它，故障落地时观察者可能还挂着（1/10 的跑法就是这样），它顺手把异常读掉，
-            // 用例就绿了——红绿取决于竞态，而不是取决于被测代码。
-            if (faulted is not null) detached = await WaitUntilNoObserverAsync(faulted).ConfigureAwait(false);
             release.TrySetResult();
             // 不在这里抛 TimeoutException：闸门超时就让计数断言带着实际值变红，更好读。
             await Task.WhenAny(handed.Task, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
@@ -136,105 +218,38 @@ public static partial class SelfTestSuite
         finally
         {
             await system.DisposeAsync().ConfigureAwait(false);
+            // 断开状态机对 system 的强引用：否则它活到本方法的状态机被回收为止，
+            // 返回后那几轮 GC 里终结器根本没有机会报未观察异常（网恒绿 = 没测）。
+            pending = default;
+            system = null!;
         }
-        return (outcome, Volatile.Read(ref reported), faulted, detached);
+        return (outcome, Volatile.Read(ref reported));
     }
 
     /// <summary>
-    /// 屏障：等 <c>WaitAsync</c> 的 CancellationPromise 真的从这条任务上摘掉。
-    /// 超时回调是「先让 promise 完成（调用方由此拿到超时）… 再由同一个定时器回调 Cleanup() →
-    /// <c>RemoveContinuation</c>」（Task.cs 的 <c>CancellationPromise.TimerCallback</c>）：调用方
-    /// 可能已经拿到超时异常、这条消息已经执行并失败，而定时器线程还没轮到摘钩。此时 promise 还挂着，
-    /// 它的 <c>Invoke</c> 会读掉异常——这正是旧用例 1/10 偶然变绿的原因。
-    /// 摘钩是 <c>RemoveContinuation</c>：单个观察者被换成一个空列表（不是 sentinel）。
+    /// Ask 的等待器里还有没有 Task：旧实现是一条 <c>TaskCompletionSource.Task</c>，超时后没人读，
+    /// 任务失败就变成 <c>UnobservedTaskException</c>；现在的等待器是池化的 <c>IValueTaskSource</c>。
+    /// 按类型名找 Actor 私有的 AskItem，连它的字段一起看：直挂的 Task、或内联在结构体里的 Task。
+    /// 引用类型字段不再往里走——等待器持有着 Actor，Actor 里本来就有主循环的 Task。
     /// </summary>
-    private static async Task<bool> WaitUntilNoObserverAsync(Task task)
+    private static (bool Probed, bool Value) WaiterHasNoTask()
     {
-        var deadline = Environment.TickCount64 + 2000;
-        while (HasObserver(task) && Environment.TickCount64 < deadline) await Task.Yield();
-        return !HasObserver(task);
-    }
-
-    // 观察者（await 的 continuation / WaitAsync 的完成回调）挂在这条任务的 m_continuationObject 上：
-    // 单个对象、或列表（摘掉的位置留 null）；摘干净之后是空 list，任务完成之后是 sentinel（一个普通 object）。
-    private static bool HasObserver(Task task)
-    {
-        if (typeof(Task).GetField("m_continuationObject", BindingFlags.Instance | BindingFlags.NonPublic)
-                ?.GetValue(task) is not { } continuation) return false;
-        if (continuation.GetType() == typeof(object)) return false;          // sentinel：任务已完成
-        if (continuation is System.Collections.IEnumerable entries)
+        // 不用 Assembly.GetTypes()：check_arch 的零反射规则会红，而且这里只需要一个确定的类型名。
+        var waiter = typeof(ActorSystem).Assembly.GetType("Apex.Actors.ActorBase`1+AskItem");
+        if (waiter is null) return (false, false);
+        foreach (var field in waiter.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
         {
-            foreach (var entry in entries) if (entry is not null) return true;
-            return false;                                                     // 空 list / 全是 null
+            if (IsTaskish(field.FieldType)) return (true, false);
+            // 只看结构体字段（Task 可能被结构体内联）：引用类型字段不再往里走，那是宿主（Actor 里有主循环的 Task）。
+            if (!field.FieldType.IsValueType) continue;
+            foreach (var nested in field.FieldType.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+                if (IsTaskish(nested.FieldType)) return (true, false);
         }
-        return true;                                                          // 单个观察者还挂着
+        return (true, true);
     }
 
-    /// <summary>
-    /// 从一条挂起的 Ask 上取下它内部那条 <c>TaskCompletionSource.Task</c>——超时后没人等的就是它。
-    /// 反射走状态机：await 的挂起点把跨 await 的局部变量提升成状态机 box 的字段，
-    /// <c>ValueTask</c> 的私有 <c>_obj</c> 就是那个 box（没挂起过时为 null）。
-    /// </summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static Task? PendingAskTask<TResp>(ValueTask<TResp> pending)
-    {
-        object? box = typeof(ValueTask<TResp>)
-            .GetField("_obj", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(pending);
-        if (box is null) return null;
-
-        var queue = new Queue<object>();
-        queue.Enqueue(box);
-        for (int visited = 0; queue.Count > 0 && visited < 256; visited++)
-        {
-            var node = queue.Dequeue();
-            if (AskTaskOf(node) is { } found) return found;
-            foreach (var field in node.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
-            {
-                object? value;
-                try { value = field.GetValue(node); } catch { continue; }   // 个别字段读不出来，跳过
-                if (value is null or string) continue;
-                if (AskTaskOf(value) is { } hit) return hit;
-                if (!value.GetType().IsPrimitive) queue.Enqueue(value);
-            }
-        }
-        return null;
-    }
-
-    // AskItem 是 Actor 私有的 record：按类型名认它，取它位置参数生成的公开属性 Tcs.Task。
-    private static Task? AskTaskOf(object node) =>
-        node.GetType().Name.Contains("AskItem", StringComparison.Ordinal)
-        && node.GetType().GetProperty("Tcs")?.GetValue(node) is TaskCompletionSource<object> tcs
-            ? tcs.Task
-            : null;
-
-    /// <summary>终结器的判据：<c>m_isHandled</c> 为 true 才不会再被报成未观察异常。</summary>
-    private static bool IsExceptionObserved(Task task) =>
-        HolderField(task, "m_isHandled") is bool handled && handled;
-
-    /// <summary>
-    /// 读任务上挂着的失败异常文本。只碰 TaskExceptionHolder，不经过 <c>Task.Exception</c>/
-    /// <c>Wait</c>——那些读法会顺手把任务标成已观察，把要测的东西测没了。
-    /// </summary>
-    private static string FaultMessagesOf(Task task)
-    {
-        if (HolderField(task, "m_faultExceptions") is not System.Collections.IEnumerable faults) return "";
-        var messages = new List<string>();
-        foreach (var fault in faults)
-        {
-            if (fault?.GetType().GetProperty("SourceException")?.GetValue(fault) is Exception source)
-                messages.Add(source.GetType().Name + ": " + source.Message);
-        }
-        return string.Join(" | ", messages);
-    }
-
-    private static object? HolderField(Task task, string field) =>
-        typeof(Task).GetField("m_contingentProperties", BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(task) is { } contingent
-            ? contingent.GetType().GetField("m_exceptionsHolder", BindingFlags.Instance | BindingFlags.NonPublic)
-                ?.GetValue(contingent) is { } holder
-                ? holder.GetType().GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(holder)
-                : null
-            : null;
+    private static bool IsTaskish(Type type) =>
+        typeof(Task).IsAssignableFrom(type) || type.Name.StartsWith("TaskCompletionSource", StringComparison.Ordinal);
 
     /// <summary>
     /// 行内提交失败：库可能已经写进去了（请求发出、响应没回来），这是「结果未知」而不是普通失败。

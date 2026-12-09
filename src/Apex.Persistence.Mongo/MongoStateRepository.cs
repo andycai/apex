@@ -164,7 +164,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
 
     public async Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         // 先把 Value 取成局部变量再进 lambda：别让驱动去翻译「结构体的属性访问」
         var id = key.Value;
         using var cursor = await _collection
@@ -183,7 +183,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
         // 空列表不能发：$in [] 仍然是一次网络往返
         if (keys.Count == 0) return [];
 
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var ids = new List<string>(keys.Count);
         foreach (var key in keys) ids.Add(key.Value);
 
@@ -226,7 +226,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
 
     public async Task<long> SaveAsync(StateKey key, TState state, long expectedVersion, long? fence, CancellationToken ct)
     {
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var id = key.Value;
         var next = expectedVersion + 1;
         var doc = new StateDocument<TState>
@@ -356,7 +356,7 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
     public async Task AppendAsync(StateKey key, string listMember, object item, int keepCount, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(keepCount);
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
 
         var member = StateMemberName(listMember);
         var path = $"state.{member}";
@@ -401,16 +401,8 @@ public sealed class MongoStateRepository<TState> : IStateRepository<TState>, IAt
 
     public async Task DeleteAsync(StateKey key, CancellationToken ct)
     {
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var id = key.Value;
         await _collection.DeleteOneAsync(d => d.Id == id, timeout.Token).ConfigureAwait(false);
-    }
-
-    /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>
-    private CancellationTokenSource LinkedTimeout(CancellationToken ct)
-    {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(_operationTimeout);
-        return cts;
     }
 }

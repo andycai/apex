@@ -169,10 +169,9 @@ public static class SelfTestLease
         await first.StartAsync().ConfigureAwait(false);
         SelfTestSuite.Check("[109] 拿到租约后可以服务", first.IsHeld);
         SelfTestSuite.CheckEq("[109] 首任任期号", first.Term, 1);
-        SelfTestSuite.Check("[109] 到期时间在租约时长之后", first.ExpiresAtUtc > clock.UtcNow);
-        SelfTestSuite.Check("[109] 持有者标识带随机尾巴（两个进程不会撞成同一个身份）",
-            first.Holder.StartsWith("host-a:1#", StringComparison.Ordinal) && first.Holder.Length > "host-a:1#".Length,
-            $"（实际：{first.Holder}）");
+        SelfTestSuite.Rows("[109]",
+            ("到期时间在租约时长之后", first.ExpiresAtUtc > clock.UtcNow, ""),
+            ("持有者标识带随机尾巴（两个进程不会撞成同一个身份）", first.Holder.StartsWith("host-a:1#", StringComparison.Ordinal) && first.Holder.Length > "host-a:1#".Length, $"（实际：{first.Holder}）"));
 
         // ── 2) 同一个节点名再起一个进程：必须当场拒绝 ──
         await using var intruder = new ClusterLeaseKeeper(
@@ -186,11 +185,9 @@ public static class SelfTestLease
         {
             conflict = ex.Message;
         }
-        SelfTestSuite.Check("[109] 同名节点起第二个进程被拒（并说清该改什么）",
-            conflict.Contains("host-a:1", StringComparison.Ordinal)
-            && conflict.Contains("--node", StringComparison.Ordinal),
-            $"（实际：{conflict}）");
-        SelfTestSuite.Check("[109] 被拒的那个没有拿到服务权", !intruder.IsHeld);
+        SelfTestSuite.Rows("[109]",
+            ("同名节点起第二个进程被拒（并说清该改什么）", conflict.Contains("host-a:1", StringComparison.Ordinal) && conflict.Contains("--node", StringComparison.Ordinal), $"（实际：{conflict}）"),
+            ("被拒的那个没有拿到服务权", !intruder.IsHeld, ""));
 
         // ── 2b) 同一台机器上的上一代（崩溃重启的常见形状）──
         // 判据不是「立刻抢」（那会在它其实还活着时双写），而是「等它过期再接手」；
@@ -206,12 +203,10 @@ public static class SelfTestLease
             sameStore, "node-9", "host-x:12", TimeSpan.FromSeconds(1), sameClock,
             sameLogs.Add, renewEvery: TimeSpan.FromMilliseconds(40), machineName: "host-x");
         var sameMachine = await TryStartAsync(newProc).ConfigureAwait(false);
-        SelfTestSuite.Check("[109] 同机上一代还占着时会先等它过期，而不是立刻抢",
-            sameLogs.Exists(l => l.Contains("等它过期再接手", StringComparison.Ordinal)),
-            $"（实际日志：{string.Join(" | ", sameLogs)}）");
-        SelfTestSuite.Check("[109] 等不到过期而放弃时，原因说清是「本机上」",
-            sameMachine.Contains("本机上", StringComparison.Ordinal), $"（实际：{sameMachine}）");
-        SelfTestSuite.Check("[109] 被判失败的那个进程没有拿到服务权", !newProc.IsHeld);
+        SelfTestSuite.Rows("[109]",
+            ("同机上一代还占着时会先等它过期，而不是立刻抢", sameLogs.Exists(l => l.Contains("等它过期再接手", StringComparison.Ordinal)), $"（实际日志：{string.Join(" | ", sameLogs)}）"),
+            ("等不到过期而放弃时，原因说清是「本机上」", sameMachine.Contains("本机上", StringComparison.Ordinal), $"（实际：{sameMachine}）"),
+            ("被判失败的那个进程没有拿到服务权", !newProc.IsHeld, ""));
         await oldProc.StopAsync().ConfigureAwait(false);
         await using var afterRestart = new ClusterLeaseKeeper(
             sameStore, "node-9", "host-x:13", TimeSpan.FromSeconds(1), sameClock,
@@ -231,11 +226,9 @@ public static class SelfTestLease
         clock.Advance(TimeSpan.FromSeconds(6));
         // 等 LostReason 而不是等 !IsHeld：IsHeld 现在还看时钟，过期本身就会让它变假，
         // 那样子后面那句「原因里带节点名」会在续租循环还没跑到 CAS 之前就去读 null。
-        SelfTestSuite.Check("[109] 租约被别人接手后旧进程立刻停止服务",
-            await WaitUntilAsync(() => first.LostReason is not null, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
-            && !first.IsHeld);
-        SelfTestSuite.Check("[109] 失去归属的原因里带节点名（运维要找得到）",
-            first.LostReason?.Contains("node-1", StringComparison.Ordinal) == true, $"（实际：{first.LostReason}）");
+        SelfTestSuite.Rows("[109]",
+            ("租约被别人接手后旧进程立刻停止服务", await WaitUntilAsync(() => first.LostReason is not null, TimeSpan.FromSeconds(5)).ConfigureAwait(false) && !first.IsHeld, ""),
+            ("失去归属的原因里带节点名（运维要找得到）", first.LostReason?.Contains("node-1", StringComparison.Ordinal) == true, $"（实际：{first.LostReason}）"));
 
         // ── 5) 释放：不必等 TTL，立刻可接手 ──
         var now = clock.UtcNow;
@@ -283,10 +276,9 @@ public static class SelfTestLease
             renewStore, "node-2", "host-d:4", TimeSpan.FromSeconds(1), renewClock,
             renewEvery: TimeSpan.FromMilliseconds(80));
         await renewing.StartAsync().ConfigureAwait(false);
-        SelfTestSuite.Check("[109] 续租循环确实发起了续租",
-            await WaitUntilAsync(() => renewing.RenewAttempts > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false),
-            $"（尝试 {renewing.RenewAttempts} 次）");
-        SelfTestSuite.Check("[109] 续租成功时不掉闸门", renewing.IsHeld && renewing.RenewFailures == 0);
+        SelfTestSuite.Rows("[109]",
+            ("续租循环确实发起了续租", await WaitUntilAsync(() => renewing.RenewAttempts > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false), $"（尝试 {renewing.RenewAttempts} 次）"),
+            ("续租成功时不掉闸门", renewing.IsHeld && renewing.RenewFailures == 0, ""));
 
         // ── 7a) 存储层挂住 ≠ 停机：写库被「到期上界」掐断时也必须关闸，而且原因要说「一直失败」 ──
         // 顺序是关键：先推到一个「还剩不少但不多」的时刻，让续租卡在写库上；
@@ -302,18 +294,14 @@ public static class SelfTestLease
         SelfTestSuite.Check("[109] 续租卡住前仍在服务", victim.IsHeld);
         hanging.Hang = true;
         breakClock.Advance(TimeSpan.FromMilliseconds(300)); // 剩余 700ms：够卡住，但还没到期
-        SelfTestSuite.Check("[109] 续租真的发出去了（挂在写库上，不是没跑）",
-            await WaitUntilAsync(() => victim.RenewAttempts > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false),
-            $"（尝试 {victim.RenewAttempts} 次）");
-        SelfTestSuite.Check("[109] 还没到期时写库卡住不掉闸门（一次存储超时不等于失去归属）", victim.IsHeld);
+        SelfTestSuite.Rows("[109]",
+            ("续租真的发出去了（挂在写库上，不是没跑）", await WaitUntilAsync(() => victim.RenewAttempts > 0, TimeSpan.FromSeconds(3)).ConfigureAwait(false), $"（尝试 {victim.RenewAttempts} 次）"),
+            ("还没到期时写库卡住不掉闸门（一次存储超时不等于失去归属）", victim.IsHeld, ""));
         breakClock.Advance(TimeSpan.FromMilliseconds(1200)); // 跨过到期点，那次写库还挂着
-        SelfTestSuite.Check("[109] 写库卡到过了到期点，闸门必须关上（不能静默退出续租循环）",
-            await WaitUntilAsync(() => victim.LostReason is not null, TimeSpan.FromSeconds(10)).ConfigureAwait(false),
-            $"（尝试 {victim.RenewAttempts} 次，失败 {victim.RenewFailures} 次，原因 {victim.LostReason}）");
-        SelfTestSuite.Check("[109] 关闸原因说的是「一直失败」，而不是「被接手」",
-            victim.LostReason is not null && victim.LostReason.Contains("一直失败", StringComparison.Ordinal),
-            victim.LostReason ?? "（null）");
-        SelfTestSuite.Check("[109] 关闸时记下了续租失败次数（不是无声无息）", victim.RenewFailures > 0);
+        SelfTestSuite.Rows("[109]",
+            ("写库卡到过了到期点，闸门必须关上（不能静默退出续租循环）", await WaitUntilAsync(() => victim.LostReason is not null, TimeSpan.FromSeconds(10)).ConfigureAwait(false), $"（尝试 {victim.RenewAttempts} 次，失败 {victim.RenewFailures} 次，原因 {victim.LostReason}）"),
+            ("关闸原因说的是「一直失败」，而不是「被接手」", victim.LostReason is not null && victim.LostReason.Contains("一直失败", StringComparison.Ordinal), victim.LostReason ?? "（null）"),
+            ("关闸时记下了续租失败次数（不是无声无息）", victim.RenewFailures > 0, ""));
         hanging.Hang = false; // 故障结束：停机释放要能写进去
 
         // ── 7d) 外部令牌取消必须关闸（同一个坑的第二个入口） ──
@@ -350,12 +338,9 @@ public static class SelfTestLease
         noisyClock.Advance(TimeSpan.FromMilliseconds(1500)); // 远未到期：闸门只能靠异常这条路关上
         // 语义就是这一条：日志管道坏掉不是失去归属。sink 抛出去只能记进 LogFailures，
         // 否则一次 stdout 故障会让健康节点按「被接管」退出——把观测故障升级成节点腾挪。
-        SelfTestSuite.Check("[109] 日志管道抛异常不会让续租循环退出（观测故障不等于失去归属）",
-            await WaitUntilAsync(() => noisyVictim.LogFailures > 0, TimeSpan.FromSeconds(5)).ConfigureAwait(false)
-            && noisyVictim.IsHeld,
-            $"（logFailures={noisyVictim.LogFailures}，held={noisyVictim.IsHeld}，原因 {noisyVictim.LostReason}）");
-        SelfTestSuite.Check("[109] 日志故障不计入续租失败（两个计数的口径不混）",
-            noisyVictim.RenewFailures > 0 && noisyVictim.LogFailures > 0);
+        SelfTestSuite.Rows("[109]",
+            ("日志管道抛异常不会让续租循环退出（观测故障不等于失去归属）", await WaitUntilAsync(() => noisyVictim.LogFailures > 0, TimeSpan.FromSeconds(5)).ConfigureAwait(false) && noisyVictim.IsHeld, $"（logFailures={noisyVictim.LogFailures}，held={noisyVictim.IsHeld}，原因 {noisyVictim.LostReason}）"),
+            ("日志故障不计入续租失败（两个计数的口径不混）", noisyVictim.RenewFailures > 0 && noisyVictim.LogFailures > 0, ""));
         noisy.Break = false;
 
         // ── 7f) 到期时间到了但续租 tick 还没跑：IsHeld 必须立刻回答 false ──
@@ -468,19 +453,11 @@ public static class SelfTestLease
         lateC.Break = false;
 
         // ── 7b) 探针口径：状态码与 body 必须是同一件事 ──
-        SelfTestSuite.Check("[109] 摘流与失租对负载均衡是同一件事",
-            HealthProbe.IsUnready(true, null)
-            && HealthProbe.IsUnready(false, () => true)
-            && !HealthProbe.IsUnready(false, () => false)
-            && !HealthProbe.IsUnready(false, null));
         var unreadyBody = HealthProbe.Json(ServerCounters.Empty, 7000, false, null, unready: true);
         var readyBody = HealthProbe.Json(ServerCounters.Empty, 7000, false, null, unready: false);
-        SelfTestSuite.Check("[109] 不健康时 body 不能还写着 ok:true（只看 body 的探针会当它是好的）",
-            unreadyBody.Contains("\"ok\":false", StringComparison.Ordinal)
-            && unreadyBody.Contains("\"ready\":false", StringComparison.Ordinal)
-            && readyBody.Contains("\"ok\":true", StringComparison.Ordinal)
-            && readyBody.Contains("\"ready\":true", StringComparison.Ordinal),
-            $"（实际：{unreadyBody}）");
+        SelfTestSuite.Rows("[109]",
+            ("摘流与失租对负载均衡是同一件事", HealthProbe.IsUnready(true, null) && HealthProbe.IsUnready(false, () => true) && !HealthProbe.IsUnready(false, () => false) && !HealthProbe.IsUnready(false, null), ""),
+            ("不健康时 body 不能还写着 ok:true（只看 body 的探针会当它是好的）", unreadyBody.Contains("\"ok\":false", StringComparison.Ordinal) && unreadyBody.Contains("\"ready\":false", StringComparison.Ordinal) && readyBody.Contains("\"ok\":true", StringComparison.Ordinal) && readyBody.Contains("\"ready\":true", StringComparison.Ordinal), $"（实际：{unreadyBody}）"));
 
         // ── 8) 闸门本身：失去归属时 ServerHost 必须回 503，而不是照常执行 ──
         var guard = SelfTestSuite.OwnershipGuard;

@@ -35,7 +35,7 @@ generated/
 Thumbs.db
 desktop.ini
 
-# ── 过程产物：.mozi/ 只入库 handoff / idea / plans（publish.json 是本机技能链接状态）──
+# ── 过程产物：.mozi/ 只入库 handoff / idea / plans / reports（publish.json 是本机技能链接状态）──
 .mozi/*
 !.mozi/handoff/
 !.mozi/handoff/**
@@ -43,6 +43,8 @@ desktop.ini
 !.mozi/idea/**
 !.mozi/plans/
 !.mozi/plans/**
+!.mozi/reports/
+!.mozi/reports/**
 
 # ── 临时现场 ──
 .worktrees/

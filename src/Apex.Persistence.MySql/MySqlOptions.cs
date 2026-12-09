@@ -103,13 +103,13 @@ internal static class MySqlSession
     /// </summary>
     internal static DateTime AsUtc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
 
-    /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>
+    /// <summary>
+    /// 调用方的 ct 和操作超时取先到者：两边都要生效。
+    /// 实现只有一份，在两个适配器共享的 <see cref="PersistenceSkeleton"/> 里；这里保留个短名字，
+    /// 是因为 21 个调用点都在这个工程里，没必要每个都写全限定名。
+    /// </summary>
     internal static CancellationTokenSource LinkedTimeout(CancellationToken ct, TimeSpan timeout)
-    {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeout);
-        return cts;
-    }
+        => PersistenceSkeleton.LinkedTimeout(ct, timeout);
 
     internal static MySqlParameter Param(string name, MySqlDbType type, object? value)
         => new(name, type) { Value = value ?? DBNull.Value };

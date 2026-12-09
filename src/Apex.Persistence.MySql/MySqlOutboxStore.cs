@@ -135,9 +135,8 @@ public sealed class MySqlOutboxStore : IOutboxStore
                 }));
         }
 
-        if (result.Count > limit)
-            throw new InvalidOperationException(
-                $"outbox 里待投递超过 {limit} 笔：拒绝启动而不是静默丢弃一批副作用（先查为什么没有投递成功）");
+        // 超限拒绝而不是截断：截断意味着「有一批副作用被静默忘了」。
+        PersistenceSkeleton.EnsureCapacity(result.Count, limit, OutboxLimits.OverLimit(limit));
 
         return result;
     }

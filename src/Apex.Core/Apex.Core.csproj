@@ -5,4 +5,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
+
+  <!-- 持久化适配器的公共骨架（PersistenceSkeleton）是 internal：它只服务这两个工程，
+       不进 Apex.Core 的公开面。新增适配器要用骨架，就显式加一条。 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Apex.Persistence.Mongo" />
+    <InternalsVisibleTo Include="Apex.Persistence.MySql" />
+  </ItemGroup>
 </Project>

@@ -159,9 +159,7 @@ public sealed class MySqlTimerStore : ITimerStore, IChunkedTimerStore
         }
 
         // 超限拒绝而不是截断：静默截断等于永久丢掉超出部分，而调用方从返回值上看不出来。
-        if (result.Count > limit)
-            throw new InvalidOperationException(
-                $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
+        PersistenceSkeleton.EnsureCapacity(result.Count, limit, TimerRecoveryLimits.OverLimit(limit));
 
         return result;
     }
@@ -169,77 +167,62 @@ public sealed class MySqlTimerStore : ITimerStore, IChunkedTimerStore
     /// <summary>
     /// 按键集分页读全部定时器。用行比较 (due_at, owner_kind, owner_key, timer_id) > (?, ?, ?, ?)
     /// 而不是 OFFSET：OFFSET 每页都要扫过前面所有行，恢复的页数正是「总数 / 1000」。
+    /// 壳在 <see cref="PersistenceSkeleton"/>，这里只剩「按游标取一页」这一件方言事。
     /// </summary>
-    public async IAsyncEnumerable<TimerOwner> LoadAllChunkedAsync(
-        int chunkSize, int limit, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    public IAsyncEnumerable<TimerOwner> LoadAllChunkedAsync(int chunkSize, int limit, CancellationToken ct)
+        => PersistenceSkeleton.ReadByKeysetAsync<TimerOwner, TimerCursor>(
+            chunkSize, limit, TimerRecoveryLimits.OverLimit(limit), FetchPageAsync, ct);
+
+    /// <summary>取一页，并给出下一页的游标；<paramref name="cursor"/> 为 null 表示第一页。</summary>
+    private async Task<(IReadOnlyList<TimerOwner> Items, TimerCursor? Next)> FetchPageAsync(
+        TimerCursor? cursor, int chunkSize, CancellationToken ct)
     {
-        if (chunkSize <= 0) throw new ArgumentOutOfRangeException(nameof(chunkSize), "分页大小必须为正数");
+        using var timeout = MySqlSession.LinkedTimeout(ct, _operationTimeout);
+        await using var conn = new MySqlConnection(_connectionString);
+        await conn.OpenAsync(timeout.Token).ConfigureAwait(false);
 
-        DateTime? lastDue = null;
-        string? lastKind = null, lastKey = null, lastTimer = null;
-        int seen = 0;
-
-        while (true)
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = cursor is null
+            ? $"""
+                SELECT `owner_kind`, `owner_key`, `timer_id`, `due_at`, `payload`
+                  FROM {MySqlSchema.Quote(_table)}
+                 ORDER BY `due_at` ASC, `owner_kind` ASC, `owner_key` ASC, `timer_id` ASC
+                 LIMIT @chunk
+                """
+            : $"""
+                SELECT `owner_kind`, `owner_key`, `timer_id`, `due_at`, `payload`
+                  FROM {MySqlSchema.Quote(_table)}
+                 WHERE (`due_at`, `owner_kind`, `owner_key`, `timer_id`) > (@due, @kind, @okey, @tid)
+                 ORDER BY `due_at` ASC, `owner_kind` ASC, `owner_key` ASC, `timer_id` ASC
+                 LIMIT @chunk
+                """;
+        cmd.Parameters.Add(MySqlSession.Param("@chunk", MySqlDbType.Int32, chunkSize));
+        if (cursor is { } after)
         {
-            using var timeout = MySqlSession.LinkedTimeout(ct, _operationTimeout);
-            await using var conn = new MySqlConnection(_connectionString);
-            await conn.OpenAsync(timeout.Token).ConfigureAwait(false);
-
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = lastDue is null
-                ? $"""
-                    SELECT `owner_kind`, `owner_key`, `timer_id`, `due_at`, `payload`
-                      FROM {MySqlSchema.Quote(_table)}
-                     ORDER BY `due_at` ASC, `owner_kind` ASC, `owner_key` ASC, `timer_id` ASC
-                     LIMIT @chunk
-                    """
-                : $"""
-                    SELECT `owner_kind`, `owner_key`, `timer_id`, `due_at`, `payload`
-                      FROM {MySqlSchema.Quote(_table)}
-                     WHERE (`due_at`, `owner_kind`, `owner_key`, `timer_id`) > (@due, @kind, @okey, @tid)
-                     ORDER BY `due_at` ASC, `owner_kind` ASC, `owner_key` ASC, `timer_id` ASC
-                     LIMIT @chunk
-                    """;
-            cmd.Parameters.Add(MySqlSession.Param("@chunk", MySqlDbType.Int32, chunkSize));
-            if (lastDue is { } due)
-            {
-                cmd.Parameters.Add(MySqlSession.Param("@due", MySqlDbType.DateTime, due));
-                cmd.Parameters.Add(MySqlSession.Param("@kind", MySqlDbType.VarChar, lastKind));
-                cmd.Parameters.Add(MySqlSession.Param("@okey", MySqlDbType.VarChar, lastKey));
-                cmd.Parameters.Add(MySqlSession.Param("@tid", MySqlDbType.VarChar, lastTimer));
-            }
-
-            var page = new List<TimerOwner>(chunkSize);
-            await using (var reader = await cmd.ExecuteReaderAsync(timeout.Token).ConfigureAwait(false))
-            {
-                while (await reader.ReadAsync(timeout.Token).ConfigureAwait(false))
-                {
-                    var owner = new ActorId(reader.GetString(0), reader.GetString(1));
-                    page.Add(new TimerOwner(owner, ToTimer(reader, offset: 2)));
-                }
-            }
-
-            if (page.Count == 0) yield break;
-
-            foreach (var item in page)
-            {
-                seen++;
-                if (seen > limit)
-                    throw new InvalidOperationException(
-                        $"定时器总数超过上限 {limit}：拒绝启动而不是静默丢弃（调大 TimerOptions.RecoveryLimit 或分批迁移）");
-                yield return item;
-            }
-
-            // 不满一页说明读完了；满一页才需要推进游标。
-            if (page.Count < chunkSize) yield break;
-
-            var last = page[^1];
-            lastDue = last.Timer.DueAtUtc;
-            lastKind = last.Owner.Kind;
-            lastKey = last.Owner.Key;
-            lastTimer = last.Timer.TimerId;
+            cmd.Parameters.Add(MySqlSession.Param("@due", MySqlDbType.DateTime, after.DueAtUtc));
+            cmd.Parameters.Add(MySqlSession.Param("@kind", MySqlDbType.VarChar, after.OwnerKind));
+            cmd.Parameters.Add(MySqlSession.Param("@okey", MySqlDbType.VarChar, after.OwnerKey));
+            cmd.Parameters.Add(MySqlSession.Param("@tid", MySqlDbType.VarChar, after.TimerId));
         }
+
+        var page = new List<TimerOwner>(chunkSize);
+        await using (var reader = await cmd.ExecuteReaderAsync(timeout.Token).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(timeout.Token).ConfigureAwait(false))
+            {
+                var owner = new ActorId(reader.GetString(0), reader.GetString(1));
+                page.Add(new TimerOwner(owner, ToTimer(reader, offset: 2)));
+            }
+        }
+
+        if (page.Count == 0) return ([], null);
+
+        var last = page[^1];
+        return (page, new TimerCursor(last.Timer.DueAtUtc, last.Owner.Kind, last.Owner.Key, last.Timer.TimerId));
     }
+
+    /// <summary>分页游标：(due_at, owner_kind, owner_key, timer_id) 四列行比较，整行唯一定位。</summary>
+    private sealed record TimerCursor(DateTime DueAtUtc, string OwnerKind, string OwnerKey, string TimerId);
 
     public async Task<int> CountAsync(CancellationToken ct)
     {

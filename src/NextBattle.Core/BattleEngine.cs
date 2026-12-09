@@ -4,7 +4,12 @@ namespace NextBattle
 {
     /// <summary>
     /// 战斗模拟器。<b>纯函数式</b>：同样的 <see cref="BattleSetup"/> 一定给出同样的
-    /// <see cref="BattleOutcome"/>，不用外部随机源、不读时钟、不碰静态可变状态。
+    /// <see cref="BattleOutcome"/>，不用外部随机源、不读时钟、结果不依赖任何静态可变状态。
+    /// <para>
+    /// 唯一的静态可变量是<strong>每线程的临时缓冲</strong>（复用数组以减少 GC），它只影响速度不影响结果：
+    /// 每次运行都把要读的位置从头写满，跨调用不传值。它也不是全局共享的——按线程隔离，
+    /// 所以并发调用不会互相踩。
+    /// </para>
     ///
     /// <para>
     /// 返回值只由「输入 + 规则版本」决定。这条性质是整个「前端算完、后端校验」方案的地基：
@@ -34,18 +39,38 @@ namespace NextBattle
 
         private const ulong HashPrime = 1099511628211UL;
 
-        /// <summary>跑一场战斗。无锁、无分配池、不抛异常（非法输入在 <see cref="BattleSetup"/> 构造期就拦了）。</summary>
+        /// <summary>跑一场战斗。无锁、不抛异常（非法输入在 <see cref="BattleSetup"/> 构造期就拦了）。
+        /// <para>
+        /// 除交付给 <see cref="BattleOutcome"/> 的两个数组外不再分配：临时缓冲按线程复用，
+        /// 且每次运行都从头写满（<c>hp</c>/<c>alive</c>/<c>sideOf</c>/<c>order</c> 全部覆盖，
+        /// <c>commanded</c> 每回合清零）。因此<strong>结果仍然只由输入决定</strong>。
+        /// 不用单个全局缓冲是因为那样会把并发调用变成数据竞争；按线程隔离后，两个线程各算各的。
+        /// </para>
+        /// </summary>
         public static BattleOutcome Run(BattleSetup setup)
         {
             if (setup is null) throw new ArgumentNullException(nameof(setup));
 
+            var scratch = RentScratch(setup.Units.Length, setup.Commands.Length);
+            try
+            {
+                return RunCore(setup, scratch);
+            }
+            finally
+            {
+                scratch.InUse = false;
+            }
+        }
+
+        private static BattleOutcome RunCore(BattleSetup setup, Scratch scratch)
+        {
             var units = setup.Units;
             var count = units.Length;
 
-            var hp = new Fix[count];
+            var hp = scratch.Hp;
             var alive = new bool[count];
-            var sideOf = new int[count];
-            var sides = new int[2];
+            var sideOf = scratch.SideOf;
+            var sides = scratch.Sides;
             var sideCount = 0;
 
             for (var i = 0; i < count; i++)
@@ -62,9 +87,10 @@ namespace NextBattle
                 }
             }
 
-            var order = BuildOrder(units, count);
-            var commanded = new bool[count];
-            var commands = SortedCommands(setup.Commands);
+            var order = BuildOrder(units, count, scratch.Order);
+            var commanded = scratch.Commanded;
+            var commandCount = SortedCommands(setup.Commands, scratch.Commands);
+            var commands = scratch.Commands;
             var random = new BattleRandom(setup.Seed);
 
             var hash = HashBasis;
@@ -87,7 +113,7 @@ namespace NextBattle
                 var actedThisTick = false;
 
                 // 第一轮：本回合的指令，按「tick 升序 + 输入顺序」执行
-                while (commandIndex < commands.Length && commands[commandIndex].Tick == tick)
+                while (commandIndex < commandCount && commands[commandIndex].Tick == tick)
                 {
                     var command = commands[commandIndex];
                     commandIndex++;
@@ -112,7 +138,7 @@ namespace NextBattle
                 // 第二轮：没下指令的存活单位按速度顺序自动普攻。
                 // 已下指令的单位不再出手——否则「下了指令」等于「攻击两次」，
                 // 而这个 bug 在对称阵容下完全看不出来。
-                for (var o = 0; o < order.Length; o++)
+                for (var o = 0; o < count; o++)
                 {
                     var attacker = order[o];
                     if (!alive[attacker] || commanded[attacker]) continue;
@@ -144,32 +170,32 @@ namespace NextBattle
         }
 
         /// <summary>
-        /// 按 tick 稳定排序。插入排序而非 <c>Array.Sort</c>：后者不稳定，
+        /// 按 tick 稳定排序，结果写进调用方给的缓冲。插入排序而非 <c>Array.Sort</c>：后者不稳定，
         /// 同一 tick 内两条指令的先后会随实现变，而先后会改变伤害结算顺序。
-        /// 指令流通常几十到几百条，插入排序足够。
+        /// 指令流通常几十到几百条，插入排序足够。返回排好的条数。
         /// </summary>
-        private static BattleCommand[] SortedCommands(BattleCommand[] commands)
+        private static int SortedCommands(BattleCommand[] commands, BattleCommand[] buffer)
         {
-            if (commands.Length < 2) return commands;
-            var sorted = (BattleCommand[])commands.Clone();
-            for (var i = 1; i < sorted.Length; i++)
+            var length = commands.Length;
+            if (length == 0) return 0;
+            Array.Copy(commands, buffer, length);
+            for (var i = 1; i < length; i++)
             {
-                var value = sorted[i];
+                var value = buffer[i];
                 var j = i - 1;
-                while (j >= 0 && sorted[j].Tick > value.Tick)
+                while (j >= 0 && buffer[j].Tick > value.Tick)
                 {
-                    sorted[j + 1] = sorted[j];
+                    buffer[j + 1] = buffer[j];
                     j--;
                 }
-                sorted[j + 1] = value;
+                buffer[j + 1] = value;
             }
-            return sorted;
+            return length;
         }
 
         /// <summary>行动顺序：速度降序，同速按 Id 升序。定下就冻结，不在循环里因死亡重排。</summary>
-        private static int[] BuildOrder(BattleUnitDef[] units, int count)
+        private static int[] BuildOrder(BattleUnitDef[] units, int count, int[] order)
         {
-            var order = new int[count];
             for (var i = 0; i < count; i++) order[i] = i;
             for (var i = 1; i < count; i++)
             {
@@ -273,6 +299,53 @@ namespace NextBattle
                 if (alive[i]) current += hp[i];
             }
             return maximum.Raw == 0 ? Fix.Zero : current / maximum;
+        }
+
+        /// <summary>
+        /// 每个线程一份的临时缓冲。不跨线程共享：共享要加锁，而战斗重算是要跑满所有核的。
+        /// 缓冲只增不减；每次运行都从头写满需要读的位置，所以上一场的内容漏不进这一场。
+        /// </summary>
+        private sealed class Scratch
+        {
+            public Fix[] Hp = Array.Empty<Fix>();
+
+            public int[] SideOf = Array.Empty<int>();
+
+            public int[] Order = Array.Empty<int>();
+
+            public bool[] Commanded = Array.Empty<bool>();
+
+            public BattleCommand[] Commands = Array.Empty<BattleCommand>();
+
+            public readonly int[] Sides = new int[2];
+
+            public bool InUse;
+
+            public void EnsureCapacity(int units, int commands)
+            {
+                if (Hp.Length < units)
+                {
+                    Hp = new Fix[units];
+                    SideOf = new int[units];
+                    Order = new int[units];
+                    Commanded = new bool[units];
+                }
+
+                if (Commands.Length < commands) Commands = new BattleCommand[commands];
+            }
+        }
+
+        [ThreadStatic]
+        private static Scratch? t_scratch;
+
+        private static Scratch RentScratch(int units, int commands)
+        {
+            var scratch = t_scratch ??= new Scratch();
+            // 同线程重入（目前不会发生）就用一次性缓冲，不踩外层正在用的那份。
+            if (scratch.InUse) scratch = new Scratch();
+            scratch.EnsureCapacity(units, commands);
+            scratch.InUse = true;
+            return scratch;
         }
 
         private static ulong Mix(ulong hash, ulong value)

@@ -62,7 +62,12 @@ internal static class Program
 
         Console.WriteLine("== Apex 卡牌+SLG 基准 ==");
         Console.WriteLine($"[bench] 数据源：{BenchCatalog.Source}");
-        Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={cfg.Rate}/s 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
+        // 分进程档的客户端一半：连别人的端口，不在本进程建服务端。
+        // 必须在这里早退：只要本进程也起了服务端，两个进程就又开始抢同一批核，
+        // 而「抢核」正是同进程数字不可用的全部原因（README：同进程 8.6 万 vs 分进程 51 万）。
+        if (cfg.ConnectPort > 0) return await ConnectModeAsync(cfg).ConfigureAwait(false);
+
+        Console.WriteLine($"[bench] actors={cfg.Actors} connections={cfg.Connections} rate={(cfg.Rate > 0 ? cfg.Rate + "/s" : "饱和（不限速）")} 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
 
         IStateRepository<BenchPlayerState> storage;
         CountingRepository counting;
@@ -205,6 +210,9 @@ internal static class Program
         int port = transport.BoundPort;
         Console.WriteLine($"[bench] listening 127.0.0.1:{port}");
 
+        // 分进程档的服务端一半：只服务，不自己压自己。
+        if (cfg.ServeOnly) return await ServeUntilAsync(server, port).ConfigureAwait(false);
+
         // 预热：把状态铺开。20k × 100KB = 2GB 的首次落库成本不该算进稳态
         var clients = new List<BenchClient>(cfg.Connections);
         try
@@ -286,6 +294,137 @@ internal static class Program
     }
 
     /// <summary>
+    /// 分进程档的服务端一半：只服务，不自压。
+    /// 退出只认 SIGTERM / SIGINT——**不能用 stdin 关闭当停止信号**：CI 与管道下的标准输入
+    /// 天然是 /dev/null，读一次就 EOF，服务端会在客户端连上来之前就退掉（实测：Connection refused）。
+    /// 四小时硬上限只是防孤儿进程，正常路径是脚本发 SIGTERM。
+    /// </summary>
+    private static async Task<int> ServeUntilAsync(ServerHost server, int port)
+    {
+        Console.WriteLine($"[bench][serve] port={port}");
+        var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var term = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+            System.Runtime.InteropServices.PosixSignal.SIGTERM,
+            ctx => { ctx.Cancel = true; stop.TrySetResult(); });
+        using var intr = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+            System.Runtime.InteropServices.PosixSignal.SIGINT,
+            ctx => { ctx.Cancel = true; stop.TrySetResult(); });
+
+        // 每 500ms 取一次服务端计数，并留住最近 10s 的样本。
+        // 为什么要窗口：整个进程生命周期的每帧分配会把启动期的 JIT、BSON 注册、
+        // 首笔落库一起摸进去（实测 38KB/帧，比稳态高两个数量级），那个数字回答不了
+        // 「稳态每帧多少垃圾」。客户端的稳态一般 ≥10s，于是这个窗口能对上它。
+        var samples = new List<(DateTime At, ServerCounters Snap)>(26);
+        using var samplerStop = new CancellationTokenSource();
+        var sampler = Task.Run(async () =>
+        {
+            while (!samplerStop.IsCancellationRequested)
+            {
+                lock (samples)
+                {
+                    samples.Add((DateTime.UtcNow, server.Snapshot()));
+                    while (samples.Count > 2 && (DateTime.UtcNow - samples[0].At).TotalSeconds > 20)
+                        samples.RemoveAt(0);
+                }
+                try { await Task.Delay(500, samplerStop.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        });
+
+        await Task.WhenAny(stop.Task, Task.Delay(TimeSpan.FromHours(4))).ConfigureAwait(false);
+        await samplerStop.CancelAsync().ConfigureAwait(false);
+        await sampler.ConfigureAwait(false);
+
+        try
+        {
+            var snap = server.Snapshot();
+            double lifetimePerFrame = snap.Frames == 0 ? 0 : (double)snap.AllocatedBytes / snap.Frames;
+            Console.WriteLine($"服务端处理帧数 {snap.Frames}");
+            Console.WriteLine($"服务端累计分配 {(double)snap.AllocatedBytes / (1024 * 1024):F1} MB");
+            Console.WriteLine($"服务端分配/帧 {lifetimePerFrame:F0} B（整个进程生命周期，含启动期）");
+            // 取「至少 10s 前」的最新一份样本：那才是稳态窗口。不足 10s（短轮次）就取最老的一份。
+            (DateTime At, ServerCounters Snap)? baseSample = null;
+            lock (samples)
+            {
+                foreach (var s in samples)
+                    if ((DateTime.UtcNow - s.At).TotalSeconds >= 10) baseSample = s;
+                if (baseSample is null && samples.Count > 0) baseSample = samples[0];
+            }
+            if (baseSample is { } w)
+            {
+                long dFrames = snap.Frames - w.Snap.Frames;
+                long dBytes = snap.AllocatedBytes - w.Snap.AllocatedBytes;
+                double seconds = (DateTime.UtcNow - w.At).TotalSeconds;
+                double windowPerFrame = dFrames == 0 ? 0 : (double)dBytes / dFrames;
+                Console.WriteLine($"服务端分配/帧 {windowPerFrame:F0} B（最近 {seconds:F1}s 窗口，{dFrames} 帧）");
+                Console.WriteLine($"服务端入站速率 {(seconds > 0 ? dFrames / seconds : 0):F0} msg/s（同窗口）");
+            }
+            Console.WriteLine($"Actor 实例    {server.Actors?.Count ?? 0}");
+            Console.WriteLine($"连接数        {snap.Connections}（接受 {snap.Accepted}，拒连 {snap.RejectedUnauthenticated + snap.RejectedOverflow}）");
+            Console.WriteLine($"GC            gen0={GC.CollectionCount(0)} gen1={GC.CollectionCount(1)} gen2={GC.CollectionCount(2)}");
+        }
+        finally
+        {
+            await server.DisposeAsync().ConfigureAwait(false);
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// 分进程档的客户端一半：只压别人，不在本进程建服务端。
+    /// 这里的吐吞是「发出并收回」的闭合回路速率，延迟含两次回环与客户端自身调度；
+    /// 服务端每帧分配、连接数、接受数由服务端进程自己在他那头打。
+    /// </summary>
+    private static async Task<int> ConnectModeAsync(BenchConfig cfg)
+    {
+        Console.WriteLine($"[bench][client] 连 127.0.0.1:{cfg.ConnectPort}，connections={cfg.Connections} "
+            + $"rate={(cfg.Rate > 0 ? cfg.Rate + "/s" : "饱和（不限速）")} 稳态={cfg.Seconds}s 预热={cfg.Warmup}s");
+        var clients = new List<BenchClient>(cfg.Connections);
+        try
+        {
+            for (int i = 0; i < cfg.Connections; i++)
+            {
+                var client = BenchClient.Connect("127.0.0.1", cfg.ConnectPort);
+                await client.LoginAsync($"bench{i}", DemoAccounts.DemoPassword, CancellationToken.None)
+                    .ConfigureAwait(false);
+                clients.Add(client);
+            }
+            Console.WriteLine($"[bench][client] {clients.Count} 条连接已登录");
+
+            // 分进程档不做 PreloadAsync 的「等全部落库」屏障：那道屏障靠服务端进程里的
+            // 仓储计数器，跨进程拿不到。激活成本让它落在预热里，稳态从预热之后算起。
+            var stats = new BenchStats();
+            await DriveAsync(clients, cfg, warmup: true, stats).ConfigureAwait(false);
+            Console.WriteLine($"[bench][client] 预热完成：{stats.Count} 条请求");
+
+            stats = new BenchStats();
+            int gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2);
+            long allocStart = GC.GetTotalAllocatedBytes(precise: false);
+            var sw = Stopwatch.StartNew();
+            await DriveAsync(clients, cfg, warmup: false, stats).ConfigureAwait(false);
+            sw.Stop();
+
+            var lat = stats.LatencySnapshot();
+            double throughput = stats.Count / sw.Elapsed.TotalSeconds;
+            Console.WriteLine();
+            Console.WriteLine("== 结果（客户端侧）==");
+            Console.WriteLine($"吞吐          {throughput:F0} msg/s（{(cfg.Rate > 0 ? $"目标 {cfg.Rate}" : "饱和（不限速，闭合回路）")}，{stats.Count} 条 / {sw.Elapsed.TotalSeconds:F1}s）");
+            Console.WriteLine($"延迟 p50      {lat.P50:F2} ms");
+            Console.WriteLine($"延迟 p99      {lat.P99:F2} ms");
+            Console.WriteLine($"延迟 max      {lat.Max:F2} ms");
+            Console.WriteLine($"错误          {stats.Errors}");
+            Console.WriteLine($"客户端 GC     gen0={GC.CollectionCount(0) - gc0} gen1={GC.CollectionCount(1) - gc1} gen2={GC.CollectionCount(2) - gc2}");
+            Console.WriteLine($"客户端分配    {(GC.GetTotalAllocatedBytes(precise: false) - allocStart) / (1024.0 * 1024.0):F1} MB（只有压测客户端，服务端在另一个进程）");
+        }
+        finally
+        {
+            foreach (var c in clients) await c.DisposeAsync().ConfigureAwait(false);
+        }
+        return 0;
+    }
+
+    /// <summary>
     /// 每个 actor 各发一条只读请求，把它们全部激活。
     ///
     /// **必须分波**：激活后的第一轮落库要写全部分区（4 个固定 + 每队一个，共 24 个），
@@ -335,6 +474,10 @@ internal static class Program
     /// <summary>
     /// 按目标速率发请求。速率按「全部连接合计」算，不是每条连接各自算——
     /// 后者会让 connections 翻倍时总速率也翻倍，报告里的 msg/s 就不再是可比的量。
+    ///
+    /// **`--rate 0` 是不限速档**：每条连接发完就发下一条（闭合回路），量到的是
+    /// 「这个连接数下能跑多快」，而不是「我们让它跑多快」。限速档的 msg/s 恒等于目标值，
+    /// 拿它当上限是一种循环论证。
     /// </summary>
     private static async Task DriveAsync(
         List<BenchClient> clients, BenchConfig cfg, bool warmup, BenchStats stats)
@@ -342,7 +485,7 @@ internal static class Program
         double seconds = warmup ? cfg.Warmup : cfg.Seconds;
         if (seconds <= 0) return;
 
-        double intervalMs = cfg.Connections * 1000.0 / cfg.Rate;   // 每条连接的发包间隔
+        double intervalMs = cfg.Rate > 0 ? cfg.Connections * 1000.0 / cfg.Rate : 0;   // 0 = 不限速
         long deadline = Stopwatch.GetTimestamp() + (long)(seconds * Stopwatch.Frequency);
         using var cts = new CancellationTokenSource();
 
@@ -398,9 +541,12 @@ internal static class Program
                         stats.RecordError(ex);
                     }
 
-                    long due = Stopwatch.GetTimestamp() + (long)(intervalMs / 1000.0 * Stopwatch.Frequency);
-                    int wait = (int)((due - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency);
-                    if (wait > 0) await Task.Delay(wait, CancellationToken.None).ConfigureAwait(false);
+                    if (intervalMs > 0)
+                    {
+                        long due = Stopwatch.GetTimestamp() + (long)(intervalMs / 1000.0 * Stopwatch.Frequency);
+                        int wait = (int)((due - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency);
+                        if (wait > 0) await Task.Delay(wait, CancellationToken.None).ConfigureAwait(false);
+                    }
                 }
             });
         }
@@ -422,7 +568,7 @@ internal static class Program
         Console.WriteLine();
         Console.WriteLine("== 结果 ==");
         Console.WriteLine($"数据源        {BenchCatalog.Source}");
-        Console.WriteLine($"吞吐          {throughput:F0} msg/s（目标 {cfg.Rate}，{stats.Count} 条 / {elapsed.TotalSeconds:F1}s）");
+        Console.WriteLine($"吞吐          {throughput:F0} msg/s（{(cfg.Rate > 0 ? $"目标 {cfg.Rate}" : "饱和（不限速，闭合回路）")}，{stats.Count} 条 / {elapsed.TotalSeconds:F1}s）");
         Console.WriteLine($"延迟 p50      {lat.P50:F2} ms");
         Console.WriteLine($"延迟 p99      {lat.P99:F2} ms");
         Console.WriteLine($"延迟 max      {lat.Max:F2} ms");
@@ -488,6 +634,15 @@ internal sealed class BenchConfig
     public bool Partitioned { get; private init; }
     public int MongoPool { get; private init; } = 200;
 
+    /// <summary>
+    /// 只起服务端（分进程档的一半）：打出 `[bench][serve] port=N` 后等 SIGTERM（或 stdin 关闭）。
+    /// 吞吐类判据必须分进程量——同进程里客户端与服务端抢同一批核，量到的是「谁先拿到核」。
+    /// </summary>
+    public bool ServeOnly { get; private init; }
+
+    /// <summary>大于 0 时只当压测客户端，连这个端口（分进程档的另一半）。</summary>
+    public int ConnectPort { get; private init; }
+
     /// <summary>大于 0 时只跑时间轮基准，不建服务端。容量判据（10 万条抖动 &lt;100ms）走这条。</summary>
     public int TimerBench { get; private init; }
 
@@ -541,6 +696,8 @@ internal sealed class BenchConfig
                 case "--actors": cfg = cfg.With(actors: int.Parse(Value())); break;
                 case "--connections": cfg = cfg.With(connections: int.Parse(Value())); break;
                 case "--rate": cfg = cfg.With(rate: int.Parse(Value())); break;
+                case "--serve": cfg = cfg.With(serveOnly: true); break;
+                case "--connect": cfg = cfg.With(connectPort: int.Parse(Value())); break;
                 case "--seconds": cfg = cfg.With(seconds: int.Parse(Value())); break;
                 case "--warmup": cfg = cfg.With(warmup: int.Parse(Value())); break;
                 case "--mongo": cfg = cfg.With(mongo: Value()); break;
@@ -575,7 +732,8 @@ internal sealed class BenchConfig
         int? pushBench = null, int? pushMembers = null, int? pushRate = null, bool? allocAttr = null,
         bool? outbox = null, int? writeBatch = null, int? writeBatchWindow = null,
         int? connBench = null, int? connHold = null,
-        int? battleBench = null, int? battleUnits = null, bool? battleVectors = null)
+        int? battleBench = null, int? battleUnits = null, bool? battleVectors = null,
+        bool? serveOnly = null, int? connectPort = null)
         => new()
         {
             Actors = actors ?? Actors,
@@ -601,6 +759,8 @@ internal sealed class BenchConfig
             BattleBench = battleBench ?? BattleBench,
             BattleVectors = battleVectors ?? BattleVectors,
             BattleUnits = battleUnits ?? BattleUnits,
+            ServeOnly = serveOnly ?? ServeOnly,
+            ConnectPort = connectPort ?? ConnectPort,
         };
 }
 

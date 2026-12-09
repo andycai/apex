@@ -215,7 +215,15 @@ fi
 # --battle-bench 每轮都比一次摘要，mismatches != 0 直接非 0 退出，
 # 顺带把「单场重算够快，可以全量校验」这个前提也钉住。
 step "8/9 战斗确定性（20000 轮同输入，摘要必须逐轮相同）"
-./samples/Bench.CardSlg/bin/Debug/net10.0/Bench.CardSlg --battle-bench 20000 --battle-units 12
+# 硬指标是分配、GC、摘要一致、线程 CPU p50——wall 时间会把本机负载（几十的 load average）
+# 算进 p99，同一份代码在两次运行之间能差七十倍。先把机器多重报出来，
+# 读数字的人才知道哪一列能信；Release 构建因为 CPU 阈值只在优化后才代表引擎。
+CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo '?')
+LOAD=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}' || true)
+if [ -z "${LOAD:-}" ]; then LOAD=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || true); fi
+echo "   load average ${LOAD:-?} / ${CORES} 核（wall 时间列只作参考，判据看 ✓/✗ 行）"
+dotnet build samples/Bench.CardSlg -c Release -v q --nologo > /dev/null
+./samples/Bench.CardSlg/bin/Release/net10.0/Bench.CardSlg --battle-bench 20000 --battle-units 12
 
 # 黄金向量：跨平台一致性的钉住点。上面那一步只说「自己跑一百次一样」，
 # 它保证不了「x86 与 IL2CPP 一样」——那需要一个固定期望值。

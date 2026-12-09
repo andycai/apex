@@ -186,7 +186,7 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateB
     /// </summary>
     public async Task<StateEnvelope<TState>?> LoadAsync(StateKey key, CancellationToken ct)
     {
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         using var cursor = await CollectionFor(key)
             .FindAsync(PrefixFilter(key), cancellationToken: timeout.Token)
             .ConfigureAwait(false);
@@ -253,7 +253,7 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateB
     {
         if (dirty.Count == 0) return expectedVersion;   // 没有脏分区：不发请求，也不推版本
 
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         var collection = CollectionFor(key);
         long next = expectedVersion + 1;
         var now = DateTime.UtcNow;
@@ -344,7 +344,7 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateB
 
         if (byKind.Count == 0) return outcomes;
 
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         foreach (var indexes in byKind.Values)
             await WriteGroupAsync(writes, indexes, outcomes, timeout.Token).ConfigureAwait(false);
 
@@ -453,15 +453,7 @@ public sealed class MongoPartitionedStateRepository<TState> : IPartitionedStateB
 
     public async Task DeleteAsync(StateKey key, CancellationToken ct)
     {
-        using var timeout = LinkedTimeout(ct);
+        using var timeout = PersistenceSkeleton.LinkedTimeout(ct, _operationTimeout);
         await CollectionFor(key).DeleteManyAsync(PrefixFilter(key), timeout.Token).ConfigureAwait(false);
-    }
-
-    /// <summary>调用方的 ct 和操作超时取先到者：两边都要生效。</summary>
-    private CancellationTokenSource LinkedTimeout(CancellationToken ct)
-    {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(_operationTimeout);
-        return cts;
     }
 }

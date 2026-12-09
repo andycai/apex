@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Concurrent;
+using System.Threading;
+using System.Threading.Tasks;
 using NextBattle;
 
 namespace Apex.Demo
@@ -148,11 +151,21 @@ namespace Apex.Demo
                 }
             }
             Check("[78] 同一输入跑 100 次，摘要逐字节相同", identical,
-                $"(首次 {first.Hash64:x16}）");
+                $"（首次 {first.Hash64:x16}）");
+
+            // 临时缓冲按线程复用：唯一可能的错法是「别的线程的中间值漏进来」，单线程跑多少遍都看不见。
+            var (racedRuns, concurrentThreads, racedFailure) = ConcurrentRunsMatchSequential();
+            // 断言的强度：800 场 × 8 线程只是抽样，能漏掉极窄的竞态；它的价值在于「一场串了就红」，
+            // 以及顺带证明线程缓冲真的不共享（线程数 < 2 直接判红，不留假绿）。
+            Check("[78] 8 线程同时重算，每场摘要与串行参考值一致（临时缓冲不串线程）",
+                racedRuns == 0 && concurrentThreads >= 2,
+                string.IsNullOrEmpty(racedFailure)
+                    ? $"（不一致 {racedRuns} 场，实际并发线程 {concurrentThreads}）"
+                    : $"（不一致 {racedRuns} 场，实际并发线程 {concurrentThreads}；首个失败：{racedFailure}）");
 
             // 摘要必须覆盖结果本身，否则"一致"是废话
             Check("[78] 血量确实被改变（不是空跑）", first.Actions > 0 && first.Ticks > 0,
-                $"(回合 {first.Ticks}，出手 {first.Actions}）");
+                $"（回合 {first.Ticks}，出手 {first.Actions}）");
 
             // 换种子必须换结果：否则种子没接进随机源
             var otherSeed = BattleEngine.Run(BuildSampleSetup(seed: setup.Seed + 1));
@@ -274,6 +287,93 @@ namespace Apex.Demo
             };
             var draw = BattleEngine.Run(new BattleSetup(1, 3, mirrored, null, maxTicks: 50));
             CheckEq("[78] 双方同阵容同种子在回合耗尽时判平局", draw.WinnerSide, -1);
+        }
+
+        /// <summary>
+        /// 线程缓冲的错法只会在并发时出现：某场运行读到另一场写下的血量。
+        /// 大小不同的几场战斗各跑若干轮，逐场与串行参考值比对。
+        ///
+        /// <para>
+        /// 用真实线程 + 屏障而不是 <c>Parallel.For</c>：单核机器上它可能只开一条线程，
+        /// 那样这条断言只能证明「串行跑得对」，恰好漏掉它要抓的那类缺陷。屏障让 8 条线程
+        /// 必须同时在场，所以返回值里的线程数小于 2 本身就该红。
+        /// </para>
+        /// </summary>
+        private static (int Mismatches, int Threads, string Failure) ConcurrentRunsMatchSequential()
+        {
+            var setups = ConcurrentSetups();
+            var expected = new ulong[setups.Length];
+            for (var i = 0; i < setups.Length; i++) expected[i] = BattleEngine.Run(setups[i]).Hash64;
+
+            const int Workers = 8;
+            var threads = new ConcurrentDictionary<int, byte>();
+            var start = new Barrier(Workers);
+            var mismatches = 0;
+            var failure = new string[Workers];
+            var workers = new Thread[Workers];
+            for (var w = 0; w < workers.Length; w++)
+            {
+                var index = w;
+                workers[w] = new Thread(() =>
+                {
+                    try
+                    {
+                        threads[Environment.CurrentManagedThreadId] = 0;
+                        start.SignalAndWait(TimeSpan.FromSeconds(30));
+                        for (var r = 0; r < 200; r++)
+                        {
+                            var slot = (index + r) % setups.Length;
+                            var actual = BattleEngine.Run(setups[slot]).Hash64;
+                            if (actual == expected[slot]) continue;
+                            // 只记第一处：串线程时错误会成片出现，后面的是同一原因的重复
+                            Interlocked.CompareExchange(
+                                ref failure[index], $"线程 {index} 槽位 {slot} 得到 {actual:x16}，串行参考 {expected[slot]:x16}", null);
+                            Interlocked.Increment(ref mismatches);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        // 屏障超时、线程池资源不足之类的意外不能直接终止进程：那样报出来的是崩溃，不是它真正的失败
+                        Interlocked.CompareExchange(ref failure[index], $"线程 {index} 抛 {e.GetType().Name}: {e.Message}", null);
+                        Interlocked.Increment(ref mismatches);
+                    }
+                })
+                { IsBackground = true };
+                workers[w].Start();
+            }
+            foreach (var worker in workers)
+            {
+                if (!worker.Join(TimeSpan.FromMinutes(2)))
+                    return (Math.Max(mismatches, 1), threads.Count, "线程未在 2 分钟内退出（死锁或无限循环）");
+            }
+
+            var first = Array.Find(failure, f => f != null);
+            return (mismatches, threads.Count, first ?? string.Empty);
+        }
+
+        /// <summary>2/4/6/8/10/12 个单位：缓冲大小各不相同，任何一场都可能踩到另一场的大小。</summary>
+        private static BattleSetup[] ConcurrentSetups()
+        {
+            var sets = new BattleSetup[6];
+            for (var n = 0; n < sets.Length; n++)
+            {
+                var count = 2 * (n + 1);
+                var units = new BattleUnitDef[count];
+                for (var i = 0; i < count; i++)
+                {
+                    units[i] = new BattleUnitDef(
+                        100 + i, i % 2,
+                        Fix.FromInt(300 + i * 97), Fix.FromInt(50 + i * 13),
+                        Fix.FromInt(10 + i * 4), Fix.FromInt(12 + i * 2), 60 + i * 30);
+                }
+
+                var commands = new BattleCommand[count / 2];
+                for (var c = 0; c < commands.Length; c++)
+                    commands[c] = new BattleCommand(c + 1, 100 + c * 2, 100 + c * 2 + 1);
+
+                sets[n] = new BattleSetup(1, 0x41C0 + (ulong)n, units, commands);
+            }
+            return sets;
         }
 
         private static BattleSetup BuildSampleSetup(ulong seed = 20260101, int version = 1)

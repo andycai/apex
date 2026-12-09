@@ -89,6 +89,16 @@ public interface IOutboxStore
 }
 
 /// <summary>
+/// 恢复上限的拒绝文案。文案是契约语义的一部分（拒绝启动而不是静默丢一批副作用），
+/// 所以它跟着接口住在这里：两侧适配器逐字相同，改一处不会只改一侧。
+/// </summary>
+internal static class OutboxLimits
+{
+    internal static string OverLimit(int limit) =>
+        $"outbox 里待投递超过 {limit} 笔：拒绝启动而不是静默丢弃一批副作用（先查为什么没有投递成功）";
+}
+
+/// <summary>
 /// 进程内实现：测试与单机部署用。崩溃恢复场景需要重启后仍在，所以生产必须用
 /// <c>Apex.Persistence.Mongo.MongoOutboxStore</c>。
 /// </summary>
