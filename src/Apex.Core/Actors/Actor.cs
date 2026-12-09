@@ -382,6 +382,9 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
     private readonly Channel<WorkItem> _mailbox;
     // Ask 等待器的池：一个 Actor 同时只有少数几条在飞，池子大小就跟着并发度走。
     // 用 lock 而不是无锁栈：这块只在请求头尾进一次，锁竞争比分配更便宜。
+    // 池子有硬上限：没有上限时它会跟着「历史最高并发」长，之后永远占着那块内存，
+    // 而「历史最高并发」往往是一次抖动造成的，不是常态。超过上限的就直接丢掉让 GC 收。
+    private const int AskPoolCap = 128;
     private readonly Stack<AskItem> _askPool = new();
     private Task? _runTask;
     private readonly object _startGate = new();
@@ -1291,7 +1294,10 @@ public abstract class ActorBase<TState> : IActor where TState : class, new()
 
     private void ReturnAsk(AskItem item)
     {
-        lock (_askPool) _askPool.Push(item);
+        lock (_askPool)
+        {
+            if (_askPool.Count < AskPoolCap) _askPool.Push(item);
+        }
     }
 
     public async ValueTask<TResp> AskAsync<TResp>(
