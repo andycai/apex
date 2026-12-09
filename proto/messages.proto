@@ -69,6 +69,26 @@ message C2G_LoginRequest {
   // 只在 password 为空时参与判定：ticket > password > recovery_code。
   // 用恢复码登录等同一次完整登录（开新一代会话、旧票作废），但不修改密码。
   string recovery_code = 6;
+
+  // 小游戏平台登录：平台 + 该平台 login 接口下发的 code。
+  // 设了它就忽略 account / password / ticket / recovery_code —— code 是一次性的，
+  // 而且它本身就是身份证明（服务端拿它去平台换 openid，换不到就不认）。
+  // 平台凭据与用户名密码是两条并存的路：开发者与运营账号继续走账号名，
+  // 小游戏玩家没有「账号名」这个概念，只有 openid。
+  LoginPlatform platform = 7;
+
+  // 平台换码用的 code。只在 platform 非 UNSPECIFIED 时看。
+  string platform_code = 8;
+}
+
+// 从哪个平台登录。UNSPECIFIED = 走用户名密码那条老路。
+// 枚举值带 LOGIN_ 前缀是因为 protobuf 的枚举值在包里是全局的（会把类型名前缀削掉，
+// 于是 Wechat / Douyin 这种裸名字会和别处的同名值撞车）。
+enum LoginPlatform {
+  LOGIN_PLATFORM_UNSPECIFIED = 0;
+  LOGIN_PLATFORM_WECHAT = 1;
+  LOGIN_PLATFORM_DOUYIN = 2;
+  LOGIN_PLATFORM_ALIPAY = 3;
 }
 
 message G2C_LoginResponse {
@@ -89,6 +109,15 @@ message G2C_LoginResponse {
   // 服务端启动时读到的配表指纹（表字节 SHA-256 前 16 位，按文件名排序）。
   // 客户端算自己那份比一下：不一致说明两边读的不是同一批表。
   string config_fingerprint = 5;
+
+  // 本服所属的区 id（--zone / NEXT_ZONE）。一区一进程、一区一份存档，
+  // 客户端据此知道自己这一份角色数据属于哪个区（换区不是换服务器，是换一个区存档）。
+  string zone = 6;
+
+  // 这个区的接入地址（wss://…），由部署侧配（--public-endpoint / NEXT_PUBLIC_ENDPOINT）。
+  // 空串 = 服务端不知道自己的对外地址，客户端继续用自己构建里配的那个。
+  // 下发它的理由：小游戏/渠道包不重发就能换接入点，而重发一个包要过审。
+  string endpoint = 7;
 }
 
 message G2C_LoginPush {
