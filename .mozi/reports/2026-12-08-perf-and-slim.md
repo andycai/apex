@@ -190,7 +190,7 @@ wall 时间仍会打印（含 p50/p99/max、冷启动与预热后 p99、单核�
 
 `实测`（commit `511fb24`）：`python3 tools/check_arch.py` 10 项通过；`--ask-outcome-only` 19 条全 PASS；`--tcp`/`--ws`/`--kcp` 各 `PASS=1467 FAIL=0`（1464 + 新增 3 条断言）；`--alloc-attr` 空 Actor 往返 399.5B、只读 817.2B、写 1191.2B、直连读 471.4B、直连写 787.6B、框架侧 4131B——加锁与代号守卫都在快路之外，一处分配都没多。
 
-`已知缺口`（留给下一轮或用户决定）：① ~~`scripts/verify.sh` 未在安静机器上跑过完整绿色~~ **已关闭**：`973b04e` 在 load 2.17 时 `VERIFY_EXIT=0`（见上）。但它之前**必然**红在步骤 4：`expected-assertions.txt` 还是 1464 而实际 1467（等值比较），已在 `b68311a` 补上；② `tests/Apex.SelfTest/SelfTestAuthz.cs:195` 的 `[39] 篡改签名在轮换窗口内同样被拒` 用 `token.Substring(0, len-2) + "AA"` 伪造篡改，MAC 末两位本来就是 `AA` 时（约 1/4096）这条断言会假红——与本次改动无关，未修；③ Ask 池是 `Stack<AskItem>` 且无上限，LIFO 让同一个实例被连续复用，是这轮竞态的放大器，暂按「峰值并发受 `MaxConcurrentHandlers` 约束」接受。
+`已知缺口`（留给下一轮或用户决定）：① ~~`scripts/verify.sh` 未在安静机器上跑过完整绿色~~ **已关闭**：`973b04e` 在 load 2.17 时 `VERIFY_EXIT=0`（见上）。但它之前**必然**红在步骤 4：`expected-assertions.txt` 还是 1464 而实际 1467（等值比较），已在 `b68311a` 补上；② ~~`SelfTestAuthz.cs:195` 的 1/4096 假红~~ **已关闭**（`c23a205`）：根因是篡改样本 `Substring(0, len-2) + "AA"`——原签名本来就有 1/4096 概率以 `AA` 结尾，那时「篡改后的票」就是原票。现在按原结尾选替换值，并先断言「确实与原票不同」；账本 1467 → 1468（新增的那条就是这个自证）。三传输实测 `1468/1468/1468`，`verify.sh` `EXIT=0`；③ ~~Ask 池无上限~~ **已关闭**（`d0eae1a`）：`ReturnAsk` 加上限 128（`Actor.cs` 的 `AskPoolCap`），超出直接不入池。不配成配置项——它只影响内存占用，配置化只会让每个部署各写一个数。
 
 ### 阶段 3：测量方法修正（不改产品代码）
 
@@ -430,3 +430,23 @@ Mongo 走驱动 `ToBsonDocument/ToBson`（`MongoStateRepository.cs:215`、`Mongo
 ## 6. 执行顺序
 
 1 → 2 → 3 → 4 → 5 → 6。阶段 1、2 收益最大且有判据兜底；阶段 5 必须先写 Agent Note 再动代码。
+
+#### 两条既有缺口关闭后发现的跨仓漂移（2026-12-09）
+
+补齐上面 ②③ 后跑 `verify.sh`，**第 1 步契约校验红了**，与这两个改动无关：
+
+```
+ - C2G_LoginRequest: 与游戏端字段形状不一致
+   本地 …(6, 'recovery_code'…)              游戏端 …(7, 'platform'), (8, 'platform_code')
+ - G2C_LoginResponse: 与游戏端字段形状不一致
+   本地 …(5, 'config_fingerprint')          游戏端 …(6, 'zone'), (7, 'endpoint')
+```
+
+`tools/check_contract.py:40-46` 默认拿 `../next/Proto` 做跨仓比对；`../next` 当前在
+`feat/zone-server` 分支（`9a8056bf`，2026-12-08 23:17），那边已经加了 `platform` /
+`platform_code` / `zone` / `endpoint` 四个字段，本仓还没同步。**这是真实的契约漂移，不是测试问题**，
+补字段等于改对外协议（客户端也得同步），所以本轮没有动它。
+
+用 `NEXT_PROTO_ROOT=/nonexistent bash scripts/verify.sh`（让跨仓比对按「单独检出 apex」跳过）
+复验其余八步：`EXIT=0`、`== 全部通过 ==`、三传输 `1468/1468/1468`、Mongo/MySQL/Redis 实测与备份演练通过、黄金向量 6/6。
+**跨仓比对那一项是被跳过的，不算通过。**
